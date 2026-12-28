@@ -6,7 +6,7 @@ The first question is whether an unmodified application can seek in a remote sou
 
 1. The [CLI](../crates/cli/src/main.rs) opens a literal S3 bucket and key. The [S3 adapter](../crates/s3/src/lib.rs) issues a HEAD for the length and strong ETag. Directory listing and file size queries can now be answered locally.
 2. The [mount](../crates/mount/src/fuse.rs) exposes the last key segment as a read-only file. The [macOS app](../apps/macos) manages the same CLI as a child process.
-3. The [reader](../crates/core/src/lib.rs) aligns reads to 256 KiB blocks by default. It groups contiguous misses within a read into one [S3 range GET](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html), up to 1 MiB or 256 blocks per batch. A larger configured block is fetched alone. Overlapping requests share work. Up to eight source requests per reader may run concurrently, with no cache lock held during I/O.
+3. The [reader](../crates/reader/src/lib.rs) aligns reads to 256 KiB blocks by default. It groups contiguous misses within a read into one [S3 range GET](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html), up to 1 MiB or 256 blocks per batch. A larger configured block is fetched alone. Overlapping requests share work. Up to eight source requests per reader may run concurrently, with no cache lock held during I/O.
 4. Each GET includes `If-Match`. The adapter checks status 206, ETag, range including total size, declared length and actual body length before admitting bytes. The 30-second deadline for each HEAD or GET includes retries and body reads. A single application read may require multiple GETs.
 5. Only requested bytes are returned, clipped at end of file. The least recently used blocks are evicted to fit the payload budget. A zero budget disables retention. The OS can still cache pages and issue read-ahead.
 
@@ -59,6 +59,6 @@ A future writable mount could start at an immutable directory snapshot, keep eac
 
 ## Dependency review
 
-Use maintained upstream projects with a clear owner, published releases, recent maintenance and a security response channel. Check feature flags and the resulting transitive graph before adding a crate. Commit the lockfile, build with `--locked`, review changes with `cargo tree`, and check RustSec advisories with `cargo audit --deny warnings`. CI fails on reported vulnerabilities and warnings, including unmaintained, unsound and yanked dependencies. A clean advisory scan cannot establish that all code is safe.
+Follow the [dependency review standard](../CODING_STANDARDS.md#dependency-review) for additions and upgrades.
 
 The S3 client uses the official AWS SDK for Rust and Smithy libraries. The mount uses [fuser](https://github.com/cberner/fuser) 0.19 for compatibility with the macFUSE interface on macOS 14. The Swift launcher uses system frameworks. Floci, FFmpeg and boto3 are test tools.

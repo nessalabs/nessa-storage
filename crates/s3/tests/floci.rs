@@ -1,8 +1,3 @@
-//! Run against a local Floci instance with:
-//! AWS_ENDPOINT_URL=http://127.0.0.1:4566 AWS_REGION=us-east-1 \
-//! AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test \
-//! cargo test -p nessa-storage-s3 --test floci -- --ignored
-
 use std::{
     env,
     io::ErrorKind,
@@ -16,29 +11,43 @@ use aws_sdk_s3::{
     config::{Credentials, Region},
     primitives::ByteStream,
 };
-use nessa_storage_core::RangeSource;
-use nessa_storage_s3::S3Object;
+use nessa_storage_reader::RangeSource;
+use nessa_storage_s3::{S3Object, S3Settings};
 
 #[test]
-#[ignore = "requires Floci at http://127.0.0.1:4566"]
+#[ignore = "run with scripts/floci.sh test"]
 fn reads_only_the_requested_range_and_rejects_changed_objects() {
-    let endpoint = "http://127.0.0.1:4566";
-    assert_eq!(env::var("AWS_ENDPOINT_URL").as_deref(), Ok(endpoint));
+    let endpoint = env::var("NESSA_FLOCI_TEST_ENDPOINT").expect("run with scripts/floci.sh test");
+    let port = endpoint
+        .strip_prefix("http://127.0.0.1:")
+        .and_then(|value| value.parse::<u16>().ok())
+        .filter(|port| *port != 0 && *port != 4566)
+        .expect("expected an ephemeral loopback Floci endpoint");
+    assert_eq!(endpoint, format!("http://127.0.0.1:{port}"));
+    assert_eq!(
+        env::var("AWS_ENDPOINT_URL").as_deref(),
+        Ok(endpoint.as_str())
+    );
+    assert_eq!(env::var("AWS_ACCESS_KEY_ID").as_deref(), Ok("test"));
+    assert_eq!(env::var("AWS_SECRET_ACCESS_KEY").as_deref(), Ok("test"));
+    assert_eq!(env::var("AWS_REGION").as_deref(), Ok("us-east-1"));
+    assert!(env::var_os("AWS_SESSION_TOKEN").is_none());
+
+    let settings = S3Settings::new(
+        "test".into(),
+        "test".into(),
+        None,
+        Some("us-east-1".into()),
+        Some(&endpoint),
+    )
+    .unwrap();
     let sdk = Client::from_conf(
         Config::builder()
             .behavior_version_latest()
             .endpoint_url(endpoint)
             .force_path_style(true)
-            .region(Region::new(
-                env::var("AWS_REGION").unwrap_or_else(|_| "us-east-1".into()),
-            ))
-            .credentials_provider(Credentials::new(
-                env::var("AWS_ACCESS_KEY_ID").unwrap(),
-                env::var("AWS_SECRET_ACCESS_KEY").unwrap(),
-                env::var("AWS_SESSION_TOKEN").ok(),
-                None,
-                "environment",
-            ))
+            .region(Region::new("us-east-1"))
+            .credentials_provider(Credentials::new("test", "test", None, None, "floci"))
             .build(),
     );
 
@@ -48,6 +57,7 @@ fn reads_only_the_requested_range_and_rejects_changed_objects() {
         .as_nanos();
     let bucket = format!("nessa-storage-test-{}-{now}", process::id());
     let key = "nested/a +%#? café.bin";
+    let location = format!("s3://{bucket}/{key}").parse().unwrap();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -67,7 +77,7 @@ fn reads_only_the_requested_range_and_rejects_changed_objects() {
                 .send()
                 .await
                 .unwrap();
-            let object = S3Object::open(&bucket, key).unwrap();
+            let object = S3Object::open(&location, &settings).unwrap();
             assert_eq!(object.size(), original.len() as u64);
             assert_eq!(Some(object.etag()), uploaded.e_tag());
             assert_eq!(object.read_range(2, 5).unwrap(), b"cde");
@@ -89,7 +99,7 @@ fn reads_only_the_requested_range_and_rejects_changed_objects() {
                 object.read_range(2, 5).unwrap_err().kind(),
                 ErrorKind::InvalidData
             );
-            let reopened = S3Object::open(&bucket, key).unwrap();
+            let reopened = S3Object::open(&location, &settings).unwrap();
             assert_ne!(object.etag(), reopened.etag());
             assert_eq!(reopened.read_range(2, 5).unwrap(), b"CDE");
         });

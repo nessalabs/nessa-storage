@@ -1,0 +1,10 @@
+[package]
+name = "nessa-storage-reader"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+description = "Concurrent byte-range cache for immutable media objects"
+
+[dependencies]
+lru = { version = "0.19.2", default-features = false }
+nessa-storage-core = { path = "../core" }

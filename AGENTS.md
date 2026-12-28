@@ -1,0 +1,18 @@
+# Working in Nessa Storage
+
+[CODING_STANDARDS.md](CODING_STANDARDS.md) owns the engineering rules. This page points contributors to the applicable sections and commands.
+
+## Before changing a feature
+
+1. Read [change size and gates](CODING_STANDARDS.md#change-size-and-gates) and [ownership](CODING_STANDARDS.md#ownership-and-dependencies).
+2. Find the affected layer in the [module map](docs/ARCHITECTURE.md) and the existing rule in [design/features](design/features). Start with [reading a remote object](design/features/storage/reads.md) for the example.
+3. For a full change, follow [rules and evidence](CODING_STANDARDS.md#rules-and-evidence) and [ordering and failure](CODING_STANDARDS.md#ordering-and-failure) before implementing it. Review [external effects](CODING_STANDARDS.md#external-effects) when adding an adapter.
+4. For a dependency, support tool or CI change, read [dependency review](CODING_STANDARDS.md#dependency-review) and [public repository hygiene](CODING_STANDARDS.md#public-repository-hygiene).
+
+## Run the work
+
+Follow the [setup and command reference](README.md#development). Use `just test plan` to inspect the rules, `just test unit` while editing and `just test spec` for clean-revision evidence. The [justfile](justfile) is the command entry point. The [macOS instructions](apps/macos/README.md) cover the desktop build.
+
+## Before handoff
+
+Follow [review and completion](CODING_STANDARDS.md#review-and-completion). Include the revision checked, the scenarios exercised, any real services or devices used, and any remaining gaps. Reconcile the [module map](docs/ARCHITECTURE.md), the [read design](docs/design.md) and affected [state pages](docs/state/README.md).

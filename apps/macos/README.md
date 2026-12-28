@@ -4,12 +4,12 @@ The launcher mounts one S3 video as a read-only volume and opens it in Finder. T
 
 ## Build
 
-On macOS 14 or newer, install the Xcode command-line tools, the repository's Rust toolchain, `pkgconf`, and [macFUSE](https://macfuse.github.io/). Complete any macFUSE approval prompts in System Settings. The Rust build locates macFUSE through `pkg-config --modversion fuse`.
+On macOS 14 or newer, install the Xcode command-line tools, Rust 1.97 or newer, `pkgconf`, and [macFUSE](https://macfuse.github.io/). Complete any macFUSE approval prompts in System Settings. The Rust build locates macFUSE through `pkg-config --modversion fuse`.
 
-From the repository root:
+From the repository root, build the CLI and then the launcher.
 
 ```sh
-cargo build --release -p nessa-storage
+cargo build --release --locked -p nessa-storage
 ./apps/macos/package.sh
 ```
 
@@ -33,3 +33,11 @@ Start the app from that session.
 Enter the video’s `s3://bucket/path/clip.mov` URI and click **Mount Video**. When the drive is ready, click **Open in Finder**, then open the displayed file in your video player.
 
 Close the video and any Finder preview before clicking **Unmount** or choosing **Quit Nessa Storage**. If macOS reports the volume is busy, the app stays open so you can close the files and retry.
+
+## Testing and layers
+
+Run `just test swift` from the repository root with Swift 6 and the [development tools](../../README.md#development). On Linux, this checks [domain transitions](Sources/NessaStorageDomain/MountState.swift) and [session orchestration](Sources/NessaStorageApplication/MountController.swift) using fake effects. It requires no S3 account or macFUSE installation. On macOS, SwiftPM also includes the desktop executable.
+
+[MountPresentation](Sources/NessaStorage/MountPresentation.swift) maps typed state to the copy and icons displayed by SwiftUI. [MacLauncherEffects](Sources/NessaStorage/MacLauncherEffects.swift) implements the platform calls. See the [launcher lifecycle](../../docs/state/launcher.md) for cleanup and quit behavior.
+
+For an interactive check, use a disposable object. Verify that Finder opens the expected read-only file, seek in a player, hold the file open during unmount, then close it and retry. Check that the child exits and the temporary directory is removed.

@@ -38,6 +38,32 @@ cargo test --locked --workspace
 ./scripts/floci-media-smoke.sh
 ```
 
-The Linux smoke test also requires Docker, FFmpeg, Python 3 with boto3, curl and the standard Linux command-line utilities including `fusermount3`. It starts an isolated [Floci](https://github.com/floci-io/floci) container on loopback, uploads a generated silent MOV, checks the bytes and read-only mount, compares three decoded frames against the original, and checks that the mount transferred less than the full object. The temporary media and container are removed on exit.
+The Linux smoke test also requires Docker Engine 28 or newer, FFmpeg, Python 3 with boto3, curl and the standard Linux command-line utilities including `fusermount3`. It starts an isolated [Floci](https://github.com/floci-io/floci) container on loopback, uploads a generated silent MOV, checks the bytes and read-only mount, compares three decoded frames against the original, and checks that the mount transferred less than the full object. The temporary media and container are removed on exit.
 
 See [read semantics, design references and performance experiments](docs/design.md) for how the reader works and what to measure next.
+
+## Development
+
+Use Python 3.11+, [uv](https://docs.astral.sh/uv/), Git, curl and shasum alongside the build prerequisites. The bootstrap installs pinned versions of `just`, `cargo-nextest` and `spec-test` under your user account. It replaces those three commands in `~/.local/bin`. These tools are for development only.
+
+```sh
+./scripts/setup-tools.sh
+export PATH="$HOME/.local/bin:$PATH"
+just test plan
+just test unit
+```
+
+| Command | What it checks |
+| --- | --- |
+| `just test` or `just test unit` | Locked Rust workspace tests while editing |
+| `just test plan` | Inspect the feature rules |
+| `just test spec` | Run Nextest and verify fresh evidence at a clean Git revision, including a missing-scenario negative control |
+| `just test ci` | Check architecture, formatting, Clippy, spec evidence and doctests |
+| `just test integration` | Exercise a Linux kernel mount, an isolated S3 emulator and video seeks |
+| `just test all` | Combine the Rust CI and Linux integration checks |
+| `just test swift` | Check Swift boundaries and run the launcher domain and application scenarios with Swift 6 |
+| `just up` and `just down` | Start and remove the disposable development Floci container on `127.0.0.1:4566` |
+
+Use `just up` for interactive experiments with Docker Engine 28 or newer. Earlier versions have a [localhost publishing limitation](https://docs.docker.com/engine/network/port-publishing/). Its storage is temporary and `just down` discards its contents. For that emulator only, use a dedicated shell with `AWS_ENDPOINT_URL=http://127.0.0.1:4566`, `AWS_ACCESS_KEY_ID=test`, `AWS_SECRET_ACCESS_KEY=test` and `AWS_REGION=us-east-1`. The integration suite starts separate instances on ephemeral ports and supplies its own credentials. It does not require `just up`.
+
+The Swift suite runs separately on Linux and macOS. The desktop executable requires macOS. See [contributor guidance](AGENTS.md), [the module map](docs/ARCHITECTURE.md) and [the read specification](design/features/storage/reads.md) before changing behavior.

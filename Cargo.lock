@@ -1224,6 +1224,7 @@ dependencies = [
  "clap",
  "nessa-storage-core",
  "nessa-storage-mount",
+ "nessa-storage-reader",
  "nessa-storage-s3",
  "serde_json",
 ]
@@ -1231,9 +1232,6 @@ dependencies = [
 [[package]]
 name = "nessa-storage-core"
 version = "0.1.0"
-dependencies = [
- "lru 0.19.2",
-]
 
 [[package]]
 name = "nessa-storage-mount"
@@ -1242,8 +1240,17 @@ dependencies = [
  "fuser",
  "libc",
  "nessa-storage-core",
+ "nessa-storage-reader",
  "signal-hook",
  "tempfile",
+]
+
+[[package]]
+name = "nessa-storage-reader"
+version = "0.1.0"
+dependencies = [
+ "lru 0.19.2",
+ "nessa-storage-core",
 ]
 
 [[package]]
@@ -1253,7 +1260,10 @@ dependencies = [
  "aws-sdk-s3",
  "aws-smithy-runtime-api",
  "aws-smithy-types",
+ "bytes",
+ "http-body",
  "nessa-storage-core",
+ "nessa-storage-reader",
  "tokio",
  "url",
 ]

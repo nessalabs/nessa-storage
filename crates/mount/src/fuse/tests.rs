@@ -1,6 +1,6 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use nessa_storage_core::RangeSource;
+use nessa_storage_reader::RangeSource;
 
 use super::*;
 
@@ -24,70 +24,148 @@ fn byte_at(offset: u64) -> u8 {
     (offset % 251) as u8
 }
 
-fn fixture() -> (SingleFile, Arc<SyntheticSource>) {
+fn fixture() -> (Arc<Reader>, Arc<SyntheticSource>) {
     let source = Arc::new(SyntheticSource::default());
     let reader = Arc::new(Reader::new(source.clone(), SIZE, 4096, 256 * 1024).unwrap());
-    (SingleFile::new(reader, "video.mp4"), source)
+    (reader, source)
+}
+
+const REQUESTED: &str = "mount";
+const CANONICAL: &str = "/canonical/mount";
+const ATTRIBUTES: Attributes = Attributes {
+    now: SystemTime::UNIX_EPOCH,
+    uid: 1001,
+    gid: 1002,
+};
+
+enum Target {
+    Missing,
+    File,
+    Symlink,
+    Nonempty,
+    Empty,
+}
+
+struct FakeHost {
+    target: Target,
+    calls: Vec<&'static str>,
+    session: Option<(SingleFile, Config)>,
+}
+
+impl FakeHost {
+    fn new(target: Target) -> Self {
+        Self {
+            target,
+            calls: Vec::new(),
+            session: None,
+        }
+    }
+}
+
+impl MountHost for FakeHost {
+    fn is_directory(&mut self, path: &Path) -> io::Result<bool> {
+        assert_eq!(path.as_os_str(), REQUESTED);
+        self.calls.push("is_directory");
+        match self.target {
+            Target::Missing => Err(io::ErrorKind::NotFound.into()),
+            Target::File | Target::Symlink => Ok(false),
+            Target::Nonempty | Target::Empty => Ok(true),
+        }
+    }
+
+    fn canonicalize(&mut self, path: &Path) -> io::Result<PathBuf> {
+        assert_eq!(path, Path::new(REQUESTED));
+        self.calls.push("canonicalize");
+        Ok(PathBuf::from(CANONICAL))
+    }
+
+    fn is_empty(&mut self, path: &Path) -> io::Result<bool> {
+        assert_eq!(path, Path::new(CANONICAL));
+        self.calls.push("is_empty");
+        Ok(matches!(self.target, Target::Empty))
+    }
+
+    fn attributes(&mut self) -> Attributes {
+        self.calls.push("attributes");
+        ATTRIBUTES
+    }
+
+    fn serve(&mut self, path: &Path, filesystem: SingleFile, config: &Config) -> io::Result<()> {
+        assert_eq!(path, Path::new(CANONICAL));
+        self.calls.push("serve");
+        assert!(self.session.replace((filesystem, config.clone())).is_none());
+        Ok(())
+    }
+}
+
+fn fake_mount(reader: Arc<Reader>) -> (SingleFile, Config) {
+    let mut host = FakeHost::new(Target::Empty);
+    mount_with(&mut host, reader, "video.mp4", Path::new(REQUESTED)).unwrap();
+    assert_eq!(
+        host.calls,
+        [
+            "is_directory",
+            "canonicalize",
+            "is_empty",
+            "attributes",
+            "serve"
+        ]
+    );
+    host.session.unwrap()
 }
 
 #[test]
-fn validates_posix_filename_by_byte_length() {
-    for name in ["", ".", "..", "/video.mp4", "a/b", "a\0b"] {
-        assert!(validate_filename(name).is_err(), "{name:?}");
+fn spec_read_005_target_rejected() {
+    use io::ErrorKind;
+
+    let (reader, source) = fixture();
+    for (target, path, expected, calls) in [
+        (
+            Target::Missing,
+            REQUESTED,
+            ErrorKind::NotFound,
+            &["is_directory"][..],
+        ),
+        (
+            Target::File,
+            REQUESTED,
+            ErrorKind::InvalidInput,
+            &["is_directory"][..],
+        ),
+        (
+            Target::Symlink,
+            "mount/.",
+            ErrorKind::InvalidInput,
+            &["is_directory"][..],
+        ),
+        (
+            Target::Nonempty,
+            REQUESTED,
+            ErrorKind::DirectoryNotEmpty,
+            &["is_directory", "canonicalize", "is_empty"][..],
+        ),
+    ] {
+        let mut host = FakeHost::new(target);
+        let error =
+            mount_with(&mut host, reader.clone(), "video.mp4", Path::new(path)).unwrap_err();
+        assert_eq!(error.kind(), expected);
+        assert_eq!(host.calls, calls);
+        assert!(host.session.is_none());
     }
-    assert!(validate_filename(&"é".repeat(128)).is_err());
-    for name in ["video.mp4", "back\\slash", ".hidden", &"a".repeat(255)] {
-        validate_filename(name).unwrap();
-    }
-}
 
-#[test]
-fn rejects_nonempty_missing_file_and_symlink_mountpoints() {
-    let temp = tempfile::tempdir().unwrap();
-    let mountpoint = temp.path().join("mount");
-    assert_eq!(
-        empty_directory(&mountpoint).unwrap_err().kind(),
-        io::ErrorKind::NotFound
-    );
-    fs::create_dir(&mountpoint).unwrap();
-    assert_eq!(
-        empty_directory(&mountpoint).unwrap(),
-        mountpoint.canonicalize().unwrap()
-    );
-    let symlink = temp.path().join("alias");
-    std::os::unix::fs::symlink(&mountpoint, &symlink).unwrap();
-    assert!(empty_directory(&symlink).is_err());
-    assert!(empty_directory(&symlink.join(".")).is_err());
-
-    let file = mountpoint.join(".existing");
-    fs::write(&file, b"keep").unwrap();
-    assert!(empty_directory(&file).is_err());
-
-    let (filesystem, source) = fixture();
-    assert_eq!(
-        crate::mount(filesystem.reader, &filesystem.name, &mountpoint)
-            .unwrap_err()
-            .kind(),
-        io::ErrorKind::DirectoryNotEmpty
-    );
-    assert_eq!(fs::read(&file).unwrap(), b"keep");
+    let mut host = FakeHost::new(Target::Empty);
+    let error = mount_with(&mut host, reader, "..", Path::new(REQUESTED)).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    assert!(host.calls.is_empty());
+    assert!(host.session.is_none());
     assert_eq!(source.reads.load(Ordering::Relaxed), 0);
 }
 
 #[test]
-fn config_is_read_only_and_uses_supported_worker_count() {
-    let config = config();
-    assert!(config.mount_options.contains(&MountOption::RO));
-    assert_eq!(config.acl, fuser::SessionACL::Owner);
-    let workers = if cfg!(target_os = "linux") { 4 } else { 1 };
-    assert_eq!(config.n_threads.unwrap_or(1), workers);
-}
-
-#[test]
-fn maps_sparse_reads_and_clamps_eof() {
-    let (filesystem, source) = fixture();
+fn spec_read_005_sparse_seek() {
+    let (reader, source) = fixture();
+    let (filesystem, _) = fake_mount(reader);
     assert_eq!(filesystem.attr(FILE).unwrap().size, SIZE);
-    assert_eq!(filesystem.attr(FILE).unwrap().perm, 0o400);
     assert!(filesystem.read_file(FILE, u64::MAX, 32).unwrap().is_empty());
     assert!(filesystem.read_file(FILE, 0, 0).unwrap().is_empty());
     assert_eq!(source.reads.load(Ordering::Relaxed), 0);
@@ -112,7 +190,7 @@ fn maps_sparse_reads_and_clamps_eof() {
 }
 
 #[test]
-fn propagates_upstream_read_error() {
+fn spec_read_005_upstream_failure() {
     struct Unavailable;
 
     impl RangeSource for Unavailable {
@@ -122,21 +200,61 @@ fn propagates_upstream_read_error() {
     }
 
     let reader = Arc::new(Reader::new(Arc::new(Unavailable), SIZE, 4096, 0).unwrap());
-    let filesystem = SingleFile::new(reader, "object");
+    let (filesystem, _) = fake_mount(reader);
     assert_eq!(
-        filesystem.read_file(FILE, 0, 1).unwrap_err(),
+        filesystem.read_file(FILE, DISTANT_OFFSET, 1).unwrap_err(),
         Errno::ETIMEDOUT
     );
+}
+
+#[test]
+fn spec_read_005_read_only() {
+    let (reader, source) = fixture();
+    let (filesystem, config) = fake_mount(reader);
+    assert!(config.mount_options.contains(&MountOption::RO));
+    assert_eq!(config.acl, fuser::SessionACL::Owner);
+    let workers = if cfg!(target_os = "linux") { 4 } else { 1 };
+    assert_eq!(config.n_threads.unwrap_or(1), workers);
+
+    let entries = filesystem.dir_entries(INodeNo::ROOT).unwrap();
+    assert_eq!(entries.map(|(_, _, name)| name), [".", "..", "video.mp4"]);
+    let attr = filesystem
+        .lookup_entry(INodeNo::ROOT, OsStr::new("video.mp4"))
+        .unwrap();
+    assert_eq!(attr.ino, FILE);
+    assert_eq!(attr.kind, FileType::RegularFile);
+    assert_eq!(
+        (attr.uid, attr.gid, attr.mtime, attr.perm),
+        (ATTRIBUTES.uid, ATTRIBUTES.gid, ATTRIBUTES.now, 0o400)
+    );
+    assert_eq!(
+        filesystem
+            .lookup_entry(INodeNo::ROOT, OsStr::new("missing"))
+            .unwrap_err(),
+        Errno::ENOENT
+    );
+    filesystem
+        .open_file(FILE, OpenFlags(libc::O_RDONLY))
+        .unwrap();
+    for flags in [libc::O_WRONLY, libc::O_RDWR, libc::O_RDONLY | libc::O_TRUNC] {
+        assert_eq!(
+            filesystem.open_file(FILE, OpenFlags(flags)),
+            Err(Errno::EROFS)
+        );
+    }
+    assert_eq!(source.reads.load(Ordering::Relaxed), 0);
 }
 
 #[cfg(target_os = "linux")]
 #[test]
 #[ignore = "requires /dev/fuse and permission to mount"]
 fn linux_kernel_exposes_seekable_read_only_file() {
+    use std::fs;
     use std::io::{Read, Seek, SeekFrom};
 
     let temp = tempfile::tempdir().unwrap();
-    let (filesystem, source) = fixture();
+    let (reader, source) = fixture();
+    let filesystem = SingleFile::new(reader, "video.mp4", native::Native.attributes());
     let mount = fuser::spawn_mount(filesystem, temp.path(), &config()).unwrap();
 
     let entries: Vec<_> = fs::read_dir(temp.path())

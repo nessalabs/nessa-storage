@@ -1,0 +1,5 @@
+[profile.spec]
+retries = 0
+
+[profile.spec.junit]
+path = "junit.xml"

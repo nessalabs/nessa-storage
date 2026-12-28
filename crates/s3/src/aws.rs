@@ -1,0 +1,270 @@
+use std::{
+    io::{self, ErrorKind},
+    ops::Range,
+    time::Duration,
+};
+
+use aws_sdk_s3::{
+    Client, Config,
+    config::{Credentials, Region, StalledStreamProtectionConfig},
+    error::SdkError,
+};
+use aws_smithy_runtime_api::{
+    box_error::BoxError,
+    client::{
+        interceptors::{Intercept, context::BeforeDeserializationInterceptorContextRef},
+        runtime_components::RuntimeComponents,
+    },
+};
+use aws_smithy_types::config_bag::ConfigBag;
+use nessa_storage_core::ObjectLocation;
+use url::{Host, Url};
+
+use crate::runtime::RequestRuntime;
+
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+pub(super) struct Metadata {
+    pub size: u64,
+    pub etag: String,
+}
+
+pub(super) struct AwsTransport {
+    client: Client,
+    runtime: RequestRuntime,
+}
+
+impl AwsTransport {
+    pub fn from_settings(settings: &S3Settings) -> io::Result<Self> {
+        Self::new(settings.client(), REQUEST_TIMEOUT)
+    }
+
+    pub fn new(client: Client, timeout: Duration) -> io::Result<Self> {
+        Ok(Self {
+            client,
+            runtime: RequestRuntime::new(timeout)?,
+        })
+    }
+
+    pub fn head(&self, location: &ObjectLocation) -> io::Result<Metadata> {
+        let request = self
+            .client
+            .head_object()
+            .bucket(location.bucket())
+            .key(location.key());
+        self.runtime.run(async move {
+            let response = request
+                .send()
+                .await
+                .map_err(|error| request_error("HEAD", error))?;
+            let size = response
+                .content_length()
+                .and_then(|size| u64::try_from(size).ok())
+                .ok_or_else(|| invalid_data("S3 HEAD is missing a valid Content-Length"))?;
+            let etag = response
+                .e_tag()
+                .filter(|etag| is_strong_etag(etag))
+                .ok_or_else(|| invalid_data("S3 HEAD is missing a strong ETag"))?
+                .to_owned();
+            Ok(Metadata { size, etag })
+        })
+    }
+
+    pub fn read_range(
+        &self,
+        location: &ObjectLocation,
+        etag: &str,
+        range: Range<u64>,
+        size: u64,
+    ) -> io::Result<Vec<u8>> {
+        let Range { start, end } = range;
+        let length = usize::try_from(end - start)
+            .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "S3 range is too large"))?;
+        let last = end - 1;
+        let expected_range = format!("bytes {start}-{last}/{size}");
+        let request = self
+            .client
+            .get_object()
+            .bucket(location.bucket())
+            .key(location.key())
+            .range(format!("bytes={start}-{last}"))
+            .if_match(etag);
+        let etag = etag.to_owned();
+
+        self.runtime.run(async move {
+            let mut response = request
+                .customize()
+                .interceptor(RequirePartialContent)
+                .send()
+                .await
+                .map_err(|error| request_error("range GET", error))?;
+
+            // Some S3-compatible services do not enforce If-Match.
+            if response.e_tag() != Some(etag.as_str()) {
+                return Err(invalid_data("S3 object ETag changed or is missing"));
+            }
+            if response.content_range() != Some(expected_range.as_str()) {
+                return Err(invalid_data("S3 returned an unexpected Content-Range"));
+            }
+            if response.content_length() != i64::try_from(length).ok() {
+                return Err(invalid_data("S3 returned an unexpected Content-Length"));
+            }
+
+            let mut bytes = Vec::new();
+            while let Some(chunk) = response.body.next().await {
+                let chunk =
+                    chunk.map_err(|_| invalid_data("S3 response body ended with an error"))?;
+                if chunk.len() > length - bytes.len() {
+                    return Err(invalid_data("S3 response body exceeds the requested range"));
+                }
+                bytes.try_reserve(chunk.len()).map_err(io::Error::other)?;
+                bytes.extend_from_slice(&chunk);
+            }
+            if bytes.len() != length {
+                return Err(invalid_data(
+                    "S3 response body is shorter than the requested range",
+                ));
+            }
+            Ok(bytes)
+        })
+    }
+}
+
+#[derive(Debug)]
+struct RequirePartialContent;
+
+impl Intercept for RequirePartialContent {
+    fn name(&self) -> &'static str {
+        "RequirePartialContent"
+    }
+
+    fn read_before_deserialization(
+        &self,
+        context: &BeforeDeserializationInterceptorContextRef<'_>,
+        _: &RuntimeComponents,
+        _: &mut ConfigBag,
+    ) -> Result<(), BoxError> {
+        let status = context.response().status().as_u16();
+        if (200..300).contains(&status) && status != 206 {
+            return Err(invalid_data("S3 did not return Partial Content").into());
+        }
+        Ok(())
+    }
+}
+
+pub struct S3Settings {
+    credentials: Credentials,
+    region: Region,
+    endpoint: Option<Url>,
+}
+
+impl S3Settings {
+    pub fn new(
+        access_key_id: String,
+        secret_access_key: String,
+        session_token: Option<String>,
+        region: Option<String>,
+        endpoint: Option<&str>,
+    ) -> io::Result<Self> {
+        if access_key_id.is_empty() {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "set AWS_ACCESS_KEY_ID",
+            ));
+        }
+        if secret_access_key.is_empty() {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "set AWS_SECRET_ACCESS_KEY",
+            ));
+        }
+        Ok(Self {
+            credentials: Credentials::new(
+                access_key_id,
+                secret_access_key,
+                session_token,
+                None,
+                "explicit",
+            ),
+            region: Region::new(region.unwrap_or_else(|| "us-east-1".to_owned())),
+            endpoint: endpoint.map(validate_endpoint).transpose()?,
+        })
+    }
+
+    fn client(&self) -> Client {
+        let mut config = Config::builder()
+            .behavior_version_latest()
+            .region(self.region.clone())
+            .credentials_provider(self.credentials.clone())
+            // Let the deadline in run report a stalled transfer as TimedOut.
+            .stalled_stream_protection(
+                StalledStreamProtectionConfig::enabled()
+                    .grace_period(REQUEST_TIMEOUT)
+                    .build(),
+            );
+        if let Some(endpoint) = &self.endpoint {
+            config = config
+                .endpoint_url(endpoint.as_str())
+                .force_path_style(true);
+        }
+        Client::from_conf(config.build())
+    }
+}
+
+fn validate_endpoint(value: &str) -> io::Result<Url> {
+    let invalid = || io::Error::new(ErrorKind::InvalidInput, "invalid AWS_ENDPOINT_URL");
+    let endpoint = Url::parse(value).map_err(|_| invalid())?;
+    let loopback = match endpoint.host() {
+        Some(Host::Ipv4(addr)) => addr.is_loopback(),
+        Some(Host::Ipv6(addr)) => addr.is_loopback(),
+        Some(Host::Domain(host)) => host == "localhost",
+        None => return Err(invalid()),
+    };
+    if !(endpoint.scheme() == "https" || (endpoint.scheme() == "http" && loopback))
+        || !endpoint.username().is_empty()
+        || endpoint.password().is_some()
+        || endpoint.query().is_some()
+        || endpoint.fragment().is_some()
+    {
+        return Err(invalid());
+    }
+    Ok(endpoint)
+}
+
+fn is_strong_etag(value: &str) -> bool {
+    value
+        .strip_prefix('"')
+        .and_then(|value| value.strip_suffix('"'))
+        .is_some_and(|value| {
+            !value.is_empty()
+                && value
+                    .bytes()
+                    .all(|b| b == b'!' || (b'#'..=b'~').contains(&b) || b >= 0x80)
+        })
+}
+
+fn invalid_data(message: &'static str) -> io::Error {
+    io::Error::new(ErrorKind::InvalidData, message)
+}
+
+fn request_error<E>(
+    operation: &'static str,
+    error: SdkError<E, aws_sdk_s3::config::http::HttpResponse>,
+) -> io::Error {
+    let status = error
+        .raw_response()
+        .map(|response| response.status().as_u16());
+    let kind = match status {
+        Some(403) => ErrorKind::PermissionDenied,
+        Some(404) => ErrorKind::NotFound,
+        Some(412 | 416) => ErrorKind::InvalidData,
+        _ if matches!(error, SdkError::TimeoutError(_)) => ErrorKind::TimedOut,
+        _ => ErrorKind::Other,
+    };
+    let message = match status {
+        Some(412) => "S3 object ETag no longer matches".to_owned(),
+        Some(status) => format!("S3 {operation} failed (HTTP {status})"),
+        None => format!("S3 {operation} failed"),
+    };
+    io::Error::new(kind, message)
+}

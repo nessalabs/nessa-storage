@@ -15,7 +15,10 @@ done
 [[ -c /dev/fuse && -r /dev/fuse && -w /dev/fuse ]] || fail 'A usable /dev/fuse is required.'
 python3 -E -c 'import boto3' || fail 'Install boto3 for python3 before running this test.'
 
-repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+scripts=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+source "$scripts/floci-common.sh"
+floci_require_docker_28
+repo=$(cd -- "$scripts/.." && pwd)
 if [[ -z ${NESSA_BIN:-} ]]; then
     command -v cargo >/dev/null || fail 'Cargo or NESSA_BIN is required.'
     (
@@ -53,7 +56,7 @@ cleanup() {
         wait "$mount_pid" 2>/dev/null || true
     fi
     if [[ -s $cidfile ]]; then
-        timeout 10s docker rm -fv "$(< "$cidfile")" >/dev/null || status=1
+        floci_remove "$(< "$cidfile")" || status=1
     fi
     if timeout 3s mountpoint -q -- "$mount_dir"; then
         printf 'Could not unmount %s\n' "$mount_dir" >&2
@@ -75,27 +78,11 @@ timeout 60s ffmpeg -nostdin -hide_banner -loglevel error \
 object_size=$(stat -c %s -- "$media")
 printf 'Generated a %s-byte MOV fixture.\n' "$object_size"
 
-# Floci 2.7.0 on its own ephemeral localhost port.
-image=floci/floci@sha256:a1e100040c3930a17ac3cf475a26688bd9c11b87ddfed37a3064259312338687
-timeout 180s docker run --detach --rm --cidfile "$cidfile" \
-    --publish 127.0.0.1::4566 "$image" >/dev/null
+floci_start '' media --cidfile "$cidfile" >/dev/null
 container=$(< "$cidfile")
-endpoint=$(timeout 10s docker port "$container" 4566/tcp)
-[[ $endpoint =~ ^127\.0\.0\.1:[0-9]+$ ]] || fail "Unexpected Floci endpoint: $endpoint"
-export AWS_ENDPOINT_URL="http://$endpoint"
-export AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test
-export AWS_REGION=us-east-1 AWS_DEFAULT_REGION=us-east-1 AWS_EC2_METADATA_DISABLED=true
-export AWS_CONFIG_FILE=/dev/null AWS_SHARED_CREDENTIALS_FILE=/dev/null
-export NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost
-unset AWS_SESSION_TOKEN AWS_PROFILE AWS_DEFAULT_PROFILE
-
-for ((attempt = 0; attempt < 60; attempt++)); do
-    if curl --noproxy '*' --max-time 1 --fail --silent "$AWS_ENDPOINT_URL/_floci/health" >/dev/null; then
-        break
-    fi
-    sleep 0.25
-done
-((attempt < 60)) || fail 'Floci did not become ready.'
+endpoint=$(floci_endpoint "$container")
+floci_wait "$endpoint"
+floci_test_env "$endpoint"
 
 bucket=nessa-storage-smoke
 key="media/${media##*/}"

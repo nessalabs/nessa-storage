@@ -1,4 +1,6 @@
 import AppKit
+import NessaStorageApplication
+import NessaStorageDomain
 import SwiftUI
 
 @main
@@ -16,16 +18,19 @@ struct NessaStorageApp: App {
 
 @MainActor
 final class LauncherDelegate: NSObject, NSApplicationDelegate {
-    let mount = MountController()
+    let mount = MountPresentation(controller: MountController(effects: MacLauncherEffects()))
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        mount.prepareToQuit()
+        switch mount.controller.prepareToQuit() {
+        case .now: .terminateNow
+        case .afterUnmount: .terminateLater
+        }
     }
 }
 
 @MainActor
 private struct LauncherView: View {
-    @ObservedObject var mount: MountController
+    let mount: MountPresentation
     @State private var object = ""
 
     var body: some View {
@@ -50,22 +55,22 @@ private struct LauncherView: View {
                     .labelsHidden()
                     .textFieldStyle(.roundedBorder)
                     .font(.system(.body, design: .monospaced))
-                    .disabled(mount.phase.isActive)
+                    .disabled(mount.isActive)
                     .onSubmit(startMount)
             }
 
             HStack(alignment: .top, spacing: 8) {
-                if mount.phase.isPending {
+                if mount.isPending {
                     ProgressView()
                         .controlSize(.small)
                         .accessibilityHidden(true)
                 } else {
-                    Image(systemName: mount.phase.symbol)
-                        .foregroundStyle(mount.phase == .failed ? Color.orange : Color.secondary)
+                    Image(systemName: mount.symbol)
+                        .foregroundStyle(mount.state.phase == .failed ? Color.orange : Color.secondary)
                         .accessibilityHidden(true)
                 }
 
-                Text(mount.status)
+                Text(mount.message)
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -74,17 +79,17 @@ private struct LauncherView: View {
 
             HStack {
                 Spacer()
-                switch mount.phase {
+                switch mount.state.phase {
                 case .idle, .failed:
                     Button("Mount Video", action: startMount)
                         .buttonStyle(.borderedProminent)
                         .keyboardShortcut(.defaultAction)
-                        .disabled(!MountController.isObjectURL(object))
+                        .disabled(object.isEmpty)
                 case .mounting:
-                    Button("Cancel", action: mount.unmount)
+                    Button("Cancel", action: mount.controller.unmount)
                 case .mounted:
-                    Button("Unmount", action: mount.unmount)
-                    Button("Open in Finder", action: mount.openInFinder)
+                    Button("Unmount", action: mount.controller.unmount)
+                    Button("Open in Finder", action: mount.controller.openInFinder)
                         .buttonStyle(.borderedProminent)
                         .keyboardShortcut(.defaultAction)
                 case .unmounting:
@@ -99,7 +104,6 @@ private struct LauncherView: View {
     }
 
     private func startMount() {
-        guard !mount.phase.isActive, MountController.isObjectURL(object) else { return }
-        mount.start(object: object)
+        mount.controller.start(object: object)
     }
 }

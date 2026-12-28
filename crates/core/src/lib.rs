@@ -1,327 +1,154 @@
-//! Blocking, concurrent byte-range reads from an immutable object.
-//!
-//! Each reader caches aligned blocks in memory. Reads batch adjacent missing
-//! blocks within the requested range into calls of up to 1 MiB and 256 blocks.
-//! Larger configured blocks are fetched individually. Concurrent reads share
-//! in-flight blocks. A reader limits simultaneous source requests to eight.
-//! The cache lock is released before calling the source.
-//!
-//! The cache budget limits retained payload bytes. Read results and data
-//! being fetched or consumed by active reads can use additional memory.
+//! Object naming and range arithmetic for immutable media objects.
 
-use lru::LruCache;
-use std::collections::HashMap;
-use std::io;
-use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::fmt;
+use std::num::NonZeroUsize;
+use std::ops::Range;
+use std::str::FromStr;
 
-const MAX_BATCH_BYTES: usize = 1024 * 1024;
-const MAX_BATCH_BLOCKS: usize = 256;
-const MAX_IN_FLIGHT: usize = 8;
+const MAX_KEY_BYTES: usize = 1024;
 
-type Block = Arc<[u8]>;
-type BatchResult = Result<Vec<Block>, Arc<io::Error>>;
+/// Maximum UTF-8 byte length of a mounted filename.
+pub const MAX_FILENAME_BYTES: usize = 255;
 
-/// Supplies exact byte ranges from a single immutable object version.
-///
-/// Implementations must support simultaneous calls on disjoint ranges and
-/// return exactly `end - start` bytes. The reader requests nonempty ranges
-/// bounded by the size supplied to [Reader::new].
-pub trait RangeSource: Send + Sync {
-    /// Reads the half-open byte range `[start, end)`.
-    fn read_range(&self, start: u64, end: u64) -> io::Result<Vec<u8>>;
+/// An invalid object location or mount filename.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DomainError {
+    /// The location lacks the required URI scheme or separator.
+    InvalidObjectUri,
+    /// The bucket is empty or contains an unsupported character.
+    InvalidBucket,
+    /// The key is empty, too long, or contains a null character.
+    InvalidKey,
+    /// The filename is not a valid single path component.
+    InvalidFilename,
 }
 
-/// Cumulative cache counters and current cache occupancy for one reader.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct Stats {
-    /// Requested blocks served by the resident cache.
-    pub hits: u64,
-    /// Requested blocks absent from the cache, including shared in-flight blocks.
-    pub misses: u64,
-    /// Source requests started, including failed and in-flight requests.
-    pub fetches: u64,
-    /// Bytes returned by source requests, including malformed responses.
-    pub fetched_bytes: u64,
-    /// Payload bytes currently retained in the resident cache.
-    pub resident_bytes: u64,
-    /// Resident blocks removed to stay within the cache budget.
-    pub evictions: u64,
+impl fmt::Display for DomainError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let message = match self {
+            Self::InvalidObjectUri => "expected s3://bucket/key",
+            Self::InvalidBucket => "expected an S3 bucket name",
+            Self::InvalidKey => "expected an S3 object key of 1–1024 bytes without NUL",
+            Self::InvalidFilename => {
+                "expected a single filename of 1–255 bytes without slash or NUL"
+            }
+        };
+        formatter.write_str(message)
+    }
 }
 
-/// Reads and caches ranges for one immutable object version.
-///
-/// Give each object version its own reader and share that reader across
-/// threads to reuse blocks and coordinate concurrent reads.
-pub struct Reader {
-    source: Arc<dyn RangeSource>,
-    size: u64,
-    block_size: u64,
-    cache_bytes: u64,
-    max_batch_blocks: u64,
-    state: Mutex<State>,
-    fetch_slot_available: Condvar,
+impl std::error::Error for DomainError {}
+
+/// A bucket and literal object key parsed from an S3 URI.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ObjectLocation {
+    bucket: String,
+    key: String,
 }
 
-struct State {
-    cached: LruCache<u64, Block>,
-    pending: HashMap<u64, Arc<Flight>>,
-    in_flight: usize,
-    stats: Stats,
-}
+impl FromStr for ObjectLocation {
+    type Err = DomainError;
 
-struct Flight {
-    first_block: u64,
-    end_block: u64,
-    result: OnceLock<BatchResult>,
-}
+    fn from_str(uri: &str) -> Result<Self, Self::Err> {
+        let (bucket, key) = uri
+            .strip_prefix("s3://")
+            .and_then(|location| location.split_once('/'))
+            .ok_or(DomainError::InvalidObjectUri)?;
 
-enum Lookup {
-    Cached(Block),
-    Pending(Arc<Flight>),
-    Fetch(Arc<Flight>),
-}
-
-impl Reader {
-    /// Creates a reader for an object of the given size.
-    ///
-    /// The block size must be positive, and the largest block in the object
-    /// must fit in a byte vector. A zero cache budget disables retention
-    /// while keeping in-flight sharing. Blocks larger than the cache budget
-    /// can still be read and are released when active reads finish with them.
-    pub fn new(
-        source: Arc<dyn RangeSource>,
-        size: u64,
-        block_size: usize,
-        cache_bytes: usize,
-    ) -> io::Result<Self> {
-        if block_size == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "block size must be positive",
-            ));
+        if bucket.is_empty()
+            || !bucket
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-'))
+        {
+            return Err(DomainError::InvalidBucket);
         }
-
-        if size.min(block_size as u64) > isize::MAX as u64 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "the largest block exceeds the maximum byte vector length",
-            ));
+        if key.is_empty() || key.len() > MAX_KEY_BYTES || key.contains('\0') {
+            return Err(DomainError::InvalidKey);
         }
-
         Ok(Self {
-            source,
-            size,
-            block_size: block_size as u64,
-            cache_bytes: cache_bytes as u64,
-            max_batch_blocks: (MAX_BATCH_BYTES / block_size).clamp(1, MAX_BATCH_BLOCKS) as u64,
-            state: Mutex::new(State {
-                cached: LruCache::unbounded(),
-                pending: HashMap::new(),
-                in_flight: 0,
-                stats: Stats::default(),
-            }),
-            fetch_slot_available: Condvar::new(),
+            bucket: bucket.to_owned(),
+            key: key.to_owned(),
         })
     }
+}
 
-    /// Returns the pinned object's size in bytes.
-    pub fn size(&self) -> u64 {
+impl ObjectLocation {
+    /// Returns the bucket from the location.
+    pub fn bucket(&self) -> &str {
+        &self.bucket
+    }
+
+    /// Returns the key with its original characters.
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+
+    /// Returns the final component of the key if it can be mounted as a filename.
+    pub fn filename(&self) -> Result<&str, DomainError> {
+        let name = self.key.rsplit('/').next().unwrap_or_default();
+        validate_filename(name)?;
+        Ok(name)
+    }
+}
+
+/// Validates a single filename for a mount.
+pub fn validate_filename(name: &str) -> Result<(), DomainError> {
+    if matches!(name, "" | "." | "..")
+        || name.len() > MAX_FILENAME_BYTES
+        || name.contains(['/', '\0'])
+    {
+        return Err(DomainError::InvalidFilename);
+    }
+    Ok(())
+}
+
+/// The size and aligned block layout of one object.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BlockLayout {
+    size: u64,
+    block_size: NonZeroUsize,
+}
+
+impl BlockLayout {
+    /// Describes an object of the given size with a positive block size.
+    pub fn new(size: u64, block_size: NonZeroUsize) -> Self {
+        Self { size, block_size }
+    }
+
+    /// Returns the size of the object in bytes.
+    pub fn size(self) -> u64 {
         self.size
     }
 
-    /// Returns a snapshot of this reader's statistics.
-    pub fn stats(&self) -> Stats {
-        self.state.lock().unwrap().stats
+    /// Returns the configured aligned block size in bytes.
+    pub fn block_size(self) -> usize {
+        self.block_size.get()
     }
 
-    /// Reads up to `length` bytes starting at `offset`.
-    ///
-    /// Reads that cross EOF are truncated. Empty reads and offsets at or
-    /// beyond EOF return an empty vector without contacting the source.
-    /// Results larger than a byte vector can hold return an invalid input
-    /// error. Failed fetches are shared by current waiters and can be retried
-    /// by later reads.
-    pub fn read_at(&self, offset: u64, length: usize) -> io::Result<Vec<u8>> {
-        let end = self.size.min(offset.saturating_add(length as u64));
-        let mut output = Vec::new();
-        if offset >= end {
-            return Ok(output);
-        }
-
-        if end - offset > isize::MAX as u64 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "read exceeds the maximum byte vector length",
-            ));
-        }
-
-        let end_block = (end - 1) / self.block_size + 1;
-        let mut cursor = offset;
-        while cursor < end {
-            let block = cursor / self.block_size;
-            let flight = match self.lookup(block, end_block) {
-                Lookup::Cached(bytes) => {
-                    cursor = self.append_block(&mut output, &bytes, cursor, end)?;
-                    continue;
-                }
-                Lookup::Pending(flight) => flight,
-                Lookup::Fetch(flight) => {
-                    self.fetch(&flight);
-                    flight
-                }
-            };
-
-            let blocks = flight.result.wait().as_ref().map_err(copy_io_error)?;
-            let first = (block - flight.first_block) as usize;
-            for bytes in &blocks[first..] {
-                cursor = self.append_block(&mut output, bytes, cursor, end)?;
-                if cursor == end {
-                    break;
-                }
-            }
-        }
-
-        Ok(output)
+    /// Clips a requested byte range to the object size.
+    pub fn clip_read(self, offset: u64, length: usize) -> Range<u64> {
+        offset.min(self.size)..offset.saturating_add(length as u64).min(self.size)
     }
 
-    fn append_block(
-        &self,
-        output: &mut Vec<u8>,
-        block: &[u8],
-        cursor: u64,
-        end: u64,
-    ) -> io::Result<u64> {
-        let start = (cursor % self.block_size) as usize;
-        let count = (block.len() - start).min((end - cursor) as usize);
-        output
-            .try_reserve(count)
-            .map_err(|error| io::Error::new(io::ErrorKind::OutOfMemory, error))?;
-        output.extend_from_slice(&block[start..start + count]);
-        Ok(cursor + count as u64)
+    /// Returns the block index containing the supplied byte offset.
+    pub fn block_index(self, offset: u64) -> u64 {
+        offset / self.block_size.get() as u64
     }
 
-    fn lookup(&self, block: u64, end_block: u64) -> Lookup {
-        let mut state = self.state.lock().unwrap();
-        loop {
-            if let Some(bytes) = state.cached.get(&block).cloned() {
-                state.stats.hits = state.stats.hits.saturating_add(1);
-                return Lookup::Cached(bytes);
-            }
-            if let Some(flight) = state.pending.get(&block).cloned() {
-                let misses = end_block.min(flight.end_block) - block;
-                state.stats.misses = state.stats.misses.saturating_add(misses);
-                return Lookup::Pending(flight);
-            }
-            if state.in_flight < MAX_IN_FLIGHT {
-                break;
-            }
-            // Recheck after waking in case another reader fetched this block
-            // while no capacity was available.
-            state = self.fetch_slot_available.wait(state).unwrap();
-        }
-
-        let limit = end_block.min(block.saturating_add(self.max_batch_blocks));
-        let mut batch_end = block + 1;
-        while batch_end < limit
-            && !state.cached.contains(&batch_end)
-            && !state.pending.contains_key(&batch_end)
-        {
-            batch_end += 1;
-        }
-
-        let flight = Arc::new(Flight {
-            first_block: block,
-            end_block: batch_end,
-            result: OnceLock::new(),
-        });
-        for slot in block..batch_end {
-            state.pending.insert(slot, Arc::clone(&flight));
-        }
-
-        state.in_flight += 1;
-        state.stats.misses = state.stats.misses.saturating_add(batch_end - block);
-        state.stats.fetches = state.stats.fetches.saturating_add(1);
-        Lookup::Fetch(flight)
+    /// Returns the byte offset within the block containing the supplied offset.
+    pub fn offset_in_block(self, offset: u64) -> usize {
+        (offset % self.block_size.get() as u64) as usize
     }
 
-    fn fetch(&self, flight: &Flight) {
-        let start = flight.first_block * self.block_size;
-        let end = self
-            .size
-            .min(flight.end_block.saturating_mul(self.block_size));
-        let response = catch_unwind(AssertUnwindSafe(|| self.source.read_range(start, end)));
-        let response = match response {
-            Ok(response) => response,
-            Err(panic) => {
-                self.finish(
-                    flight,
-                    Err(Arc::new(io::Error::other("range source panicked"))),
-                    0,
-                );
-                resume_unwind(panic);
-            }
-        };
-
-        let fetched_bytes = response.as_ref().map_or(0, |bytes| bytes.len() as u64);
-        let result = response.and_then(|bytes| {
-            let expected = end - start;
-            if fetched_bytes != expected {
-                let kind = if fetched_bytes < expected {
-                    io::ErrorKind::UnexpectedEof
-                } else {
-                    io::ErrorKind::InvalidData
-                };
-                return Err(io::Error::new(
-                    kind,
-                    format!(
-                        "range {start}..{end} returned {fetched_bytes} bytes, expected {expected}"
-                    ),
-                ));
-            }
-
-            Ok(bytes
-                .chunks(self.block_size as usize)
-                .map(Arc::from)
-                .collect())
-        });
-        self.finish(flight, result.map_err(Arc::new), fetched_bytes);
+    /// Returns the exclusive block index covering bytes before this end offset.
+    pub fn end_block(self, end: u64) -> u64 {
+        end.min(self.size).div_ceil(self.block_size.get() as u64)
     }
 
-    fn finish(&self, flight: &Flight, result: BatchResult, fetched_bytes: u64) {
-        let mut state = self.state.lock().unwrap();
-        state.stats.fetched_bytes = state.stats.fetched_bytes.saturating_add(fetched_bytes);
-
-        if let Ok(blocks) = &result {
-            for (index, bytes) in (flight.first_block..flight.end_block).zip(blocks) {
-                let size = bytes.len() as u64;
-                if size > self.cache_bytes {
-                    continue;
-                }
-                while state.stats.resident_bytes > self.cache_bytes - size {
-                    let (_, evicted) = state.cached.pop_lru().expect("resident cache is nonempty");
-                    state.stats.resident_bytes -= evicted.len() as u64;
-                    state.stats.evictions = state.stats.evictions.saturating_add(1);
-                }
-                state.cached.put(index, Arc::clone(bytes));
-                state.stats.resident_bytes += size;
-            }
-        }
-        for index in flight.first_block..flight.end_block {
-            state.pending.remove(&index);
-        }
-        flight
-            .result
-            .set(result)
-            .expect("a range batch is completed once");
-        state.in_flight -= 1;
-        self.fetch_slot_available.notify_all();
-    }
-}
-
-fn copy_io_error(error: &Arc<io::Error>) -> io::Error {
-    match error.raw_os_error() {
-        Some(code) => io::Error::from_raw_os_error(code),
-        None => io::Error::new(error.kind(), Arc::clone(error)),
+    /// Returns the byte boundary for a block index, clamped to EOF.
+    pub fn boundary(self, block: u64) -> u64 {
+        block
+            .saturating_mul(self.block_size.get() as u64)
+            .min(self.size)
     }
 }

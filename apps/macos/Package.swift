@@ -4,6 +4,18 @@ import PackageDescription
 let package = Package(
     name: "NessaStorage",
     platforms: [.macOS(.v14)],
-    products: [.executable(name: "NessaStorage", targets: ["NessaStorage"])],
-    targets: [.executableTarget(name: "NessaStorage")]
+    targets: [
+        .target(name: "NessaStorageDomain"),
+        .target(name: "NessaStorageApplication", dependencies: ["NessaStorageDomain"]),
+        .testTarget(name: "NessaStorageDomainTests", dependencies: ["NessaStorageDomain"]),
+        .testTarget(name: "NessaStorageTests", dependencies: ["NessaStorageApplication", "NessaStorageDomain"]),
+    ]
 )
+
+#if os(macOS)
+package.products.append(.executable(name: "NessaStorage", targets: ["NessaStorage"]))
+package.targets.append(.executableTarget(
+    name: "NessaStorage",
+    dependencies: ["NessaStorageApplication", "NessaStorageDomain"]
+))
+#endif

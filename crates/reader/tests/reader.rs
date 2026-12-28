@@ -1,5 +1,6 @@
-use nessa_storage_core::{RangeSource, Reader, Stats};
+use nessa_storage_reader::{RangeSource, Reader, Stats};
 use std::io;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex};
@@ -48,7 +49,7 @@ fn aligns_and_batches_misses_without_speculative_reads() {
 }
 
 #[test]
-fn limits_source_batch_size() {
+fn spec_read_002_zero_budget() {
     let source = Arc::new(RecordingSource::default());
     let block_size = 256 * 1024;
     let reader = Reader::new(source.clone(), 5 * block_size, block_size as usize, 0).unwrap();
@@ -58,15 +59,21 @@ fn limits_source_batch_size() {
         reader.read_at(1, (end - 1) as usize).unwrap(),
         sample(1, end)
     );
+    assert_eq!(reader.read_at(1, 1).unwrap(), sample(1, 2));
     assert_eq!(
         *source.calls.lock().unwrap(),
-        [(0, 4 * block_size), (4 * block_size, 5 * block_size)]
+        [
+            (0, 4 * block_size),
+            (4 * block_size, 5 * block_size),
+            (0, block_size)
+        ]
     );
     assert_eq!(reader.stats().resident_bytes, 0);
+    assert_eq!(reader.stats().hits, 0);
 }
 
 #[test]
-fn applies_lru_to_the_payload_budget() {
+fn spec_read_002_eviction() {
     let source = Arc::new(RecordingSource::default());
     let reader = Reader::new(source.clone(), 14, 4, 8).unwrap();
 
@@ -160,11 +167,17 @@ fn rejects_invalid_responses_and_retries_the_whole_batch() {
     );
 }
 
+enum FirstFetch {
+    Success,
+    Failure,
+    Panic,
+}
+
 struct BlockingSource {
     calls: Sender<(u64, u64)>,
     release: Mutex<Receiver<()>>,
     first: AtomicUsize,
-    fail: bool,
+    first_fetch: FirstFetch,
 }
 
 impl RangeSource for BlockingSource {
@@ -173,45 +186,54 @@ impl RangeSource for BlockingSource {
         self.calls.send((start, end)).unwrap();
         if first {
             self.release.lock().unwrap().recv_timeout(TIMEOUT).unwrap();
-            if self.fail {
-                return Err(io::ErrorKind::ConnectionReset.into());
+            match self.first_fetch {
+                FirstFetch::Success => {}
+                FirstFetch::Failure => return Err(io::ErrorKind::ConnectionReset.into()),
+                FirstFetch::Panic => panic!("test source panic"),
             }
         }
         Ok(sample(start, end))
     }
 }
 
-fn concurrent_reads(fail: bool) {
+fn blocked_reader(
+    first_fetch: FirstFetch,
+    cache_bytes: usize,
+) -> (Arc<Reader>, Receiver<(u64, u64)>, Sender<()>) {
     let (calls_send, calls_receive) = channel();
     let (release_send, release_receive) = channel();
     let source = Arc::new(BlockingSource {
         calls: calls_send,
         release: Mutex::new(release_receive),
         first: AtomicUsize::new(0),
-        fail,
+        first_fetch,
     });
-    let reader = Arc::new(Reader::new(source, 32, 4, 0).unwrap());
+    let reader = Arc::new(Reader::new(source, 32, 4, cache_bytes).unwrap());
+    (reader, calls_receive, release_send)
+}
 
-    let lead = reader.clone();
-    let lead = thread::spawn(move || lead.read_at(2, 8));
-    assert_eq!(calls_receive.recv_timeout(TIMEOUT).unwrap(), (0, 12));
-
-    let overlap = reader.clone();
-    let overlap = thread::spawn(move || overlap.read_at(5, 4));
-    let disjoint = reader.clone();
-    let disjoint = thread::spawn(move || disjoint.read_at(17, 1));
-    assert_eq!(calls_receive.recv_timeout(TIMEOUT).unwrap(), (16, 20));
-    assert_eq!(disjoint.join().unwrap().unwrap(), sample(17, 18));
-
+fn wait_for_misses(reader: &Reader, expected: u64) {
     let deadline = Instant::now() + TIMEOUT;
-    while reader.stats().misses != 6 {
+    while reader.stats().misses != expected {
         assert!(
             Instant::now() < deadline,
             "overlapping read did not join the batch"
         );
         thread::yield_now();
     }
-    assert_eq!(reader.stats().fetches, 2);
+}
+
+fn concurrent_reads(first_fetch: FirstFetch) {
+    let fail = matches!(first_fetch, FirstFetch::Failure);
+    let (reader, calls_receive, release_send) = blocked_reader(first_fetch, 0);
+    let lead = reader.clone();
+    let lead = thread::spawn(move || lead.read_at(2, 8));
+    assert_eq!(calls_receive.recv_timeout(TIMEOUT).unwrap(), (0, 12));
+
+    let overlap = reader.clone();
+    let overlap = thread::spawn(move || overlap.read_at(5, 4));
+    wait_for_misses(&reader, 5);
+    assert_eq!(reader.stats().fetches, 1);
     release_send.send(()).unwrap();
 
     let lead = lead.join().unwrap();
@@ -224,20 +246,79 @@ fn concurrent_reads(fail: bool) {
     } else {
         assert_eq!(lead.unwrap(), sample(2, 10));
         assert_eq!(overlap.unwrap(), sample(5, 9));
-        assert_eq!(reader.stats().fetched_bytes, 16);
+        assert_eq!(reader.stats().fetched_bytes, 12);
     }
     assert_eq!(reader.stats().resident_bytes, 0);
     assert!(calls_receive.try_recv().is_err());
 }
 
 #[test]
-fn shares_overlapping_batches_without_blocking_disjoint_sources() {
-    concurrent_reads(false);
+fn spec_read_002_shared_miss() {
+    concurrent_reads(FirstFetch::Success);
 }
 
 #[test]
-fn shares_in_flight_errors_and_allows_retries() {
-    concurrent_reads(true);
+fn spec_read_002_failed_retry() {
+    concurrent_reads(FirstFetch::Failure);
+}
+
+#[test]
+fn spec_read_002_source_panic() {
+    let (reader, calls_receive, release_send) = blocked_reader(FirstFetch::Panic, 16);
+    let (leader_done, leader_result) = channel();
+    let lead = reader.clone();
+    thread::spawn(move || {
+        let result = catch_unwind(AssertUnwindSafe(|| lead.read_at(2, 8)));
+        leader_done.send(result).unwrap();
+    });
+    assert_eq!(calls_receive.recv_timeout(TIMEOUT).unwrap(), (0, 12));
+
+    let (waiter_done, waiter_result) = channel();
+    let waiter = reader.clone();
+    thread::spawn(move || {
+        waiter_done.send(waiter.read_at(5, 4)).unwrap();
+    });
+    wait_for_misses(&reader, 5);
+    assert_eq!(reader.stats().fetches, 1);
+    release_send.send(()).unwrap();
+
+    let panic = leader_result.recv_timeout(TIMEOUT).unwrap().unwrap_err();
+    assert_eq!(panic.downcast_ref::<&str>(), Some(&"test source panic"));
+    let error = waiter_result.recv_timeout(TIMEOUT).unwrap().unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::Other);
+    assert_eq!(error.to_string(), "range source panicked");
+    assert_eq!(reader.stats().resident_bytes, 0);
+    assert_eq!(reader.stats().fetched_bytes, 0);
+
+    let (retry_done, retry_result) = channel();
+    let retry = reader.clone();
+    thread::spawn(move || {
+        retry_done.send(retry.read_at(5, 4)).unwrap();
+    });
+    assert_eq!(calls_receive.recv_timeout(TIMEOUT).unwrap(), (4, 12));
+    assert_eq!(
+        retry_result.recv_timeout(TIMEOUT).unwrap().unwrap(),
+        sample(5, 9)
+    );
+    assert_eq!(reader.stats().fetches, 2);
+    assert_eq!(reader.stats().resident_bytes, 8);
+}
+
+#[test]
+fn spec_read_002_disjoint_progress() {
+    let (reader, calls_receive, release_send) = blocked_reader(FirstFetch::Success, 0);
+    let lead = reader.clone();
+    let lead = thread::spawn(move || lead.read_at(2, 8));
+    assert_eq!(calls_receive.recv_timeout(TIMEOUT).unwrap(), (0, 12));
+
+    let disjoint = reader.clone();
+    let disjoint = thread::spawn(move || disjoint.read_at(17, 1));
+    assert_eq!(calls_receive.recv_timeout(TIMEOUT).unwrap(), (16, 20));
+    assert_eq!(disjoint.join().unwrap().unwrap(), sample(17, 18));
+
+    release_send.send(()).unwrap();
+    assert_eq!(lead.join().unwrap().unwrap(), sample(2, 10));
+    assert_eq!(reader.stats().fetches, 2);
 }
 
 #[test]

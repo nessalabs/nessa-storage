@@ -4,7 +4,7 @@ use std::io;
 use std::path::Path;
 use std::sync::Arc;
 
-use nessa_storage_core::Reader;
+use nessa_storage_reader::Reader;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod fuse;
