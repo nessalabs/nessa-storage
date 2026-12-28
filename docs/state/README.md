@@ -3,14 +3,17 @@ id: storage
 title: Nessa Storage
 kind: system
 status: implemented
-summary: The CLI streams single objects and synchronizes versioned project directories with chunked files.
+summary: The CLI streams single objects and synchronizes versioned project directories with chunked files and paged indexes.
 parent: null
-sourceRevision: "917985fad38cb67dc4283ea8bef05abacd0a0748"
+sourceRevision: "840c2369b6c85e0b4fd1d8232247abf7afe9583d"
 sources:
   - crates/cli/src/main.rs
   - crates/cli/src/commands.rs
   - crates/cli/src/project.rs
   - crates/project/src/workspace.rs
+  - crates/mount/src/fuse/project/flush.rs
+  - crates/records/src/pages.rs
+  - crates/s3/src/project.rs
   - crates/mount/src/fuse/project.rs
   - crates/core/src/lib.rs
   - crates/mount/src/fuse.rs
@@ -35,13 +38,13 @@ flowchart LR
     Mount --> Reader
     Reader --> S3[S3 range source]
     CLI --> Projects[Project workspace]
-    Projects --> Journal[Private recovery journal]
-    Projects --> Revisions[Immutable S3 revisions]
+    Projects -->|Grouped saves| Journal[Private recovery journal]
+    Projects -->|Payload and index| Revisions[Immutable S3 revisions]
 ```
 
 ## Mount a project
 
-The [project workspace](projects.md) journals local changes, publishes batches of changed chunks and adopts peer revisions. The CLI can also list history and read a specific version without a mount. The macOS launcher runs the single-object command.
+The [project workspace](projects.md) shares a journal sync across overlapping flushes, publishes changed chunks and index pages, and adopts peer revisions. The CLI can also list history and read a specific version without a mount. The macOS launcher runs the single-object command.
 
 ## Mount one source
 
