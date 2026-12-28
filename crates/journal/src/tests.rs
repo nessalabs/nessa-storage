@@ -4,8 +4,9 @@ use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt, symlink};
 use std::sync::Arc;
 
-use nessa_storage_project::local_blob;
-use nessa_storage_project::{Entry, Journal, Pending, Publish, Snapshot, Span, Store, Workspace};
+use nessa_storage_project::{
+    Entry, Journal, Pending, Publish, Snapshot, Span, Store, Tree, Workspace, local_blob,
+};
 
 use nessa_storage_records::encode_pending;
 
@@ -54,6 +55,146 @@ fn pending() -> Pending {
         local: [("file.txt".to_owned(), entry())].into(),
         attempt: None,
     }
+}
+
+struct UncertainAppend(FileJournal);
+
+impl Journal for UncertainAppend {
+    fn load(&self) -> io::Result<Option<Pending>> {
+        self.0.load()
+    }
+
+    fn save(&self, pending: &Pending) -> io::Result<()> {
+        self.0.save_with_sync(
+            pending,
+            |_| Err(io::Error::from(io::ErrorKind::TimedOut)),
+            |_| panic!("the later group must append to the existing journal"),
+        )
+    }
+
+    fn clear(&self) -> io::Result<()> {
+        self.0.clear()
+    }
+}
+
+fn open_workspace(journal: impl Journal + 'static) -> io::Result<Workspace> {
+    Workspace::open(
+        Arc::new(UnavailablePublisher),
+        Arc::new(journal),
+        AUTHOR.to_owned(),
+    )
+}
+
+fn grouped_files(files: [(&str, &[u8]); 2]) -> [(Tree, Tree); 2] {
+    files.map(|(path, data)| {
+        let file = Entry::File {
+            blob: local_blob(data.to_vec()),
+            executable: false,
+        };
+        (Tree::new(), [(path.to_owned(), file)].into())
+    })
+}
+
+fn assert_group_staged(workspace: &Workspace, edits: &[(Tree, Tree)]) -> io::Result<()> {
+    let outcomes = workspace.stage_group(edits)?;
+    assert_eq!(outcomes.len(), edits.len());
+    for outcome in outcomes {
+        assert!(outcome?.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn spec_group_003_restart() -> io::Result<()> {
+    let dir = private_dir()?;
+    let path = dir.path().join("work.pending");
+    let files = [
+        ("first.txt", b"first".as_slice()),
+        ("second.txt", b"second"),
+    ];
+    let workspace = open_workspace(FileJournal::open(&path, PROJECT)?)?;
+    assert_group_staged(&workspace, &grouped_files(files))?;
+    assert!(fs::read(&path)?.starts_with(MAGIC));
+    drop(workspace);
+
+    let recovered = open_workspace(FileJournal::open(&path, PROJECT)?)?;
+    assert!(recovered.dirty());
+    assert_eq!(recovered.revision(), 0);
+    let tree = recovered.tree();
+    assert_eq!(tree.len(), files.len());
+    for (path, expected) in files {
+        let Entry::File { blob, .. } = &tree[path] else {
+            panic!("group should recover {path} as a file");
+        };
+        assert_eq!(&*recovered.read(blob)?, expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn spec_group_003_interrupted() -> io::Result<()> {
+    let dir = private_dir()?;
+    let path = dir.path().join("work.pending");
+    let workspace = open_workspace(FileJournal::open(&path, PROJECT)?)?;
+    let first = grouped_files([("first.txt", b"one"), ("second.txt", b"two")]);
+    let second = grouped_files([("third.txt", b"three"), ("fourth.txt", b"four")]);
+    assert_group_staged(&workspace, &first)?;
+    let checkpoint = fs::read(&path)?;
+    assert_group_staged(&workspace, &second)?;
+    let prefix = fs::read(&path)?;
+    assert!(prefix.starts_with(&checkpoint));
+    assert!(prefix.len() > checkpoint.len());
+    let acknowledged: Tree = first
+        .into_iter()
+        .chain(second)
+        .flat_map(|(_, tree)| tree)
+        .collect();
+    assert_eq!(*workspace.tree(), acknowledged);
+    drop(workspace);
+
+    let later = grouped_files([("fifth.txt", b"five"), ("sixth.txt", b"six")]);
+    let workspace = open_workspace(UncertainAppend(FileJournal::open(&path, PROJECT)?))?;
+    assert_eq!(
+        workspace.stage_group(&later).unwrap_err().kind(),
+        io::ErrorKind::TimedOut
+    );
+    assert_eq!(*workspace.tree(), acknowledged);
+    let complete = fs::read(&path)?;
+    assert_eq!(
+        workspace.stage_group(&later).unwrap_err().kind(),
+        io::ErrorKind::Other
+    );
+    assert_eq!(*workspace.tree(), acknowledged);
+    assert_eq!(fs::read(&path)?, complete);
+    assert!(complete.starts_with(&prefix));
+    assert!(complete.len() > prefix.len() + HEADER_BYTES);
+    drop(workspace);
+
+    let mut corrupt = complete.clone();
+    corrupt[prefix.len() + HEADER_BYTES] ^= 1;
+    fs::write(&path, &corrupt)?;
+    assert_eq!(
+        FileJournal::open(&path, PROJECT).err().unwrap().kind(),
+        io::ErrorKind::InvalidData
+    );
+    assert_eq!(fs::read(&path)?, corrupt);
+
+    let mut updated = acknowledged.clone();
+    updated.extend(later.iter().flat_map(|(_, tree)| tree.clone()));
+    for end in [prefix.len() + 1, complete.len() - 1, complete.len()] {
+        fs::write(&path, &complete[..end])?;
+        let recovered = open_workspace(FileJournal::open(&path, PROJECT)?)?;
+        if end == complete.len() {
+            assert_eq!(*recovered.tree(), updated);
+        } else {
+            assert_eq!(*recovered.tree(), acknowledged, "cut at byte {end}");
+            assert_eq!(fs::read(&path)?, prefix);
+        }
+        assert_group_staged(&recovered, &later)?;
+        assert_eq!(*recovered.tree(), updated);
+        assert_eq!(fs::read(&path)?, complete);
+    }
+    Ok(())
 }
 
 #[test]

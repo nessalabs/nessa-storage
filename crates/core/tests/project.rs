@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use nessa_storage_core::project::{
     Blob, CHUNK_BYTES, Entry, MAX_CHUNKS, MAX_ENTRIES, MAX_FILE_BYTES, MAX_PATH_BYTES,
-    MAX_PENDING_BYTES, MAX_WHOLE_BYTES, ProjectError, Span, Tree, merge, merge_file,
+    MAX_PENDING_BYTES, MAX_WHOLE_BYTES, ProjectError, Span, Tree, TreeUsage, merge, merge_file,
     validate_author, validate_blob, validate_path, validate_tree,
 };
 
@@ -98,6 +98,64 @@ fn spec_project_001_invalid_tree() {
 }
 
 #[test]
+fn tree_with_valid_siblings_reports_invalid_paths_before_missing_parents() {
+    let siblings = tree([
+        ("root", Entry::Directory),
+        ("root/a", stored(1)),
+        ("root/b", stored(2)),
+    ]);
+    for path in ["root/c\0", "root/c/..", "root/c//leaf", "root/b/c\0"] {
+        let mut entries = siblings.clone();
+        entries.insert(path.into(), stored(3));
+        let expected = Err(ProjectError::InvalidPath(path.into()));
+        assert_eq!(validate_path(path), expected);
+        assert_eq!(validate_tree(&entries), expected);
+    }
+
+    for path in ["root/b/leaf", "root/c/leaf"] {
+        let mut entries = siblings.clone();
+        entries.insert(path.into(), stored(3));
+        validate_path(path).unwrap();
+        assert_eq!(
+            validate_tree(&entries),
+            Err(ProjectError::MissingDirectory(path.into()))
+        );
+    }
+
+    let mut entries = siblings;
+    entries.insert("root/c\0".into(), Entry::Directory);
+    entries.insert("root/c\0/leaf".into(), stored(3));
+    assert_eq!(
+        validate_tree(&entries),
+        Err(ProjectError::InvalidPath("root/c\0".into()))
+    );
+}
+
+#[test]
+fn sibling_leaves_still_obey_the_total_path_length_limit() {
+    let mut entries = Tree::new();
+    let mut parent = String::new();
+    for component in ["a", "b", "c", "d"] {
+        if !parent.is_empty() {
+            parent.push('/');
+        }
+        parent.push_str(&component.repeat(250));
+        entries.insert(parent.clone(), Entry::Directory);
+    }
+    let leaf_limit = MAX_PATH_BYTES - parent.len() - 1;
+    let valid = format!("{parent}/{}", "a".repeat(leaf_limit));
+    entries.insert(valid, stored(1));
+    validate_tree(&entries).unwrap();
+
+    let invalid = format!("{parent}/{}", "b".repeat(leaf_limit + 1));
+    entries.insert(invalid.clone(), stored(2));
+    assert_eq!(
+        validate_tree(&entries),
+        Err(ProjectError::InvalidPath(invalid))
+    );
+}
+
+#[test]
 fn spec_project_001_bounds() {
     let long_component = "é".repeat(128);
     assert_eq!(
@@ -122,6 +180,7 @@ fn spec_project_001_bounds() {
         Err(ProjectError::InvalidPath(beyond_limit))
     );
 
+    assert_eq!(MAX_ENTRIES, 20_480);
     let mut entries: Tree = (0..MAX_ENTRIES)
         .map(|number| (number.to_string(), Entry::Directory))
         .collect();
@@ -521,4 +580,15 @@ fn spec_chunk_001_budget() {
     validate_tree(&pending).unwrap();
     pending.insert("extra".into(), local(1));
     assert_eq!(validate_tree(&pending), Err(ProjectError::PendingTooLarge));
+}
+
+#[test]
+fn tree_usage_rejects_a_previous_entry_larger_than_the_measured_budget() {
+    let empty = TreeUsage::validate(&Tree::new()).unwrap();
+    let full = stored_part(1, CHUNK_BYTES);
+    let stored_chunks = file(chunked([full.clone(), full], CHUNK_BYTES * 2));
+    for previous in [local(1), stored_chunks] {
+        let result = empty.replacing("file", Some(&previous), &Entry::Directory);
+        assert!(matches!(result, Err(ProjectError::InvalidPreviousEntry(path)) if path == "file"));
+    }
 }

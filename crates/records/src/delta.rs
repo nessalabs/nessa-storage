@@ -232,17 +232,23 @@ fn tree_delta(
     next: &Tree,
     encode: &mut impl FnMut(&Blob) -> io::Result<Span>,
 ) -> io::Result<Changes> {
-    let mut changes = Vec::new();
-    for path in old.keys().filter(|path| !next.contains_key(*path)) {
-        changes.push((path.clone(), Change::Remove));
-    }
+    let mut previous = old.iter().peekable();
+    let mut removals = Vec::new();
+    let mut updates = Vec::new();
     for (path, entry) in next {
-        let previous = old.get(path);
-        if !previous.is_some_and(|previous| same_entry(previous, entry)) {
-            changes.push((path.clone(), entry_delta(previous, entry, encode)?));
+        while let Some((removed, _)) = previous.next_if(|(removed, _)| *removed < path) {
+            removals.push((removed.clone(), Change::Remove));
+        }
+        let matching = previous
+            .next_if(|(previous_path, _)| *previous_path == path)
+            .map(|(_, entry)| entry);
+        if !matching.is_some_and(|old_entry| same_entry(old_entry, entry)) {
+            updates.push((path.clone(), entry_delta(matching, entry, encode)?));
         }
     }
-    Ok(changes)
+    removals.extend(previous.map(|(path, _)| (path.clone(), Change::Remove)));
+    removals.append(&mut updates);
+    Ok(removals)
 }
 
 fn entry_delta(

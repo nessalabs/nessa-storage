@@ -26,7 +26,7 @@ use nessa_storage_project::{
     local_blob, read_range,
 };
 use nessa_storage_reader::RangeSource;
-use nessa_storage_records::{encode, index_size};
+use nessa_storage_records::{PageRoot, encode, encode_revision, index_size};
 
 use crate::{S3Object, S3Project, aws::AwsTransport, validate_project_location};
 
@@ -195,6 +195,7 @@ fn spec_read_003_timed_out() {
 
 #[derive(Debug)]
 struct ProjectGet {
+    revision: Option<u64>,
     range: String,
     if_match: Option<&'static str>,
     reply: HttpResponse,
@@ -204,6 +205,11 @@ struct ProjectGet {
 enum ProjectRequest {
     Get(Box<ProjectGet>),
     Put(usize),
+    PutRevision {
+        revision: u64,
+        body: Vec<u8>,
+        status: u16,
+    },
 }
 
 #[derive(Debug)]
@@ -219,6 +225,9 @@ impl HttpConnector for ProjectConnector {
         let reply = match expected {
             ProjectRequest::Get(expected) => {
                 assert_eq!(request.method(), "GET");
+                if let Some(revision) = expected.revision {
+                    assert_project_revision_key(&request, revision);
+                }
                 assert_eq!(
                     request.headers().get("range"),
                     Some(expected.range.as_str())
@@ -232,6 +241,17 @@ impl HttpConnector for ProjectConnector {
                 assert_eq!(request.body().bytes().unwrap().len(), length);
                 response(200, [("etag", ETAG)], SdkBody::empty())
             }
+            ProjectRequest::PutRevision {
+                revision,
+                body,
+                status,
+            } => {
+                assert_eq!(request.method(), "PUT");
+                assert_project_revision_key(&request, revision);
+                assert_eq!(request.headers().get("if-none-match"), Some("*"));
+                assert_eq!(request.body().bytes(), Some(body.as_slice()));
+                response(status, [("etag", ETAG)], SdkBody::empty())
+            }
         };
         HttpConnectorFuture::ready(Ok(reply))
     }
@@ -239,6 +259,7 @@ impl HttpConnector for ProjectConnector {
 
 fn project(reply: HttpResponse) -> S3Project {
     project_requests([ProjectGet {
+        revision: None,
         range: "bytes=-65536".into(),
         if_match: None,
         reply,
@@ -287,6 +308,7 @@ fn project_range(size: usize, start: usize, bytes: Vec<u8>) -> HttpResponse {
 fn suffix_get(record: &[u8]) -> ProjectGet {
     let start = record.len().saturating_sub(65_536);
     ProjectGet {
+        revision: None,
         range: "bytes=-65536".into(),
         if_match: None,
         reply: project_range(record.len(), start, record[start..].to_vec()),
@@ -295,6 +317,7 @@ fn suffix_get(record: &[u8]) -> ProjectGet {
 
 fn record_get(record_size: usize, start: usize, bytes: &[u8]) -> ProjectGet {
     ProjectGet {
+        revision: None,
         range: format!("bytes={start}-{}", start + bytes.len() - 1),
         if_match: Some(ETAG),
         reply: project_range(record_size, start, bytes.to_vec()),
@@ -702,4 +725,292 @@ fn project_refuses_a_span_larger_than_the_whole_file_limit_without_io() {
         ErrorKind::InvalidData
     );
     assert_eq!(calls.load(Ordering::Relaxed), 0);
+}
+
+fn assert_project_revision_key(request: &HttpRequest, revision: u64) {
+    let key = format!("/test-key/.nessa/revisions/{:020}", u64::MAX - revision);
+    assert!(request.uri().contains(&key));
+}
+
+fn paged_path(index: u32) -> String {
+    format!("{index:04}-{}", "a".repeat(220))
+}
+
+fn paged_candidate() -> Snapshot {
+    let file = local_file(b"historical bytes".to_vec());
+    let snapshot = Snapshot {
+        revision: 1,
+        author: "alice".into(),
+        tree: (0..600)
+            .map(|index| (paged_path(index), file.clone()))
+            .collect(),
+    };
+    edit_paged_revision(snapshot, 598, 1)
+}
+
+fn paged_revision() -> (Vec<u8>, Snapshot, PageRoot) {
+    let snapshot = paged_candidate();
+    let (record, snapshot, root) = encode_revision(&snapshot, None).unwrap();
+    let root = root.expect("paged initial revision");
+    assert!(root.pages().len() > 1);
+    assert!(record.len() > 65_536);
+    (record, snapshot, root)
+}
+
+fn edit_paged_revision(mut source: Snapshot, index: u32, revision: u64) -> Snapshot {
+    let Entry::File { executable, .. } = source.tree.get_mut(&paged_path(index)).unwrap() else {
+        panic!("expected file");
+    };
+    *executable = !*executable;
+    source.revision = revision;
+    source
+}
+
+fn paged_get(revision: u64, mut get: ProjectGet) -> ProjectGet {
+    let etag = match revision {
+        1 => "\"first\"",
+        2 => "\"second\"",
+        _ => "\"third\"",
+    };
+    get.revision = Some(revision);
+    get.if_match = get.if_match.map(|_| etag);
+    get.reply.headers_mut().insert("etag", etag);
+    get
+}
+
+fn page_range(record: &[u8], source_revision: u64, root: &PageRoot) -> Option<ProjectGet> {
+    let mut pages = root
+        .pages()
+        .iter()
+        .filter(|page| page.revision() == source_revision);
+    let start = pages.next()?.offset() as usize;
+    let (_, end) = root
+        .pages()
+        .iter()
+        .filter(|page| page.revision() == source_revision)
+        .fold((start, start), |(_, end), page| {
+            assert_eq!(page.offset() as usize, end);
+            (end, end + page.size() as usize)
+        });
+    let end = end.min(record.len().saturating_sub(65_536));
+    (start < end).then(|| {
+        paged_get(
+            source_revision,
+            record_get(record.len(), start, &record[start..end]),
+        )
+    })
+}
+
+#[test]
+fn spec_page_003_cold() {
+    let (first, base, base_root) = paged_revision();
+    let candidate = edit_paged_revision(base, 0, 2);
+    let (second, stored, root) = encode_revision(&candidate, Some(&base_root)).unwrap();
+    let root = root.expect("paged edit");
+    let mut requests = vec![
+        paged_get(2, suffix_get(&second)),
+        paged_get(1, suffix_get(&first)),
+    ];
+    requests.push(page_range(&first, 1, &root).expect("historical page range"));
+    requests.extend(page_range(&second, 2, &root));
+    let span = stored_span(&stored, &paged_path(599));
+    let payload = &first[span.offset as usize..(span.offset + span.size) as usize];
+    requests.push(paged_get(
+        1,
+        record_get(first.len(), span.offset as usize, payload),
+    ));
+    let total = requests.len();
+    let (project, calls) = project_requests(requests);
+    assert_eq!(project.revision(2).unwrap(), Some(stored));
+    assert_eq!(&*project.read(span).unwrap(), b"historical bytes");
+    assert_eq!(calls.load(Ordering::Relaxed), total);
+
+    let (payload_reader, calls) = project_requests([
+        paged_get(1, suffix_get(&first)),
+        paged_get(1, record_get(first.len(), span.offset as usize, payload)),
+    ]);
+    assert_eq!(&*payload_reader.read(span).unwrap(), b"historical bytes");
+    let past_payload = Span {
+        offset: span.size,
+        ..span
+    };
+    assert_eq!(
+        payload_reader.read(past_payload).unwrap_err().kind(),
+        ErrorKind::InvalidData
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+}
+
+#[test]
+fn spec_page_003_changed_page() {
+    let (first, base, base_root) = paged_revision();
+    let candidate = edit_paged_revision(base.clone(), 0, 2);
+    let (second, stored, root) = encode_revision(&candidate, Some(&base_root)).unwrap();
+    let root = root.expect("paged edit");
+    assert_eq!(
+        root.pages()
+            .iter()
+            .filter(|page| page.revision() == 2)
+            .count(),
+        1
+    );
+
+    let mut reads = vec![paged_get(1, suffix_get(&first))];
+    reads.extend(page_range(&first, 1, &base_root));
+    let mut requests: Vec<_> = reads
+        .into_iter()
+        .map(|get| ProjectRequest::Get(Box::new(get)))
+        .collect();
+    requests.push(ProjectRequest::PutRevision {
+        revision: 2,
+        body: second.clone(),
+        status: 200,
+    });
+    let mut reads = vec![paged_get(2, suffix_get(&second))];
+    reads.extend(page_range(&second, 2, &root));
+    requests.extend(
+        reads
+            .into_iter()
+            .map(|get| ProjectRequest::Get(Box::new(get))),
+    );
+    let total = requests.len();
+    let (project, calls) = project_connector(requests);
+    assert_eq!(project.revision(1).unwrap(), Some(base));
+    let Publish::Created(created) = project.publish(&candidate).unwrap() else {
+        panic!("expected a new revision");
+    };
+    assert_eq!(created, stored);
+    assert_eq!(project.revision(2).unwrap(), Some(stored));
+    assert_eq!(calls.load(Ordering::Relaxed), total);
+}
+
+#[test]
+fn spec_page_003_failed_fetch() {
+    let (record, stored, root) = paged_revision();
+    let mut changed = page_range(&record, 1, &root).expect("cold page range");
+    changed.reply.headers_mut().insert("etag", "\"changed\"");
+    let (project, calls) = project_requests([
+        paged_get(1, suffix_get(&record)),
+        changed,
+        paged_get(1, suffix_get(&record)),
+        page_range(&record, 1, &root).unwrap(),
+    ]);
+    assert_eq!(
+        project.revision(1).unwrap_err().kind(),
+        ErrorKind::InvalidData
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    assert_eq!(project.revision(1).unwrap(), Some(stored));
+    assert_eq!(calls.load(Ordering::Relaxed), 4);
+}
+
+#[test]
+fn spec_page_003_occupied() {
+    let (first, base, base_root) = paged_revision();
+    let candidate = edit_paged_revision(base.clone(), 0, 2);
+    let (second, rejected, rejected_root) = encode_revision(&candidate, Some(&base_root)).unwrap();
+    let third = edit_paged_revision(rejected, 599, 3);
+    let (third_body, stored, root) = encode_revision(&third, Some(&base_root)).unwrap();
+    let (bad_body, _, _) = encode_revision(&third, rejected_root.as_ref()).unwrap();
+    assert_ne!(third_body, bad_body);
+
+    let (project, calls) = project_connector([
+        ProjectRequest::Get(Box::new(paged_get(1, suffix_get(&first)))),
+        ProjectRequest::Get(Box::new(page_range(&first, 1, &base_root).unwrap())),
+        ProjectRequest::PutRevision {
+            revision: 2,
+            body: second,
+            status: 412,
+        },
+        ProjectRequest::PutRevision {
+            revision: 3,
+            body: third_body,
+            status: 200,
+        },
+    ]);
+    assert_eq!(project.revision(1).unwrap(), Some(base));
+    assert!(matches!(
+        project.publish(&candidate).unwrap(),
+        Publish::Occupied
+    ));
+    let Publish::Created(created) = project.publish(&third).unwrap() else {
+        panic!("expected a new revision");
+    };
+    assert!(
+        root.unwrap()
+            .pages()
+            .iter()
+            .all(|page| page.revision() != 2)
+    );
+    assert_eq!(created, stored);
+    assert_eq!(calls.load(Ordering::Relaxed), 4);
+}
+
+#[test]
+fn project_rejects_changed_validator_for_warm_pages() {
+    let (record, stored, root) = paged_revision();
+    let mut changed = paged_get(1, suffix_get(&record));
+    changed.reply.headers_mut().insert("etag", "\"replaced\"");
+    let (project, calls) = project_requests([
+        paged_get(1, suffix_get(&record)),
+        page_range(&record, 1, &root).unwrap(),
+        changed,
+        paged_get(1, suffix_get(&record)),
+    ]);
+    assert_eq!(project.revision(1).unwrap(), Some(stored.clone()));
+    assert_eq!(
+        project.revision(1).unwrap_err().kind(),
+        ErrorKind::InvalidData
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 3);
+    assert_eq!(project.revision(1).unwrap(), Some(stored));
+    assert_eq!(calls.load(Ordering::Relaxed), 4);
+}
+
+#[test]
+fn project_checks_cached_siblings_when_a_historical_page_misses() {
+    let (first, base, base_root) = paged_revision();
+    let edit = edit_paged_revision(base.clone(), 0, 2);
+    let (second, stored, root) = encode_revision(&edit, Some(&base_root)).unwrap();
+    let root = root.unwrap();
+    let mut reissued = base;
+    reissued.revision = 3;
+    let (third, _, third_root) = encode_revision(&reissued, Some(&base_root)).unwrap();
+    assert_eq!(third_root.unwrap().pages(), base_root.pages());
+
+    let alternative = edit_paged_revision(paged_candidate(), 598, 1);
+    let alternative = edit_paged_revision(alternative, 599, 1);
+    let (replaced, _, replacement_root) = encode_revision(&alternative, None).unwrap();
+    let replacement_root = replacement_root.unwrap();
+    assert_eq!(first.len(), replaced.len());
+    assert_eq!(base_root.pages()[0], replacement_root.pages()[0]);
+    assert_ne!(base_root.pages(), replacement_root.pages());
+
+    let mut requests = vec![
+        paged_get(2, suffix_get(&second)),
+        paged_get(1, suffix_get(&first)),
+        page_range(&first, 1, &root).unwrap(),
+    ];
+    requests.extend(page_range(&second, 2, &root));
+    let warm_calls = requests.len();
+    let mut changed = paged_get(1, suffix_get(&first));
+    changed.reply.headers_mut().insert("etag", "\"replaced\"");
+    requests.extend([
+        paged_get(3, suffix_get(&third)),
+        changed,
+        paged_get(3, suffix_get(&third)),
+        paged_get(1, suffix_get(&replaced)),
+    ]);
+    let (project, calls) = project_requests(requests);
+    assert_eq!(project.revision(2).unwrap(), Some(stored));
+    assert_eq!(
+        project.revision(3).unwrap_err().kind(),
+        ErrorKind::InvalidData
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), warm_calls + 2);
+    assert_eq!(
+        project.revision(3).unwrap_err().kind(),
+        ErrorKind::InvalidData
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), warm_calls + 4);
 }

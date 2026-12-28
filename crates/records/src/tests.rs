@@ -623,3 +623,104 @@ fn spec_chunk_008_malformed() {
         );
     }
 }
+
+#[test]
+fn spec_group_004_interleaved() {
+    let previous = Pending {
+        base: Snapshot::empty(),
+        local: Tree::from([
+            ("a-remove".into(), file(b"old", false)),
+            ("c-edit".into(), file(b"before", false)),
+            ("e-remove".into(), Entry::Directory),
+            ("g-keep".into(), file(b"kept", false)),
+            ("z-remove".into(), file(b"old", false)),
+        ]),
+        attempt: None,
+    };
+    let next = Pending {
+        base: Snapshot::empty(),
+        local: Tree::from([
+            ("b-add".into(), file(b"add", false)),
+            ("c-edit".into(), file(b"edit", true)),
+            ("f-add".into(), Entry::Directory),
+            ("g-keep".into(), previous.local["g-keep"].clone()),
+            ("h-copy".into(), file(b"add", true)),
+        ]),
+        attempt: None,
+    };
+    let index = concat!(
+        r#"{"identity":"project","base":{"revision":0,"author":"","changes":[]},"local":["#,
+        r#"["a-remove","remove"],["e-remove","remove"],["z-remove","remove"],"#,
+        r#"["b-add",{"set":{"file":{"span":{"revision":0,"offset":0,"size":3,"digest":"#,
+        r#""7e9e5ac30f2216fd0fd6f5faed316f2d5983361a4203c3330cfa46ef65bb4767"},"executable":false}}}],"#,
+        r#"["c-edit",{"set":{"file":{"span":{"revision":0,"offset":3,"size":4,"digest":"#,
+        r#""262121c5372be8af3ae6ff0d3d138d9e6e1249335222c7f0e02535e35073bb0b"},"executable":true}}}],"#,
+        r#"["f-add",{"set":"directory"}],"#,
+        r#"["h-copy",{"set":{"file":{"span":{"revision":0,"offset":0,"size":3,"digest":"#,
+        r#""7e9e5ac30f2216fd0fd6f5faed316f2d5983361a4203c3330cfa46ef65bb4767"},"executable":true}}}]],"#,
+        r#""attempt":null}"#,
+    );
+    let mut expected = b"addedit".to_vec();
+    expected.extend_from_slice(index.as_bytes());
+    expected.extend_from_slice(&(index.len() as u64).to_le_bytes());
+    assert_eq!(encode_delta("project", &previous, &next).unwrap(), expected);
+    assert_eq!(decode_delta("project", &previous, &expected).unwrap(), next);
+}
+
+#[test]
+fn spec_group_004_origins() {
+    let original = Span {
+        revision: 1,
+        offset: 0,
+        size: CHUNK_BYTES as u64,
+        digest: digest(&[1; CHUNK_BYTES]),
+    };
+    let retained = Span {
+        offset: CHUNK_BYTES as u64,
+        digest: digest(&[2; CHUNK_BYTES]),
+        ..original
+    };
+    let relocated = Span {
+        revision: 2,
+        offset: CHUNK_BYTES as u64,
+        ..original
+    };
+    let tail = local_blob(vec![3]);
+    let published_tail = Span {
+        revision: 2,
+        offset: 0,
+        size: tail.size(),
+        digest: tail.digest(),
+    };
+    let entry = |parts| Entry::File {
+        blob: chunks_blob(parts).unwrap(),
+        executable: true,
+    };
+    let previous = Pending {
+        base: candidate(2, Tree::new()),
+        local: Tree::from([(
+            "file".into(),
+            entry(vec![Blob::Stored(original), Blob::Stored(retained), tail]),
+        )]),
+        attempt: None,
+    };
+    let mut next = previous.clone();
+    let expected = [relocated, retained, published_tail];
+    next.local.insert(
+        "file".into(),
+        entry(expected.into_iter().map(Blob::Stored).collect()),
+    );
+
+    assert_eq!(previous, next);
+    let bytes = encode_delta("project", &previous, &next).unwrap();
+    assert_eq!(
+        read_index_size(&bytes, MAX_JOURNAL_BYTES).unwrap(),
+        bytes.len()
+    );
+    let replay = decode_delta("project", &previous, &bytes).unwrap();
+    let parts = blob(&replay.local["file"]).parts();
+    assert_eq!(parts.len(), expected.len());
+    for (actual, expected) in parts.iter().zip(expected) {
+        assert!(matches!(actual, Blob::Stored(span) if *span == expected));
+    }
+}

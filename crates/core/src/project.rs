@@ -9,7 +9,7 @@ pub const MAX_CHUNKS: usize = 65_536;
 pub const MAX_FILE_BYTES: usize = 256 * 1024 * 1024;
 pub const MAX_WHOLE_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_PENDING_BYTES: usize = 32 * 1024 * 1024;
-pub const MAX_ENTRIES: usize = 16_384;
+pub const MAX_ENTRIES: usize = 20_480;
 pub const MAX_PATH_BYTES: usize = 1024;
 pub const MAX_AUTHOR_BYTES: usize = 32;
 
@@ -120,6 +120,7 @@ pub enum ProjectError {
     TooManyChunks,
     TooManyEntries,
     PendingTooLarge,
+    InvalidPreviousEntry(String),
     StructuralConflict(String),
     ConflictPathTooLong(String),
 }
@@ -148,6 +149,12 @@ impl fmt::Display for ProjectError {
                     "pending project files exceed {MAX_PENDING_BYTES} bytes"
                 )
             }
+            Self::InvalidPreviousEntry(path) => {
+                write!(
+                    formatter,
+                    "previous entry {path:?} exceeds measured project usage"
+                )
+            }
             Self::StructuralConflict(path) => {
                 write!(formatter, "incompatible project changes at {path:?}")
             }
@@ -161,10 +168,15 @@ impl fmt::Display for ProjectError {
 impl std::error::Error for ProjectError {}
 
 pub fn validate_path(path: &str) -> Result<(), ProjectError> {
+    validate_path_components(path, path.split('/'))
+}
+
+fn validate_path_components<'a>(
+    path: &str,
+    mut components: impl Iterator<Item = &'a str>,
+) -> Result<(), ProjectError> {
     if path.len() > MAX_PATH_BYTES
-        || path
-            .split('/')
-            .any(|component| validate_filename(component).is_err())
+        || components.any(|component| validate_filename(component).is_err())
     {
         return Err(ProjectError::InvalidPath(path.to_owned()));
     }
@@ -244,33 +256,128 @@ fn validate_leaf(blob: &Blob, path: &str) -> Result<usize, ProjectError> {
 }
 
 pub fn validate_tree(tree: &Tree) -> Result<(), ProjectError> {
-    if tree.len() > MAX_ENTRIES {
-        return Err(ProjectError::TooManyEntries);
-    }
-    let mut pending = 0;
-    let mut chunks = 0;
-    for (path, entry) in tree {
-        validate_path(path)?;
-        if let Some((parent, _)) = path.rsplit_once('/')
-            && tree.get(parent) != Some(&Entry::Directory)
-        {
-            return Err(ProjectError::MissingDirectory(path.clone()));
-        }
-        let Entry::File { blob, .. } = entry else {
-            continue;
+    TreeUsage::validate(tree).map(|_| ())
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct TreeUsage {
+    entries: usize,
+    chunks: usize,
+    pending: usize,
+}
+
+impl TreeUsage {
+    pub fn validate(tree: &Tree) -> Result<Self, ProjectError> {
+        let mut usage = Self {
+            entries: tree.len(),
+            ..Self::default()
         };
-        pending += validate_blob_layout(blob, path)?;
-        if pending > MAX_PENDING_BYTES {
+        usage.check()?;
+        let mut validated_parent = None;
+        for (path, entry) in tree {
+            if let Some((parent, leaf)) = path.rsplit_once('/') {
+                if validated_parent != Some(parent) {
+                    if tree.get(parent) != Some(&Entry::Directory) {
+                        validate_path(path)?;
+                        return Err(ProjectError::MissingDirectory(path.clone()));
+                    }
+                    validated_parent = Some(parent);
+                }
+                validate_path_components(path, std::iter::once(leaf))?;
+            } else {
+                validate_path(path)?;
+            }
+            let (chunks, pending) = entry_usage(path, entry)?;
+            usage.chunks += chunks;
+            usage.pending += pending;
+            usage.check()?;
+        }
+        Ok(usage)
+    }
+
+    /// Checks the budget after replacing an entry from the measured tree or inserting a new one.
+    pub fn replacing(
+        self,
+        path: &str,
+        previous: Option<&Entry>,
+        entry: &Entry,
+    ) -> Result<Self, ProjectError> {
+        let (old_chunks, old_pending) = previous
+            .map(|entry| entry_usage(path, entry))
+            .transpose()?
+            .unwrap_or_default();
+        let invalid_previous = || ProjectError::InvalidPreviousEntry(path.to_owned());
+        let retained_chunks = self
+            .chunks
+            .checked_sub(old_chunks)
+            .ok_or_else(invalid_previous)?;
+        let retained_pending = self
+            .pending
+            .checked_sub(old_pending)
+            .ok_or_else(invalid_previous)?;
+        let (chunks, pending) = entry_usage(path, entry)?;
+        let next = Self {
+            entries: self.entries + usize::from(previous.is_none()),
+            chunks: retained_chunks + chunks,
+            pending: retained_pending + pending,
+        };
+        next.check()?;
+        Ok(next)
+    }
+
+    fn check(self) -> Result<(), ProjectError> {
+        if self.entries > MAX_ENTRIES {
+            return Err(ProjectError::TooManyEntries);
+        }
+        if self.pending > MAX_PENDING_BYTES {
             return Err(ProjectError::PendingTooLarge);
         }
-        if let Blob::Chunks { parts, .. } = blob {
-            chunks += parts.len();
-            if chunks > MAX_CHUNKS {
-                return Err(ProjectError::TooManyChunks);
-            }
+        if self.chunks > MAX_CHUNKS {
+            return Err(ProjectError::TooManyChunks);
         }
+        Ok(())
     }
-    Ok(())
+}
+
+fn entry_usage(path: &str, entry: &Entry) -> Result<(usize, usize), ProjectError> {
+    match entry {
+        Entry::File { blob, .. } => {
+            let chunks = match blob {
+                Blob::Chunks { parts, .. } => parts.len(),
+                _ => 0,
+            };
+            Ok((chunks, validate_blob_layout(blob, path)?))
+        }
+        Entry::Directory => Ok((0, 0)),
+    }
+}
+
+/// Identifies an uncontested sparse file merge against a validated working tree.
+/// Other shapes and conflicts need the general merge.
+pub fn sparse_file_update<'a>(
+    base: &Tree,
+    desired: &'a Tree,
+    working: &Tree,
+) -> Result<Option<(&'a str, &'a Entry)>, ProjectError> {
+    let mut files = desired
+        .iter()
+        .filter(|(_, entry)| matches!(entry, Entry::File { .. }));
+    let Some((path, entry)) = files.next() else {
+        return Ok(None);
+    };
+    if files.next().is_some()
+        || matches!(base.get(path), Some(Entry::Directory))
+        || base.get(path) != working.get(path)
+        || base.len() + usize::from(!base.contains_key(path)) != desired.len()
+        || desired.iter().any(|(name, context)| {
+            name != path && (base.get(name) != Some(context) || working.get(name) != Some(context))
+        })
+    {
+        return Ok(None);
+    }
+    validate_tree(base)?;
+    validate_tree(desired)?;
+    Ok(Some((path, entry)))
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

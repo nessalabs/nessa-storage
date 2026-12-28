@@ -1,4 +1,6 @@
 use std::{
+    borrow::Cow,
+    collections::HashMap,
     io::{self, ErrorKind},
     ops::Range,
     sync::{Arc, Mutex},
@@ -8,10 +10,13 @@ use aws_sdk_s3::primitives::ByteStream;
 use lru::LruCache;
 use nessa_storage_core::ObjectLocation;
 use nessa_storage_project::{
-    Blob, CHUNK_BYTES, Entry, MAX_ENTRIES, MAX_PENDING_BYTES, MAX_WHOLE_BYTES, Publish, Snapshot,
-    Span, Store, verify_span,
+    Blob, CHUNK_BYTES, Entry, MAX_PENDING_BYTES, MAX_WHOLE_BYTES, Publish, Snapshot, Span, Store,
+    verify_span,
 };
-use nessa_storage_records::{MAX_INDEX_BYTES, decode, encode, index_size};
+use nessa_storage_records::{
+    DecodedPage, MAX_PAGE_BYTES, MAX_RECORD_BYTES, PageDescriptor, PageRoot, RevisionIndex,
+    decode_revision, encode_revision, index_size, is_paged,
+};
 
 use crate::aws::{
     AwsTransport, RequirePartialContent, S3Settings, invalid_data, is_strong_etag, range_body,
@@ -21,8 +26,10 @@ use crate::aws::{
 const REVISION_PREFIX: &str = "/.nessa/revisions/";
 const REVISION_KEY_DIGITS: usize = 20;
 const SUFFIX_BYTES: usize = 65_536;
-const MAX_RECORD_BYTES: u64 = (MAX_PENDING_BYTES + MAX_INDEX_BYTES + size_of::<u64>()) as u64;
 const CACHE_BYTES: usize = 32 * 1024 * 1024;
+const CACHED_SPANS: usize = 16_384;
+const PAGE_CACHE_BYTES: usize = 16 * 1024 * 1024;
+const CACHED_PAGES: usize = 1024;
 const CACHED_ORIGINS: usize = 1024;
 const SMALL_FILE_BYTES: u64 = 16 * 1024;
 const BATCH_BYTES: u64 = 256 * 1024;
@@ -153,7 +160,7 @@ impl S3Project {
             let size = content_range
                 .rsplit_once('/')
                 .and_then(|(_, size)| size.parse::<u64>().ok())
-                .filter(|size| (size_of::<u64>() as u64..=MAX_RECORD_BYTES).contains(size))
+                .filter(|size| (size_of::<u64>() as u64..=MAX_RECORD_BYTES as u64).contains(size))
                 .ok_or_else(|| invalid_data("S3 project suffix has invalid object size"))?;
             let length = size.min(SUFFIX_BYTES as u64);
             if content_range != format!("bytes {}-{}/{size}", size - length, size - 1) {
@@ -172,7 +179,7 @@ impl S3Project {
         })
     }
 
-    fn load_revision(&self, revision: u64) -> io::Result<Option<(Snapshot, Origin)>> {
+    fn load_index(&self, revision: u64) -> io::Result<Option<RevisionRecord>> {
         let key = self.key(revision);
         let Some(RecordSuffix {
             bytes: mut tail,
@@ -182,18 +189,28 @@ impl S3Project {
         else {
             return Ok(None);
         };
+        if self
+            .cache
+            .lock()
+            .expect("project cache")
+            .known_origin(revision)
+            .is_some_and(|origin| origin.size != size || *origin.etag != etag)
+        {
+            return Err(changed_origin());
+        }
         let metadata_size = index_size(&tail)?;
-        let payload_size = size
+        let metadata_start = size
             .checked_sub(metadata_size as u64)
-            .filter(|size| *size <= MAX_PENDING_BYTES as u64)
             .ok_or_else(|| invalid_data("S3 project index exceeds object size"))?;
+        if !is_paged(&tail)? && metadata_start > MAX_PENDING_BYTES as u64 {
+            return Err(invalid_data("S3 project index exceeds object size"));
+        }
         if metadata_size > tail.len() {
-            let tail_start = size - tail.len() as u64;
             let mut prefix = self.transport.read_range(
                 &self.bucket,
                 &key,
                 &etag,
-                payload_size..tail_start,
+                metadata_start..size - tail.len() as u64,
                 size,
             )?;
             prefix
@@ -202,44 +219,210 @@ impl S3Project {
             prefix.extend_from_slice(&tail);
             tail = prefix;
         }
-        let snapshot = decode(&tail, size, revision)?;
-        let tail_start = size - tail.len() as u64;
-        let mut observed = Vec::new();
-        let mut remaining = SUFFIX_BYTES;
-        for entry in snapshot.tree.values() {
-            let Entry::File { blob, .. } = entry else {
-                continue;
-            };
-            for part in blob.parts() {
-                let Blob::Stored(span) = part else {
-                    continue;
-                };
-                if span.revision != revision
-                    || span.offset < tail_start
-                    || span.size > remaining as u64
-                {
-                    continue;
-                }
-                let start = (span.offset - tail_start) as usize;
-                let bytes = tail
-                    .get(start..start + span.size as usize)
-                    .ok_or_else(|| invalid_data("S3 project span exceeds the suffix"))?;
-                verify_span(*span, bytes)?;
-                observed.push((*span, Arc::from(bytes)));
-                remaining -= bytes.len();
-            }
-        }
-        let mut cache = self.cache.lock().expect("project cache");
-        let origin = Origin {
-            size,
-            payload_size,
-            etag,
+        let index = decode_revision(&tail, size, revision)?;
+        let payload_size = match &index {
+            RevisionIndex::Flat(_) => metadata_start,
+            RevisionIndex::Paged(root) => root.payload_size(),
         };
-        cache.origins.put(revision, origin.clone());
-        for (span, bytes) in observed {
+        Ok(Some(RevisionRecord {
+            index,
+            body: RecordBody {
+                origin: Origin {
+                    size,
+                    payload_size,
+                    etag: etag.into(),
+                },
+                key,
+                tail,
+            },
+        }))
+    }
+
+    fn load_revision(&self, revision: u64) -> io::Result<Option<Snapshot>> {
+        let Some(record) = self.load_index(revision)? else {
+            return Ok(None);
+        };
+        let mut pages = PageObservations::default();
+        let (snapshot, root) = match record.index {
+            RevisionIndex::Flat(snapshot) => (snapshot, None),
+            RevisionIndex::Paged(root) => {
+                let snapshot = self.load_pages(&record.body, &root, &mut pages)?;
+                (snapshot, Some(root))
+            }
+        };
+        let spans = record.body.observe_spans(&snapshot)?;
+        let mut cache = self.cache.lock().expect("project cache");
+        cache.check_origin(revision, &record.body.origin)?;
+        for (revision, origin) in &pages.origins {
+            cache.check_origin(*revision, origin)?;
+        }
+        cache.origins.put(revision, record.body.origin);
+        for (revision, origin) in pages.origins {
+            cache.origins.put(revision, origin);
+        }
+        for (page, origin) in pages.pages {
+            cache.insert_page(page, &origin);
+        }
+        for (span, bytes) in spans {
             cache.insert(span, bytes);
         }
-        Ok(Some((snapshot, origin)))
+        if let Some(root) = root {
+            cache.accept_root(root);
+        }
+        Ok(Some(snapshot))
+    }
+
+    fn load_pages(
+        &self,
+        body: &RecordBody,
+        root: &PageRoot,
+        observed: &mut PageObservations,
+    ) -> io::Result<Snapshot> {
+        let mut hits = {
+            let mut cache = self.cache.lock().expect("project cache");
+            root.pages()
+                .iter()
+                .map(|page| cache.get_page(page))
+                .collect::<Vec<_>>()
+        };
+        let mut decoded = vec![None; hits.len()];
+        let mut pages = root.pages().iter().enumerate().collect::<Vec<_>>();
+        pages.sort_unstable_by_key(|(_, page)| (page.revision(), page.offset()));
+        for source_pages in pages.chunk_by(|(_, a), (_, b)| a.revision() == b.revision()) {
+            let (first, descriptor) = source_pages[0];
+            let revision = descriptor.revision();
+            let historical = if revision != root.revision()
+                && source_pages.iter().any(|(index, _)| hits[*index].is_none())
+            {
+                Some(self.load_index(revision)?.ok_or_else(missing_revision)?)
+            } else {
+                None
+            };
+            let source = if revision == root.revision() {
+                Some((root, body))
+            } else if let Some(record) = &historical {
+                let RevisionIndex::Paged(root) = &record.index else {
+                    return Err(invalid_data("S3 project page source has no root"));
+                };
+                Some((root, &record.body))
+            } else {
+                None
+            };
+            let origin = match source {
+                Some((_, body)) => body.origin.clone(),
+                None => hits[first]
+                    .as_ref()
+                    .map(|(_, origin)| origin.clone())
+                    .ok_or_else(|| invalid_data("S3 project page is missing"))?,
+            };
+            let mut missing = Vec::new();
+            for &(index, page) in source_pages {
+                if source.is_some_and(|(root, _)| !root.contains_local_page(page)) {
+                    return Err(invalid_data(
+                        "S3 project page is missing from its source root",
+                    ));
+                }
+                if let Some((cached, cached_origin)) = hits[index].take() {
+                    if cached_origin != origin {
+                        return Err(changed_origin());
+                    }
+                    decoded[index] = Some(cached);
+                } else {
+                    missing.push((index, page));
+                }
+            }
+            if let Some((root, body)) = source {
+                self.load_source_pages(root, body, &missing, &mut decoded, observed)?;
+            }
+            if revision != root.revision() {
+                observed.origins.push((revision, origin));
+            }
+        }
+        let decoded = decoded
+            .into_iter()
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| invalid_data("S3 project page is missing"))?;
+        root.assemble(decoded)
+    }
+
+    fn load_source_pages(
+        &self,
+        root: &PageRoot,
+        body: &RecordBody,
+        mut missing: &[(usize, &PageDescriptor)],
+        decoded: &mut [Option<DecodedPage>],
+        observed: &mut PageObservations,
+    ) -> io::Result<()> {
+        while let Some(((_, first), rest)) = missing.split_first() {
+            let start = first.offset();
+            let mut end = start + first.size();
+            let adjacent = rest
+                .iter()
+                .take_while(|(_, next)| {
+                    let next_end = next.offset() + next.size();
+                    if next.offset() != end || next_end - start > MAX_PAGE_BYTES as u64 {
+                        return false;
+                    }
+                    end = next_end;
+                    true
+                })
+                .count();
+            let (batch, remaining) = missing.split_at(1 + adjacent);
+            let bytes = self.page_bytes(body, start..end)?;
+            for &(index, page) in batch {
+                let offset = (page.offset() - start) as usize;
+                let page_bytes = &bytes[offset..offset + page.size() as usize];
+                let page = root.decode_page(page, page_bytes)?;
+                observed.pages.push((page.clone(), body.origin.clone()));
+                decoded[index] = Some(page);
+            }
+            missing = remaining;
+        }
+        Ok(())
+    }
+
+    fn page_bytes<'a>(&self, body: &'a RecordBody, range: Range<u64>) -> io::Result<Cow<'a, [u8]>> {
+        let tail_start = body.tail_start();
+        if range.start >= tail_start {
+            return Ok(Cow::Borrowed(body.tail_range(range)?));
+        }
+        let fetch_end = range.end.min(tail_start);
+        let mut bytes = self.transport.read_range(
+            &self.bucket,
+            &body.key,
+            &body.origin.etag,
+            range.start..fetch_end,
+            body.origin.size,
+        )?;
+        if fetch_end < range.end {
+            bytes.extend_from_slice(body.tail_range(fetch_end..range.end)?);
+        }
+        Ok(Cow::Owned(bytes))
+    }
+
+    fn payload_origin(&self, span: Span, end: u64) -> io::Result<Origin> {
+        let record = self
+            .load_index(span.revision)?
+            .ok_or_else(missing_revision)?;
+        let body = record.body;
+        let spans = match &record.index {
+            RevisionIndex::Flat(snapshot) => body.observe_spans(snapshot)?,
+            RevisionIndex::Paged(_)
+                if span.offset >= body.tail_start() && end <= body.origin.payload_size =>
+            {
+                let bytes = body.tail_range(span.offset..end)?;
+                verify_span(span, bytes)?;
+                vec![(span, Arc::from(bytes))]
+            }
+            RevisionIndex::Paged(_) => Vec::new(),
+        };
+        let mut cache = self.cache.lock().expect("project cache");
+        cache.check_origin(span.revision, &body.origin)?;
+        cache.origins.put(span.revision, body.origin.clone());
+        for (span, bytes) in spans {
+            cache.insert(span, bytes);
+        }
+        Ok(body.origin)
     }
 
     fn cached_span(&self, span: Span, hit: Option<CacheHit>) -> io::Result<Option<Arc<[u8]>>> {
@@ -272,11 +455,18 @@ impl Store for S3Project {
         if revision == 0 {
             return Ok(None);
         }
-        Ok(self.load_revision(revision)?.map(|(snapshot, _)| snapshot))
+        self.load_revision(revision)
     }
 
     fn publish(&self, candidate: &Snapshot) -> io::Result<Publish> {
-        let (bytes, stored) = encode(candidate)?;
+        let previous = self
+            .cache
+            .lock()
+            .expect("project cache")
+            .accepted_root
+            .clone()
+            .filter(|root| root.revision() < candidate.revision);
+        let (bytes, stored, root) = encode_revision(candidate, previous.as_deref())?;
         let request = self
             .transport
             .client
@@ -317,6 +507,9 @@ impl Store for S3Project {
                 }
             }
         }
+        if let Some(root) = root {
+            cache.accept_root(root);
+        }
         Ok(Publish::Created(stored))
     }
 
@@ -337,20 +530,20 @@ impl Store for S3Project {
         if let Some(bytes) = self.cached_span(span, hit)? {
             return Ok(bytes);
         }
-        let origin = self
-            .cache
-            .lock()
-            .expect("project cache")
-            .origins
-            .get(&span.revision)
-            .cloned();
+        let origin = {
+            let mut cache = self.cache.lock().expect("project cache");
+            cache.origins.get(&span.revision).cloned().or_else(|| {
+                cache
+                    .page_sources
+                    .get(&span.revision)
+                    .map(|source| source.origin.clone())
+            })
+        };
 
         let origin = match origin {
             Some(origin) => origin,
             None => {
-                let (_, origin) = self
-                    .load_revision(span.revision)?
-                    .ok_or_else(missing_revision)?;
+                let origin = self.payload_origin(span, end)?;
                 let hit = self.cache.lock().expect("project cache").get(span);
                 if let Some(bytes) = self.cached_span(span, hit)? {
                     return Ok(bytes);
@@ -414,17 +607,81 @@ fn missing_revision() -> io::Error {
     io::Error::new(ErrorKind::NotFound, "S3 project revision is missing")
 }
 
+fn changed_origin() -> io::Error {
+    invalid_data("S3 project revision has a changed origin")
+}
+
 struct RecordSuffix {
     bytes: Vec<u8>,
     size: u64,
     etag: String,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Eq, PartialEq)]
 struct Origin {
     size: u64,
     payload_size: u64,
-    etag: String,
+    etag: Arc<str>,
+}
+
+struct RevisionRecord {
+    index: RevisionIndex,
+    body: RecordBody,
+}
+
+struct RecordBody {
+    origin: Origin,
+    key: String,
+    tail: Vec<u8>,
+}
+
+impl RecordBody {
+    fn tail_start(&self) -> u64 {
+        self.origin.size - self.tail.len() as u64
+    }
+
+    fn tail_range(&self, range: Range<u64>) -> io::Result<&[u8]> {
+        let offset = self.tail_start();
+        let start = range
+            .start
+            .checked_sub(offset)
+            .ok_or_else(|| invalid_data("S3 project range precedes the suffix"))?;
+        self.tail
+            .get(start as usize..(range.end - offset) as usize)
+            .ok_or_else(|| invalid_data("S3 project range exceeds the suffix"))
+    }
+
+    fn observe_spans(&self, snapshot: &Snapshot) -> io::Result<Vec<(Span, Arc<[u8]>)>> {
+        let mut observed = Vec::new();
+        let mut remaining = SUFFIX_BYTES;
+        for entry in snapshot.tree.values() {
+            let Entry::File { blob, .. } = entry else {
+                continue;
+            };
+            for part in blob.parts() {
+                let Blob::Stored(span) = part else {
+                    continue;
+                };
+                if span.revision != snapshot.revision
+                    || span.offset < self.tail_start()
+                    || span.size > remaining as u64
+                {
+                    continue;
+                }
+                let bytes = self.tail_range(span.offset..span.offset + span.size)?;
+                verify_span(*span, bytes)?;
+                observed.push((*span, Arc::from(bytes)));
+                remaining -= bytes.len();
+            }
+        }
+        Ok(observed)
+    }
+}
+
+#[derive(Default)]
+struct PageObservations {
+    pages: Vec<(DecodedPage, Origin)>,
+    origins: Vec<(u64, Origin)>,
 }
 
 struct ReadBatch {
@@ -458,12 +715,21 @@ struct ChunkScan {
     adjacent: bool,
 }
 
+struct PageSource {
+    origin: Origin,
+    pages: usize,
+}
+
 struct ProjectCache {
     origins: LruCache<u64, Origin>,
     spans: LruCache<Span, Arc<[u8]>>,
     batch: Option<ReadBatch>,
     chunk_scan: Option<ChunkScan>,
     span_bytes: usize,
+    accepted_root: Option<Arc<PageRoot>>,
+    pages: LruCache<PageDescriptor, DecodedPage>,
+    page_sources: HashMap<u64, PageSource>,
+    page_bytes: usize,
 }
 
 impl ProjectCache {
@@ -474,7 +740,77 @@ impl ProjectCache {
             batch: None,
             chunk_scan: None,
             span_bytes: 0,
+            accepted_root: None,
+            pages: LruCache::unbounded(),
+            page_sources: HashMap::new(),
+            page_bytes: 0,
         }
+    }
+
+    fn accept_root(&mut self, root: PageRoot) {
+        if self
+            .accepted_root
+            .as_ref()
+            .is_none_or(|current| current.revision() <= root.revision())
+        {
+            self.accepted_root = Some(Arc::new(root));
+        }
+    }
+
+    fn known_origin(&self, revision: u64) -> Option<&Origin> {
+        self.page_sources
+            .get(&revision)
+            .map(|source| &source.origin)
+            .or_else(|| self.origins.peek(&revision))
+    }
+
+    fn check_origin(&self, revision: u64, origin: &Origin) -> io::Result<()> {
+        if self
+            .known_origin(revision)
+            .is_some_and(|known| known != origin)
+        {
+            return Err(changed_origin());
+        }
+        Ok(())
+    }
+
+    fn get_page(&mut self, descriptor: &PageDescriptor) -> Option<(DecodedPage, Origin)> {
+        let page = self.pages.get(descriptor)?;
+        let source = &self.page_sources[&descriptor.revision()];
+        Some((page.clone(), source.origin.clone()))
+    }
+
+    fn insert_page(&mut self, page: DecodedPage, origin: &Origin) {
+        let bytes = cached_page_bytes(&page, page.descriptor(), origin);
+        if bytes > PAGE_CACHE_BYTES || self.pages.get(page.descriptor()).is_some() {
+            return;
+        }
+        while self.page_bytes + bytes > PAGE_CACHE_BYTES || self.pages.len() >= CACHED_PAGES {
+            let (descriptor, evicted) = self
+                .pages
+                .pop_lru()
+                .expect("page cache has evictable bytes");
+            let revision = descriptor.revision();
+            let source = self
+                .page_sources
+                .get_mut(&revision)
+                .expect("cached page source");
+            self.page_bytes -= cached_page_bytes(&evicted, &descriptor, &source.origin);
+            source.pages -= 1;
+            if source.pages == 0 {
+                self.page_sources.remove(&revision);
+            }
+        }
+        self.page_bytes += bytes;
+        let descriptor = page.descriptor().clone();
+        self.page_sources
+            .entry(descriptor.revision())
+            .or_insert_with(|| PageSource {
+                origin: origin.clone(),
+                pages: 0,
+            })
+            .pages += 1;
+        self.pages.put(descriptor, page);
     }
 
     fn observe_read(&mut self, span: Span) -> bool {
@@ -527,7 +863,7 @@ impl ProjectCache {
 
     fn reserve(&mut self, bytes: usize) {
         let batch_size = self.batch.as_ref().map_or(0, |batch| batch.bytes.len());
-        while self.span_bytes + batch_size + bytes > CACHE_BYTES || self.spans.len() >= MAX_ENTRIES
+        while self.span_bytes + batch_size + bytes > CACHE_BYTES || self.spans.len() >= CACHED_SPANS
         {
             let (_, evicted) = self
                 .spans
@@ -536,4 +872,11 @@ impl ProjectCache {
             self.span_bytes -= evicted.len();
         }
     }
+}
+
+fn cached_page_bytes(page: &DecodedPage, descriptor: &PageDescriptor, origin: &Origin) -> usize {
+    page.retained_bytes()
+        + descriptor.retained_bytes()
+        + size_of::<PageSource>()
+        + origin.etag.len()
 }

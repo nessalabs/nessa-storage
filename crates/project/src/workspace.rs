@@ -4,7 +4,8 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use crate::{
     Blob, Entry, Journal, MAX_ENTRIES, Pending, ProjectError, Publish, Snapshot, Span, Store, Tree,
-    local_blob, merge, merge_file, read_range, validate_author, validate_path, validate_tree,
+    TreeUsage, local_blob, merge, merge_file, read_range, sparse_file_update, validate_author,
+    validate_path, validate_tree,
 };
 
 const MAX_PUBLICATION_COLLISIONS: usize = 4;
@@ -178,6 +179,92 @@ impl Workspace {
             merge_file(base, &desired, &state.local, &self.author).map_err(invalid_input)?;
         self.update_local(&mut state, staged.tree)?;
         Ok(staged.conflicts)
+    }
+
+    /// Stages sparse edits in order with one journal transition for the accepted edits.
+    /// Each inner result belongs to the corresponding edit. A failed journal transition
+    /// is returned as an outer error when every edit passed validation. In a mixed group,
+    /// refused edits keep their validation errors and the other edits get the journal error.
+    /// An empty group checkpoints any deferred reservations.
+    pub fn stage_group(&self, edits: &[(Tree, Tree)]) -> io::Result<Vec<io::Result<Vec<String>>>> {
+        let mut state = self.state();
+        let mut local = state.local.clone();
+        let mut usage = None;
+        let mut generation = state.generation;
+        let mut results: Vec<_> = edits
+            .iter()
+            .map(|(base, desired)| {
+                if base.is_empty() && desired.is_empty() {
+                    return Ok(Vec::new());
+                }
+                let mut desired = desired.clone();
+                prefer_stored(&mut desired, &state.base.snapshot.tree, &state.base.parts);
+                if let Some((path, entry)) =
+                    sparse_file_update(base, &desired, &local).map_err(invalid_input)?
+                {
+                    let previous = local.get(path);
+                    if previous == Some(entry) {
+                        return Ok(Vec::new());
+                    }
+                    let current = match usage {
+                        Some(usage) => usage,
+                        None => {
+                            let measured = TreeUsage::validate(&local).map_err(invalid_input)?;
+                            usage = Some(measured);
+                            measured
+                        }
+                    };
+                    if let Ok(updated) = current.replacing(path, previous, entry) {
+                        validate_entry_revision(path, entry, state.base.snapshot.revision)
+                            .map_err(invalid_input)?;
+                        generation = next_generation(generation)?;
+                        Arc::make_mut(&mut local).insert(path.to_owned(), entry.clone());
+                        usage = Some(updated);
+                        return Ok(Vec::new());
+                    }
+                }
+
+                let staged =
+                    merge_file(base, &desired, &local, &self.author).map_err(invalid_input)?;
+                if staged.tree != *local {
+                    validate_known_revisions(&staged.tree, state.base.snapshot.revision)
+                        .map_err(invalid_input)?;
+                    generation = next_generation(generation)?;
+                    local = Arc::new(staged.tree);
+                    usage = None;
+                }
+                Ok(staged.conflicts)
+            })
+            .collect();
+
+        let durable = if generation != state.generation {
+            let next = State {
+                changed: *local != state.base.snapshot.tree,
+                local,
+                generation,
+                ..state.clone()
+            };
+            self.replace(&mut state, next)
+        } else if results.is_empty() || results.iter().any(Result::is_ok) {
+            self.ensure_state_journaled(&mut state)
+        } else {
+            Ok(())
+        };
+        if let Err(error) = durable {
+            if results.iter().all(Result::is_ok) {
+                return Err(error);
+            }
+            let error = Arc::new(error);
+            for result in &mut results {
+                if result.is_ok() {
+                    *result = Err(error.raw_os_error().map_or_else(
+                        || io::Error::new(error.kind(), Arc::clone(&error)),
+                        io::Error::from_raw_os_error,
+                    ));
+                }
+            }
+        }
+        Ok(results)
     }
 
     pub fn dirty(&self) -> bool {
@@ -469,10 +556,7 @@ impl State {
         Ok(Self {
             changed: local != self.base.snapshot.tree,
             local: Arc::new(local),
-            generation: self
-                .generation
-                .checked_add(1)
-                .ok_or_else(|| io::Error::other("workspace generation exhausted"))?,
+            generation: next_generation(self.generation)?,
             ..self.clone()
         })
     }
@@ -505,16 +589,27 @@ fn remote_snapshot(snapshot: Snapshot) -> io::Result<Snapshot> {
 
 fn validate_known_revisions(tree: &Tree, revision: u64) -> Result<(), ProjectError> {
     for (path, entry) in tree {
-        if let Entry::File { blob, .. } = entry
-            && blob
-                .parts()
-                .iter()
-                .any(|part| matches!(part, Blob::Stored(span) if span.revision > revision))
-        {
-            return Err(ProjectError::InvalidSpan(path.clone()));
-        }
+        validate_entry_revision(path, entry, revision)?;
     }
     Ok(())
+}
+
+fn validate_entry_revision(path: &str, entry: &Entry, revision: u64) -> Result<(), ProjectError> {
+    if let Entry::File { blob, .. } = entry
+        && blob
+            .parts()
+            .iter()
+            .any(|part| matches!(part, Blob::Stored(span) if span.revision > revision))
+    {
+        return Err(ProjectError::InvalidSpan(path.to_owned()));
+    }
+    Ok(())
+}
+
+fn next_generation(generation: u64) -> io::Result<u64> {
+    generation
+        .checked_add(1)
+        .ok_or_else(|| io::Error::other("workspace generation exhausted"))
 }
 
 fn next_revision(revision: u64) -> io::Result<u64> {

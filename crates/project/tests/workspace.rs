@@ -7,8 +7,9 @@ use std::thread;
 use std::time::Duration;
 
 use nessa_storage_project::{
-    Blob, CHUNK_BYTES, Entry, Journal, MAX_PENDING_BYTES, Pending, Publish, Snapshot, Span, Store,
-    Tree, Workspace, chunks_blob, local_blob,
+    Blob, CHUNK_BYTES, Entry, Journal, MAX_CHUNKS, MAX_FILE_BYTES, MAX_PENDING_BYTES,
+    MAX_WHOLE_BYTES, Pending, ProjectError, Publish, Snapshot, Span, Store, Tree, Workspace,
+    chunks_blob, local_blob,
 };
 
 #[derive(Default)]
@@ -34,6 +35,9 @@ impl Journal for MemoryJournal {
     }
 
     fn clear(&self) -> io::Result<()> {
+        if self.unavailable.load(Ordering::SeqCst) {
+            return Err(io::Error::other("journal unavailable"));
+        }
         *self.pending.lock().unwrap() = None;
         self.clears.fetch_add(1, Ordering::SeqCst);
         Ok(())
@@ -1054,4 +1058,429 @@ fn lost_reply_retains_accepted_spans_when_peer_head_replaces_the_file() {
             .unwrap(),
         b"ab"
     );
+}
+
+fn file_edit(path: &str, starting: Option<Entry>, desired: Entry) -> (Tree, Tree) {
+    let mut base = Tree::new();
+    let mut ancestor = path;
+    while let Some((parent, _)) = ancestor.rsplit_once('/') {
+        base.insert(parent.into(), Entry::Directory);
+        ancestor = parent;
+    }
+    if let Some(starting) = starting {
+        base.insert(path.into(), starting);
+    }
+    let mut edited = base.clone();
+    edited.insert(path.into(), desired);
+    (base, edited)
+}
+
+fn group_conflicts(results: Vec<io::Result<Vec<String>>>) -> Vec<Vec<String>> {
+    results.into_iter().collect::<io::Result<_>>().unwrap()
+}
+
+#[test]
+fn spec_group_001_independent() {
+    let store = Arc::new(MemoryStore::default());
+    let journal = Arc::new(MemoryJournal::default());
+    let workspace = open(&store, &journal, "alice");
+    workspace
+        .edit(|tree| {
+            tree.insert("src".into(), Entry::Directory);
+            tree.insert("src/first".into(), file(b"original"));
+            tree.insert("unrelated".into(), file(b"unchanged"));
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(workspace.sync().unwrap(), 1);
+    let saves = journal.saves.load(Ordering::SeqCst);
+
+    let edits = [
+        file_edit("src/first", Some(file(b"original")), file(b"first")),
+        file_edit("src/second", None, file(b"second")),
+        file_edit("third", None, file(b"third")),
+    ];
+    let sequential = open(&store, &Arc::default(), "alice");
+    let expected = edits
+        .iter()
+        .map(|(base, desired)| sequential.stage(base, desired))
+        .collect::<io::Result<Vec<_>>>()
+        .unwrap();
+
+    let results = group_conflicts(workspace.stage_group(&edits).unwrap());
+    assert_eq!(results, expected);
+    assert!(results.iter().all(Vec::is_empty));
+    assert_eq!(workspace.tree(), sequential.tree());
+    assert_eq!(journal.saves.load(Ordering::SeqCst), saves + 1);
+    assert_eq!(journal.load().unwrap().unwrap().local, *workspace.tree());
+    assert_file(&workspace, "src/first", b"first");
+    assert_file(&workspace, "src/second", b"second");
+    assert_file(&workspace, "third", b"third");
+    assert_file(&workspace, "unrelated", b"unchanged");
+}
+
+#[test]
+fn spec_group_001_conflict() {
+    let store = Arc::new(MemoryStore::default());
+    let journal = Arc::new(MemoryJournal::default());
+    let workspace = open(&store, &journal, "alice");
+    workspace
+        .edit(|tree| {
+            tree.insert("main".into(), file(b"original"));
+            tree.insert("main.conflict-alice".into(), file(b"occupied"));
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(workspace.sync().unwrap(), 1);
+    let saves = journal.saves.load(Ordering::SeqCst);
+
+    let original = Some(file(b"original"));
+    let edits = [
+        file_edit("main", original.clone(), file(b"first")),
+        file_edit("main", original, file(b"second")),
+        file_edit(
+            "main.conflict-alice-2",
+            Some(file(b"second")),
+            file(b"third"),
+        ),
+        file_edit("removed/nested", Some(file(b"old")), file(b"rescued")),
+        file_edit("main", Some(file(b"first")), file(b"last")),
+    ];
+    let sequential = open(&store, &Arc::default(), "alice");
+    let expected = edits
+        .iter()
+        .map(|(base, desired)| sequential.stage(base, desired))
+        .collect::<io::Result<Vec<_>>>()
+        .unwrap();
+
+    let results = group_conflicts(workspace.stage_group(&edits).unwrap());
+    assert_eq!(results, expected);
+    assert!(results[0].is_empty());
+    assert_eq!(results[1], ["main.conflict-alice-2"]);
+    assert!(results[2].is_empty());
+    assert_eq!(results[3], ["nested.conflict-alice"]);
+    assert!(results[4].is_empty());
+    assert_eq!(workspace.tree(), sequential.tree());
+    assert_eq!(journal.saves.load(Ordering::SeqCst), saves + 1);
+    assert_file(&workspace, "main", b"last");
+    assert_file(&workspace, "main.conflict-alice-2", b"third");
+    assert_file(&workspace, "nested.conflict-alice", b"rescued");
+}
+
+#[test]
+fn spec_group_001_refusal() {
+    let store = Arc::new(MemoryStore::default());
+    let journal = Arc::new(MemoryJournal::default());
+    let workspace = open(&store, &journal, "alice");
+    save(&workspace, "previous", b"pending");
+    workspace.reserve_file("reserved", false).unwrap();
+    let before = workspace.tree();
+    let pending = journal.load().unwrap().unwrap();
+    let edits = [
+        file_edit("first", None, file(b"first")),
+        file_edit("second", None, file(b"second")),
+    ];
+    journal.unavailable.store(true, Ordering::SeqCst);
+
+    assert_eq!(
+        workspace.stage_group(&edits).unwrap_err().kind(),
+        ErrorKind::Other
+    );
+    assert!(Arc::ptr_eq(&workspace.tree(), &before));
+    assert_eq!(journal.load().unwrap().unwrap(), pending);
+    assert_eq!(journal.saves.load(Ordering::SeqCst), 1);
+
+    journal.unavailable.store(false, Ordering::SeqCst);
+    assert_eq!(
+        group_conflicts(workspace.stage_group(&edits).unwrap()).len(),
+        2
+    );
+    assert_eq!(journal.saves.load(Ordering::SeqCst), 2);
+    assert_eq!(journal.load().unwrap().unwrap().local, *workspace.tree());
+    assert_file(&workspace, "first", b"first");
+    assert_file(&workspace, "second", b"second");
+    assert_file(&workspace, "reserved", b"");
+    assert_file(&workspace, "previous", b"pending");
+}
+
+#[test]
+fn journal_refusal_preserves_each_rejected_edit_and_allows_accepted_edits_to_retry() {
+    let store = Arc::new(MemoryStore::default());
+    let journal = Arc::new(MemoryJournal::default());
+    let workspace = open(&store, &journal, "alice");
+    save(&workspace, "previous", b"pending");
+    let before = workspace.tree();
+    let pending = journal.load().unwrap().unwrap();
+    let edits = [
+        file_edit("first", None, file(b"first")),
+        file_edit(".", None, file(b"invalid")),
+        file_edit("second", None, file(b"second")),
+    ];
+
+    journal.unavailable.store(true, Ordering::SeqCst);
+    let refused = workspace.stage_group(&edits).unwrap();
+    for index in [0, 2] {
+        let failure = refused[index].as_ref().unwrap_err();
+        assert_eq!(failure.kind(), ErrorKind::Other);
+        assert_eq!(failure.to_string(), "journal unavailable");
+    }
+    let rejected = refused[1].as_ref().unwrap_err();
+    assert_eq!(rejected.kind(), ErrorKind::InvalidInput);
+    assert_eq!(
+        rejected.get_ref().unwrap().downcast_ref::<ProjectError>(),
+        Some(&ProjectError::InvalidPath(".".into()))
+    );
+    assert!(Arc::ptr_eq(&workspace.tree(), &before));
+    assert_eq!(journal.load().unwrap().unwrap(), pending);
+    assert_eq!(journal.saves.load(Ordering::SeqCst), 1);
+
+    journal.unavailable.store(false, Ordering::SeqCst);
+    let retried = workspace.stage_group(&edits).unwrap();
+    assert!(retried[0].as_ref().unwrap().is_empty());
+    assert_eq!(
+        retried[1].as_ref().unwrap_err().to_string(),
+        rejected.to_string()
+    );
+    assert!(retried[2].as_ref().unwrap().is_empty());
+    assert_eq!(journal.saves.load(Ordering::SeqCst), 2);
+    assert_eq!(journal.load().unwrap().unwrap().local, *workspace.tree());
+    assert_file(&workspace, "previous", b"pending");
+    assert_file(&workspace, "first", b"first");
+    assert_file(&workspace, "second", b"second");
+}
+
+#[test]
+fn spec_group_001_attempt() {
+    let store = Arc::new(MemoryStore::default());
+    let journal = Arc::new(MemoryJournal::default());
+    let workspace = Arc::new(open(&store, &journal, "alice"));
+    save(&workspace, "main", b"captured");
+
+    let (started, publishing) = sync_channel(0);
+    let (resume, paused) = sync_channel(0);
+    *store.outcome.lock().unwrap() = Some(NextPublish::Block {
+        started,
+        resume: paused,
+    });
+    let syncing = {
+        let workspace = workspace.clone();
+        thread::spawn(move || workspace.sync())
+    };
+    publishing.recv_timeout(Duration::from_secs(5)).unwrap();
+    let attempt = journal.load().unwrap().unwrap().attempt.unwrap();
+    let saves = journal.saves.load(Ordering::SeqCst);
+
+    let edits = [
+        file_edit("main", Some(file(b"captured")), file(b"later")),
+        file_edit("new", None, file(b"new")),
+    ];
+    let results = group_conflicts(workspace.stage_group(&edits).unwrap());
+    assert!(results.iter().all(Vec::is_empty));
+    assert_eq!(journal.saves.load(Ordering::SeqCst), saves + 1);
+    let pending = journal.load().unwrap().unwrap();
+    assert_eq!(pending.attempt, Some(attempt));
+    assert_eq!(pending.local, *workspace.tree());
+
+    resume.send(()).unwrap();
+    assert_eq!(syncing.join().unwrap().unwrap(), 1);
+    let first = store.revision(1).unwrap().unwrap();
+    assert_eq!(first.tree["main"], file(b"captured"));
+    assert!(!first.tree.contains_key("new"));
+    assert!(workspace.dirty());
+    assert_eq!(workspace.sync().unwrap(), 2);
+    assert_file(&workspace, "main", b"later");
+    assert_file(&workspace, "new", b"new");
+    assert!(journal.load().unwrap().is_none());
+}
+
+#[test]
+fn group_rejects_invalid_and_over_budget_edits_and_credits_bytes_freed_by_earlier_edits() {
+    let store = Arc::new(MemoryStore::default());
+    let journal = Arc::new(MemoryJournal::default());
+    let workspace = open(&store, &journal, "alice");
+    let full = file(&vec![b'a'; MAX_WHOLE_BYTES]);
+    let future = Entry::File {
+        blob: Blob::Stored(Span {
+            revision: 1,
+            offset: 0,
+            size: 1,
+            digest: [0; 32],
+        }),
+        executable: false,
+    };
+    let edits = [
+        file_edit("first", None, full.clone()),
+        file_edit("second", None, full.clone()),
+        file_edit("too-much", None, file(b"!")),
+        file_edit(".", None, file(b"invalid")),
+        file_edit("future", None, future),
+        file_edit("first", Some(full), file(b"small")),
+        file_edit("accepted", None, file(b"accepted")),
+    ];
+    let sequential = open(&store, &Arc::default(), "alice");
+    let results = workspace.stage_group(&edits).unwrap();
+    let errors: Vec<_> = results
+        .into_iter()
+        .zip(&edits)
+        .filter_map(|(result, (base, desired))| {
+            let expected = sequential.stage(base, desired);
+            match (result, expected) {
+                (Ok(result), Ok(expected)) => {
+                    assert_eq!(result, expected);
+                    None
+                }
+                (Err(error), Err(expected)) => {
+                    assert_eq!(error.kind(), expected.kind());
+                    assert_eq!(error.to_string(), expected.to_string());
+                    Some(
+                        error
+                            .into_inner()
+                            .unwrap()
+                            .downcast::<ProjectError>()
+                            .unwrap(),
+                    )
+                }
+                (result, expected) => panic!("group {result:?}, sequential {expected:?}"),
+            }
+        })
+        .map(|error| *error)
+        .collect();
+    assert_eq!(
+        errors,
+        [
+            ProjectError::PendingTooLarge,
+            ProjectError::InvalidPath(".".into()),
+            ProjectError::InvalidSpan("future".into()),
+        ]
+    );
+    assert_eq!(workspace.tree(), sequential.tree());
+    assert_eq!(journal.saves.load(Ordering::SeqCst), 1);
+    assert_eq!(journal.load().unwrap().unwrap().local, *workspace.tree());
+    assert_file(&workspace, "first", b"small");
+    assert_file(&workspace, "accepted", b"accepted");
+}
+
+#[test]
+fn group_checks_overlapping_tree_limits_in_path_order() {
+    let store = Arc::new(MemoryStore::default());
+    let journal = Arc::new(MemoryJournal::default());
+    let stored = Blob::Stored(Span {
+        revision: 1,
+        offset: 0,
+        size: CHUNK_BYTES as u64,
+        digest: [0; 32],
+    });
+    let chunks_per_file = MAX_FILE_BYTES / CHUNK_BYTES;
+    let maximum_file = Entry::File {
+        blob: chunks_blob(vec![stored.clone(); chunks_per_file]).unwrap(),
+        executable: false,
+    };
+    let head = Snapshot {
+        revision: 1,
+        author: "alice".into(),
+        tree: (0..MAX_CHUNKS / chunks_per_file)
+            .map(|index| (format!("a{index}"), maximum_file.clone()))
+            .collect(),
+    };
+    store.history.lock().unwrap().snapshots.insert(1, head);
+    let workspace = open(&store, &journal, "alice");
+    let full = file(&vec![b'a'; MAX_WHOLE_BYTES]);
+    workspace
+        .edit(|tree| {
+            tree.insert("zy".into(), full.clone());
+            tree.insert("zz".into(), full);
+            Ok(())
+        })
+        .unwrap();
+    let before = workspace.tree();
+    let edit = file_edit(
+        "y",
+        None,
+        Entry::File {
+            blob: chunks_blob(vec![stored, local_blob(vec![b'x'])]).unwrap(),
+            executable: false,
+        },
+    );
+
+    let results = workspace.stage_group(&[edit]).unwrap();
+    let rejected = results[0].as_ref().unwrap_err();
+    assert_eq!(
+        rejected.get_ref().unwrap().downcast_ref::<ProjectError>(),
+        Some(&ProjectError::TooManyChunks)
+    );
+    assert!(Arc::ptr_eq(&workspace.tree(), &before));
+    assert_eq!(journal.saves.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn empty_group_journals_deferred_reservation_once() {
+    let store = Arc::new(MemoryStore::default());
+    let journal = Arc::new(MemoryJournal::default());
+    let workspace = open(&store, &journal, "alice");
+    workspace.reserve_file("empty", false).unwrap();
+    let invalid = [file_edit(".", None, file(b"invalid"))];
+
+    assert!(workspace.stage_group(&invalid).unwrap()[0].is_err());
+    assert!(journal.load().unwrap().is_none());
+
+    assert!(workspace.stage_group(&[]).unwrap().is_empty());
+    assert!(workspace.stage_group(&[]).unwrap().is_empty());
+    assert_eq!(journal.saves.load(Ordering::SeqCst), 1);
+    assert_eq!(journal.load().unwrap().unwrap().local["empty"], file(b""));
+}
+
+#[test]
+fn group_that_restores_the_base_clears_once_and_can_retry_after_refusal() {
+    let store = Arc::new(MemoryStore::default());
+    let journal = Arc::new(MemoryJournal::default());
+    let workspace = open(&store, &journal, "alice");
+    save(&workspace, "main", b"original");
+    assert_eq!(workspace.sync().unwrap(), 1);
+    save(&workspace, "main", b"pending");
+    let before = workspace.tree();
+    let pending = journal.load().unwrap().unwrap();
+    let saves = journal.saves.load(Ordering::SeqCst);
+    let clears = journal.clears.load(Ordering::SeqCst);
+    let edits = [
+        file_edit("main", Some(file(b"pending")), file(b"intermediate")),
+        file_edit("main", Some(file(b"intermediate")), file(b"original")),
+    ];
+
+    journal.unavailable.store(true, Ordering::SeqCst);
+    assert_eq!(
+        workspace.stage_group(&edits).unwrap_err().kind(),
+        ErrorKind::Other
+    );
+    assert!(Arc::ptr_eq(&workspace.tree(), &before));
+    assert_eq!(journal.load().unwrap().unwrap(), pending);
+
+    journal.unavailable.store(false, Ordering::SeqCst);
+    let results = group_conflicts(workspace.stage_group(&edits).unwrap());
+    assert!(results.iter().all(Vec::is_empty));
+    assert!(!workspace.dirty());
+    assert_eq!(journal.saves.load(Ordering::SeqCst), saves);
+    assert_eq!(journal.clears.load(Ordering::SeqCst), clears + 1);
+    assert!(journal.load().unwrap().is_none());
+    assert_file(&workspace, "main", b"original");
+}
+
+#[test]
+fn group_checkpoints_reserved_file_even_when_an_edit_is_rejected() {
+    let store = Arc::new(MemoryStore::default());
+    let journal = Arc::new(MemoryJournal::default());
+    let workspace = open(&store, &journal, "alice");
+    workspace.reserve_file("empty", false).unwrap();
+    let edits = [
+        file_edit(".", None, file(b"invalid")),
+        (Tree::new(), Tree::new()),
+    ];
+
+    let results = workspace.stage_group(&edits).unwrap();
+    assert_eq!(
+        results[0].as_ref().unwrap_err().kind(),
+        ErrorKind::InvalidInput
+    );
+    assert!(results[1].as_ref().unwrap().is_empty());
+    assert_eq!(journal.saves.load(Ordering::SeqCst), 1);
+    assert_eq!(journal.load().unwrap().unwrap().local["empty"], file(b""));
 }

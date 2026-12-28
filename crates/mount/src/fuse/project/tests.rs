@@ -20,6 +20,7 @@ const ROOT: INodeNo = INodeNo::ROOT;
 struct JournalMemory {
     pending: Mutex<Option<Pending>>,
     unavailable: AtomicBool,
+    saving: Mutex<Option<Gate>>,
     saves: AtomicUsize,
 }
 
@@ -29,6 +30,7 @@ impl Journal for JournalMemory {
     }
 
     fn save(&self, pending: &Pending) -> io::Result<()> {
+        Gate::wait(&self.saving);
         if self.unavailable.load(Ordering::Relaxed) {
             return Err(io::Error::other("journal unavailable"));
         }
@@ -198,6 +200,312 @@ fn read(project: &Project, parent: INodeNo, name: &str) -> Vec<u8> {
     let bytes = project.read(ino, handle, 0, 1024).unwrap();
     project.release(ino, handle).unwrap();
     bytes
+}
+
+#[test]
+fn spec_group_002_overlap() {
+    let store = Arc::new(StoreMemory::default());
+    let journal = Arc::new(JournalMemory::default());
+    let mounted = project(&store, "alice", journal.clone());
+    let (first, a) = create(&mounted, ROOT, "first", b"one");
+    let (second, b) = create(&mounted, ROOT, "second", b"two");
+    let (empty, c) = create(&mounted, ROOT, "empty", b"");
+    let (saving, resume) = Gate::pause(&journal.saving);
+    thread::scope(|scope| {
+        let state = mounted.state.lock().unwrap();
+        let a = scope.spawn(|| mounted.flush(first, a));
+        let b = scope.spawn(|| mounted.flush(second, b));
+        let c = scope.spawn(|| mounted.flush(empty, c));
+        mounted.flushes.wait_for_pending(3);
+        drop(state);
+
+        saving.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(!a.is_finished() && !b.is_finished() && !c.is_finished());
+        assert!(journal.load().unwrap().is_none());
+        resume.send(()).unwrap();
+        a.join().unwrap().unwrap();
+        b.join().unwrap().unwrap();
+        c.join().unwrap().unwrap();
+    });
+    assert_eq!(journal.saves.load(Ordering::Relaxed), 1);
+    let recovered = project(&store, "alice", journal);
+    assert_eq!(read(&recovered, ROOT, "first"), b"one");
+    assert_eq!(read(&recovered, ROOT, "second"), b"two");
+    assert_eq!(read(&recovered, ROOT, "empty"), b"");
+}
+
+#[test]
+fn spec_group_002_late_arrival() {
+    let store = Arc::new(StoreMemory::default());
+    let journal = Arc::new(JournalMemory::default());
+    let mounted = project(&store, "alice", journal.clone());
+    let (first, a) = create(&mounted, ROOT, "first", b"one");
+    let (second, b) = create(&mounted, ROOT, "second", b"two");
+    let (third, c) = create(&mounted, ROOT, "third", b"three");
+    let (saving_first, resume_first) = Gate::pause(&journal.saving);
+    thread::scope(|scope| {
+        let (finished, first_done) = mpsc::channel();
+        let mounted = &mounted;
+        scope.spawn(move || {
+            finished.send(mounted.flush(first, a)).unwrap();
+        });
+        saving_first.recv_timeout(Duration::from_secs(10)).unwrap();
+        let second = scope.spawn(|| mounted.flush(second, b));
+        let third = scope.spawn(|| mounted.flush(third, c));
+        mounted.flushes.wait_for_pending(2);
+
+        let (saving_later, resume_later) = Gate::pause(&journal.saving);
+        resume_first.send(()).unwrap();
+        saving_later.recv_timeout(Duration::from_secs(10)).unwrap();
+        first_done
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap()
+            .unwrap();
+        assert!(!second.is_finished() && !third.is_finished());
+        let durable = journal.load().unwrap().unwrap().local;
+        let size = |path| match &durable[path] {
+            Entry::File { blob, .. } => blob.size(),
+            Entry::Directory => panic!("expected file"),
+        };
+        assert_eq!((size("first"), size("second"), size("third")), (3, 0, 0));
+        resume_later.send(()).unwrap();
+        second.join().unwrap().unwrap();
+        third.join().unwrap().unwrap();
+    });
+    assert_eq!(journal.saves.load(Ordering::Relaxed), 2);
+    let recovered = project(&store, "alice", journal);
+    assert_eq!(read(&recovered, ROOT, "second"), b"two");
+    assert_eq!(read(&recovered, ROOT, "third"), b"three");
+}
+
+#[test]
+fn spec_group_002_failure() {
+    let store = Arc::new(StoreMemory::default());
+    let journal = Arc::new(JournalMemory::default());
+    let mounted = project(&store, "alice", journal.clone());
+    let (first, a) = create(&mounted, ROOT, "first", b"one");
+    let (second, b) = create(&mounted, ROOT, "second", b"");
+    let (saving, resume) = Gate::pause(&journal.saving);
+    thread::scope(|scope| {
+        let state = mounted.state.lock().unwrap();
+        let a = scope.spawn(|| mounted.flush(first, a));
+        let b = scope.spawn(|| mounted.flush(second, b));
+        let wrong = scope.spawn(|| mounted.flush(second, FileHandle(u64::MAX)));
+        mounted.flushes.wait_for_pending(3);
+        drop(state);
+
+        saving.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(!a.is_finished() && !b.is_finished());
+        journal.unavailable.store(true, Ordering::Relaxed);
+        resume.send(()).unwrap();
+        for waiter in [a, b] {
+            let error = waiter.join().unwrap().unwrap_err();
+            assert_eq!(error.to_string(), "journal unavailable");
+        }
+        assert_eq!(
+            wrong.join().unwrap().unwrap_err().raw_os_error(),
+            Some(libc::EBADF)
+        );
+    });
+    assert!(journal.load().unwrap().is_none());
+    assert_eq!(mounted.read(first, a, 0, 10).unwrap(), b"one");
+    assert_eq!(read(&mounted, ROOT, "first"), b"");
+}
+
+#[test]
+fn spec_group_002_retry() {
+    let store = Arc::new(StoreMemory::default());
+    let journal = Arc::new(JournalMemory::default());
+    let mounted = project(&store, "alice", journal.clone());
+    let (first, a) = create(&mounted, ROOT, "first", b"one");
+    let (second, b) = create(&mounted, ROOT, "empty", b"");
+    journal.unavailable.store(true, Ordering::Relaxed);
+    assert!(mounted.flush(first, a).is_err());
+    assert!(mounted.flush(second, b).is_err());
+    journal.unavailable.store(false, Ordering::Relaxed);
+
+    mounted.flush(second, b).unwrap();
+    assert_eq!(journal.saves.load(Ordering::Relaxed), 1);
+    mounted.flush(first, a).unwrap();
+    assert_eq!(journal.saves.load(Ordering::Relaxed), 2);
+    mounted.flush(second, b).unwrap();
+    mounted.flush(first, a).unwrap();
+    assert_eq!(journal.saves.load(Ordering::Relaxed), 2);
+
+    let recovered = project(&store, "alice", journal);
+    assert_eq!(read(&recovered, ROOT, "first"), b"one");
+    assert_eq!(read(&recovered, ROOT, "empty"), b"");
+}
+
+#[test]
+fn spec_group_002_fsync() {
+    let store = Arc::new(StoreMemory::default());
+    let journal = Arc::new(JournalMemory::default());
+    let mounted = project(&store, "alice", journal.clone());
+    let (first, a) = create(&mounted, ROOT, "first", b"one");
+    let (second, b) = create(&mounted, ROOT, "second", b"two");
+    let (saving, resume_save) = Gate::pause(&journal.saving);
+    let (publishing, resume_publish) = Gate::pause(&store.publishing);
+    thread::scope(|scope| {
+        let state = mounted.state.lock().unwrap();
+        let local = scope.spawn(|| mounted.flush(first, a));
+        let synced = scope.spawn(|| mounted.fsync_file(second, b));
+        mounted.flushes.wait_for_pending(2);
+        drop(state);
+
+        saving.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(!local.is_finished() && !synced.is_finished());
+        assert_eq!(store.latest().unwrap().revision, 0);
+        resume_save.send(()).unwrap();
+        publishing.recv_timeout(Duration::from_secs(10)).unwrap();
+        local.join().unwrap().unwrap();
+        assert!(!synced.is_finished());
+        assert_eq!(store.latest().unwrap().revision, 0);
+        resume_publish.send(()).unwrap();
+        synced.join().unwrap().unwrap();
+    });
+    let peer = project(&store, "bob", Arc::default());
+    assert_eq!(peer.workspace.revision(), 1);
+    assert_eq!(read(&peer, ROOT, "first"), b"one");
+    assert_eq!(read(&peer, ROOT, "second"), b"two");
+}
+
+#[test]
+fn grouped_flushes_distinguish_inode_pairs_and_order_same_file_edits() {
+    let store = Arc::new(StoreMemory::default());
+    let journal = Arc::new(JournalMemory::default());
+    let mounted = project(&store, "alice", journal.clone());
+    let (ino, initial) = create(&mounted, ROOT, "note", b"old");
+    mounted.release(ino, initial).unwrap();
+    let a = mounted.open(ino, OpenFlags(libc::O_RDWR)).unwrap();
+    let b = mounted.open(ino, OpenFlags(libc::O_RDWR)).unwrap();
+    mounted.write(ino, a, 0, b"one").unwrap();
+    mounted.write(ino, b, 0, b"two").unwrap();
+
+    thread::scope(|scope| {
+        let state = mounted.state.lock().unwrap();
+        let first = scope.spawn(|| mounted.flush(ino, a));
+        mounted.flushes.wait_for_pending(1);
+        let second = scope.spawn(|| mounted.flush(ino, b));
+        let duplicate = scope.spawn(|| mounted.flush(ino, b));
+        let wrong = scope.spawn(|| mounted.flush(ROOT, b));
+        mounted.flushes.wait_for_pending(4);
+        drop(state);
+
+        first.join().unwrap().unwrap();
+        second.join().unwrap().unwrap();
+        duplicate.join().unwrap().unwrap();
+        assert_eq!(
+            wrong.join().unwrap().unwrap_err().raw_os_error(),
+            Some(libc::EBADF)
+        );
+    });
+    assert_eq!(journal.saves.load(Ordering::Relaxed), 2);
+    assert_eq!(read(&mounted, ROOT, "note"), b"one");
+    assert_eq!(read(&mounted, ROOT, "note.conflict-alice"), b"two");
+    assert_eq!(mounted.workspace.tree().len(), 2);
+    mounted.write(ino, b, 0, b"new").unwrap();
+    mounted.release(ino, b).unwrap();
+    assert_eq!(read(&mounted, ROOT, "note.conflict-alice"), b"new");
+}
+
+#[test]
+fn grouped_flushes_checkpoint_reservations_when_a_draft_exceeds_the_budget() {
+    let store = Arc::new(StoreMemory::default());
+    let journal = Arc::new(JournalMemory::default());
+    let mounted = project(&store, "alice", journal.clone());
+    let chunk = local_blob(vec![1; CHUNK_BYTES]);
+    mounted
+        .insert(
+            ROOT,
+            "full".as_ref(),
+            Entry::File {
+                blob: chunks_blob(vec![chunk; MAX_PENDING_BYTES / CHUNK_BYTES]).unwrap(),
+                executable: false,
+            },
+            None,
+        )
+        .unwrap();
+    let (refused, a) = create(&mounted, ROOT, "refused", b"draft");
+    let (empty, b) = create(&mounted, ROOT, "empty", b"");
+
+    thread::scope(|scope| {
+        let state = mounted.state.lock().unwrap();
+        let refused = scope.spawn(|| mounted.flush(refused, a));
+        let reserved = scope.spawn(|| mounted.flush(empty, b));
+        mounted.flushes.wait_for_pending(2);
+        drop(state);
+
+        assert_eq!(
+            refused.join().unwrap().unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        reserved.join().unwrap().unwrap();
+    });
+    assert_eq!(journal.saves.load(Ordering::Relaxed), 2);
+    assert_eq!(mounted.read(refused, a, 0, 10).unwrap(), b"draft");
+    let recovered = project(&store, "alice", journal);
+    assert_eq!(read(&recovered, ROOT, "refused"), b"");
+    assert_eq!(read(&recovered, ROOT, "empty"), b"");
+}
+
+#[test]
+fn in_flight_write_stays_dirty_after_group_accepts_its_earlier_draft() {
+    let store = Arc::new(StoreMemory::default());
+    let journal = Arc::new(JournalMemory::default());
+    let mounted = project(&store, "alice", journal.clone());
+    let (ino, writer) = create(&mounted, ROOT, "note", &vec![1; CHUNK_BYTES + 2]);
+    mounted.fsync_file(ino, writer).unwrap();
+    mounted
+        .write(ino, writer, 0, &vec![2; CHUNK_BYTES])
+        .unwrap();
+    let (second, other) = create(&mounted, ROOT, "other", b"two");
+    let (reading, resume_read) = Gate::pause(&store.reading);
+    let end = CHUNK_BYTES as u64;
+    thread::scope(|scope| {
+        let write = scope.spawn(|| mounted.write(ino, writer, end, &[3]));
+        reading.recv_timeout(Duration::from_secs(10)).unwrap();
+
+        let state = mounted.state.lock().unwrap();
+        let first = scope.spawn(|| mounted.flush(ino, writer));
+        let second = scope.spawn(|| mounted.flush(second, other));
+        mounted.flushes.wait_for_pending(2);
+        drop(state);
+
+        first.join().unwrap().unwrap();
+        second.join().unwrap().unwrap();
+        resume_read.send(()).unwrap();
+        assert_eq!(write.join().unwrap().unwrap(), 1);
+    });
+    let durable_tail = || {
+        let pending = journal.load().unwrap().unwrap();
+        let Entry::File { blob, .. } = &pending.local["note"] else {
+            panic!("expected file");
+        };
+        mounted.workspace.read_range(blob, end, 2).unwrap()
+    };
+    assert_eq!(durable_tail(), [1, 1]);
+    assert_eq!(mounted.read(ino, writer, end, 2).unwrap(), [3, 1]);
+    mounted.flush(ino, writer).unwrap();
+    assert_eq!(durable_tail(), [3, 1]);
+}
+
+#[test]
+fn failed_release_can_be_flushed_until_the_handle_is_retired() {
+    let store = Arc::new(StoreMemory::default());
+    let journal = Arc::new(JournalMemory::default());
+    let mounted = project(&store, "alice", journal.clone());
+    let (ino, writer) = create(&mounted, ROOT, "note", b"draft");
+    journal.unavailable.store(true, Ordering::Relaxed);
+    assert!(mounted.release(ino, writer).is_err());
+    journal.unavailable.store(false, Ordering::Relaxed);
+    mounted.flush(ino, writer).unwrap();
+    mounted.sync(false).unwrap();
+    assert_eq!(
+        mounted.flush(ino, writer).unwrap_err().raw_os_error(),
+        Some(libc::EBADF)
+    );
+    assert_eq!(read(&mounted, ROOT, "note"), b"draft");
 }
 
 #[test]
@@ -558,6 +866,82 @@ fn identical_peer_replacement_retains_unlink_semantics() {
     alice.fsync_file(ino, writer).unwrap();
     alice.release(ino, writer).unwrap();
     assert!(alice.workspace.tree().is_empty());
+}
+
+#[test]
+fn clean_read_only_flush_skips_the_queue_after_validating_the_handle() {
+    let store = Arc::new(StoreMemory::default());
+    let journal = Arc::new(JournalMemory::default());
+    let mounted = project(&store, "alice", journal.clone());
+    let (ino, original) = create(&mounted, ROOT, "note", b"data");
+    mounted.release(ino, original).unwrap();
+    let reader = mounted.open(ino, OpenFlags(libc::O_RDONLY)).unwrap();
+    let writer = mounted.open(ino, OpenFlags(libc::O_RDWR)).unwrap();
+
+    mounted.flush(ino, reader).unwrap();
+    assert_eq!(mounted.flushes.queued_count(), 0);
+    assert_eq!(journal.saves.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        mounted.flush(ROOT, reader).unwrap_err().raw_os_error(),
+        Some(libc::EBADF)
+    );
+    mounted.flush(ino, writer).unwrap();
+    assert_eq!(mounted.flushes.queued_count(), 2);
+
+    thread::scope(|scope| {
+        let state = mounted.state.lock().unwrap();
+        let flush = scope.spawn(|| mounted.flush(ino, reader));
+        mounted.flushes.wait_for_pending(1);
+        drop(state);
+        flush.join().unwrap().unwrap();
+    });
+    assert_eq!(mounted.flushes.queued_count(), 3);
+
+    mounted.fsync_file(ino, reader).unwrap();
+    assert_eq!(mounted.flushes.queued_count(), 4);
+    assert_eq!(store.latest().unwrap().revision, 1);
+    mounted.release(ino, reader).unwrap();
+    assert_eq!(
+        mounted.flush(ino, reader).unwrap_err().raw_os_error(),
+        Some(libc::EBADF)
+    );
+    assert_eq!(mounted.flushes.queued_count(), 5);
+}
+
+#[test]
+fn read_only_flush_queues_for_a_reservation_and_a_mode_change() {
+    let store = Arc::new(StoreMemory::default());
+    let journal = Arc::new(JournalMemory::default());
+    let mounted = project(&store, "alice", journal.clone());
+    let (attr, handle) = mounted
+        .insert(
+            ROOT,
+            "empty".as_ref(),
+            Entry::File {
+                blob: local_blob(Vec::new()),
+                executable: false,
+            },
+            Some(OpenFlags(libc::O_RDONLY)),
+        )
+        .unwrap();
+    let handle = handle.unwrap();
+
+    mounted.flush(attr.ino, handle).unwrap();
+    assert_eq!(mounted.flushes.queued_count(), 1);
+    assert_eq!(journal.saves.load(Ordering::Relaxed), 1);
+
+    mounted
+        .setattr(attr.ino, Some(handle), None, Some(0o755))
+        .unwrap();
+    mounted.flush(attr.ino, handle).unwrap();
+    assert_eq!(mounted.flushes.queued_count(), 2);
+    assert_eq!(journal.saves.load(Ordering::Relaxed), 2);
+
+    mounted.flush(attr.ino, handle).unwrap();
+    assert_eq!(mounted.flushes.queued_count(), 2);
+    let recovered = project(&store, "alice", journal);
+    let stored = recovered.lookup(ROOT, "empty".as_ref()).unwrap();
+    assert_eq!((stored.size, stored.perm), (0, 0o755));
 }
 
 #[test]

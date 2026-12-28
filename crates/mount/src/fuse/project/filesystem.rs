@@ -327,7 +327,7 @@ impl Filesystem for Project {
 
 impl Project {
     pub(super) fn fsync_file(&self, ino: INodeNo, handle: FileHandle) -> io::Result<()> {
-        self.flush(ino, handle)?;
+        self.queue_flush(ino, handle)?;
         self.sync_workspace()
     }
 }

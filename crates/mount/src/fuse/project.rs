@@ -9,9 +9,11 @@ use fuser::{Config, FileAttr, FileHandle, FileType, INodeNo, MountOption, OpenFl
 use nessa_storage_project::{Entry, MAX_ENTRIES, Tree, Workspace, validate_path};
 
 use super::{Attributes, BLOCK_SIZE, MountHost, native, prepare_mountpoint};
+use flush::FlushQueue;
 use handles::{File, State};
 
 mod filesystem;
+mod flush;
 mod handles;
 #[cfg(test)]
 mod tests;
@@ -46,6 +48,7 @@ pub(crate) fn mount_project(
 struct Project {
     workspace: Arc<Workspace>,
     state: Arc<Mutex<State>>,
+    flushes: Arc<FlushQueue>,
     attributes: Attributes,
     clock: fn() -> SystemTime,
 }
@@ -55,6 +58,7 @@ impl Project {
         Self {
             workspace,
             state: Arc::new(Mutex::new(State::new())),
+            flushes: Arc::default(),
             attributes,
             clock,
         }

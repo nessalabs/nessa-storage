@@ -280,6 +280,138 @@ fn project_publishes_one_winner_and_reads_historical_spans() {
 
 #[test]
 #[ignore = "run with scripts/floci.sh test"]
+fn project_reuses_directory_pages_and_reconstructs_history() {
+    project_fixture(|runtime, sdk, bucket, settings| {
+        let location = format!("s3://{bucket}/nested/project").parse().unwrap();
+        let writer = S3Project::open(&location, settings).unwrap();
+        let mut tree = Tree::new();
+        for directory in 0..50_u8 {
+            let name = format!("directory-{directory:02}");
+            tree.insert(name.clone(), Entry::Directory);
+            for file_number in 0..50_u8 {
+                tree.insert(
+                    format!("{name}/file-{file_number:02}.txt"),
+                    file(vec![directory, file_number]),
+                );
+            }
+        }
+        let initial = Snapshot {
+            revision: 1,
+            author: "alice".into(),
+            tree,
+        };
+        let Publish::Created(first) = writer.publish(&initial).unwrap() else {
+            panic!("expected first revision");
+        };
+
+        let edits: [(&str, &[u8], bool); 2] = [
+            ("directory-25/file-03.txt", b"edited", false),
+            ("directory-25/file-04.txt", b"run", true),
+        ];
+        let mut candidate = Snapshot {
+            revision: 2,
+            ..first.clone()
+        };
+        for (path, contents, executable) in edits {
+            candidate.tree.insert(
+                path.into(),
+                Entry::File {
+                    blob: local_blob(contents.to_vec()),
+                    executable,
+                },
+            );
+        }
+        let flat_record = encode(&candidate).unwrap().0;
+        let flat_index_bytes = index_size(&flat_record).unwrap() as u64;
+        let Publish::Created(second) = writer.publish(&candidate).unwrap() else {
+            panic!("expected second revision");
+        };
+
+        let object_size = |revision| {
+            runtime
+                .block_on(
+                    sdk.head_object()
+                        .bucket(bucket)
+                        .key(project_key(revision))
+                        .send(),
+                )
+                .unwrap()
+                .content_length()
+                .unwrap() as u64
+        };
+        let (first_bytes, second_bytes) = (object_size(1), object_size(2));
+        assert!(
+            second_bytes < first_bytes / 2 && second_bytes < flat_index_bytes / 2,
+            "expected page reuse, got {first_bytes} initial bytes, {second_bytes} changed bytes, and {flat_index_bytes} flat index bytes"
+        );
+
+        let peer = S3Project::open(&location, settings).unwrap();
+        assert_eq!(peer.latest().unwrap(), second);
+        for (path, contents, executable) in edits {
+            let span = stored_span(&second, path);
+            assert_eq!(span.revision, 2);
+            assert_eq!(&*peer.read(span).unwrap(), contents);
+            candidate.tree.insert(
+                path.into(),
+                Entry::File {
+                    blob: Blob::Stored(span),
+                    executable,
+                },
+            );
+        }
+        assert_eq!(second, candidate);
+
+        let historical = peer.revision(1).unwrap().unwrap();
+        assert_eq!(historical, first);
+        for (path, entry) in &initial.tree {
+            if let Entry::File {
+                blob: Blob::Local { data, .. },
+                ..
+            } = entry
+            {
+                assert_eq!(
+                    &*peer.read(stored_span(&historical, path)).unwrap(),
+                    &**data,
+                    "{path}"
+                );
+            }
+        }
+
+        let removed = "directory-04/file-12.txt";
+        let added = "directory-46/file-12-extra.txt";
+        let mut candidate = Snapshot {
+            revision: 3,
+            ..second.clone()
+        };
+        assert!(candidate.tree.remove(removed).is_some());
+        assert!(
+            candidate
+                .tree
+                .insert(added.into(), file(b"added".to_vec()))
+                .is_none()
+        );
+        let Publish::Created(third) = writer.publish(&candidate).unwrap() else {
+            panic!("expected third revision");
+        };
+        let current = peer.latest().unwrap();
+        assert_eq!(current, third);
+        let inserted = stored_span(&current, added);
+        assert_eq!(inserted.revision, 3);
+        assert_eq!(&*peer.read(inserted).unwrap(), b"added");
+        candidate
+            .tree
+            .insert(added.into(), file_blob(Blob::Stored(inserted)));
+        assert_eq!(current, candidate);
+        assert_eq!(peer.revision(2).unwrap(), Some(second));
+        assert_eq!(
+            &*peer.read(stored_span(&historical, removed)).unwrap(),
+            &[4, 12]
+        );
+    });
+}
+
+#[test]
+#[ignore = "run with scripts/floci.sh test"]
 fn project_discovers_latest_beyond_one_listing_page() {
     project_fixture(|runtime, sdk, bucket, settings| {
         let location = format!("s3://{bucket}/nested/project").parse().unwrap();

@@ -6,6 +6,7 @@ use std::time::{Duration, SystemTime};
 use fuser::{FileAttr, FileHandle, FileType, INodeNo, OpenFlags};
 use nessa_storage_project::{Blob, Entry, MAX_FILE_BYTES, ReadView, Tree, Workspace, local_blob};
 
+use super::flush::{FlushKey, FlushResult};
 use super::{Project, check_directory, descendants, entry, kind, os, parent_of, under};
 
 type Handle = Arc<Mutex<File>>;
@@ -261,17 +262,96 @@ impl State {
         Ok(())
     }
 
+    fn bind_conflict(&mut self, file: &mut File) {
+        if file.binding != file.ino {
+            self.close_inode(file.binding);
+        }
+        file.binding = self.intern(file.target.as_deref().unwrap(), FileType::RegularFile);
+        if file.binding != file.ino {
+            self.nodes.get_mut(&file.binding).unwrap().opens += 1;
+        }
+    }
+
     fn stage_file(&mut self, workspace: &Workspace, file: &mut File) -> io::Result<()> {
         if file.stage(workspace)? {
-            if file.binding != file.ino {
-                self.close_inode(file.binding);
-            }
-            file.binding = self.intern(file.target.as_deref().unwrap(), FileType::RegularFile);
-            if file.binding != file.ino {
-                self.nodes.get_mut(&file.binding).unwrap().opens += 1;
-            }
+            self.bind_conflict(file);
         }
         Ok(())
+    }
+
+    pub(super) fn clean_read_only_handle(&self, ino: INodeNo, id: FileHandle) -> bool {
+        self.files.get(&id).is_some_and(|handle| {
+            handle.try_lock().is_ok_and(|file| {
+                file.ino == ino && !file.writable && !file.dirty && !file.reserved && !file.released
+            })
+        })
+    }
+
+    pub(super) fn stage_flushes(
+        &mut self,
+        workspace: &Workspace,
+        keys: impl Iterator<Item = FlushKey>,
+    ) -> Vec<FlushResult> {
+        let mut handles = Vec::new();
+        let mut selected = HashMap::new();
+        let requests: Vec<_> = keys
+            .map(|key @ (ino, id)| {
+                if let Some(&index) = selected.get(&key) {
+                    return Some(index);
+                }
+                let handle = self.files.get(&id)?;
+                if handle.lock().unwrap().ino != ino {
+                    return None;
+                }
+                let index = handles.len();
+                handles.push(Arc::clone(handle));
+                selected.insert(key, index);
+                Some(index)
+            })
+            .collect();
+        let mut files: Vec<_> = handles
+            .iter()
+            .map(|handle| handle.lock().unwrap())
+            .collect();
+        let mut results = vec![Ok(()); files.len()];
+        let mut staged = Vec::new();
+        let mut pairs = Vec::new();
+        for (index, file) in files.iter_mut().enumerate() {
+            if let Some(pair) = file.stage_pair() {
+                staged.push(index);
+                pairs.push(pair);
+            }
+        }
+        if !pairs.is_empty() {
+            match workspace.stage_group(&pairs) {
+                Ok(outcomes) => {
+                    assert_eq!(staged.len(), outcomes.len());
+                    for (index, outcome) in staged.into_iter().zip(outcomes) {
+                        match outcome {
+                            Ok(conflicts) => {
+                                if files[index].finish_stage(workspace, conflicts) {
+                                    self.bind_conflict(&mut files[index]);
+                                }
+                            }
+                            Err(error) => results[index] = Err(Arc::new(error)),
+                        }
+                    }
+                }
+                Err(error) => {
+                    let error = Arc::new(error);
+                    for index in staged {
+                        results[index] = Err(Arc::clone(&error));
+                    }
+                }
+            }
+        }
+        requests
+            .into_iter()
+            .map(|index| match index {
+                Some(index) => results[index].clone(),
+                None => Err(Arc::new(os(libc::EBADF))),
+            })
+            .collect()
     }
 
     pub(super) fn stage_released(
@@ -430,17 +510,26 @@ impl File {
     }
 
     fn stage(&mut self, workspace: &Workspace) -> io::Result<bool> {
+        let Some((base, desired)) = self.stage_pair() else {
+            return Ok(false);
+        };
+        let conflicts = if self.dirty {
+            workspace.stage(&base, &desired)?
+        } else {
+            workspace.ensure_journaled()?;
+            Vec::new()
+        };
+        Ok(self.finish_stage(workspace, conflicts))
+    }
+
+    fn stage_pair(&mut self) -> Option<(Tree, Tree)> {
         let Some(path) = self.target.as_deref() else {
             self.dirty = false;
             self.reserved = false;
-            return Ok(false);
+            return None;
         };
         if !self.dirty {
-            if self.reserved {
-                workspace.ensure_journaled()?;
-                self.reserved = false;
-            }
-            return Ok(false);
+            return self.reserved.then(|| (Tree::new(), Tree::new()));
         }
         let mut base = Tree::new();
         let mut parent = parent_of(path);
@@ -452,18 +541,27 @@ impl File {
             path.into(),
             self.entry_with(self.blob.clone(), self.starting_executable),
         );
-        let blob = self.working_blob().clone();
         let mut desired = base.clone();
-        desired.insert(path.into(), self.entry_with(blob.clone(), self.executable));
-        let conflicts = workspace.stage(&base, &desired)?;
+        desired.insert(
+            path.into(),
+            self.entry_with(self.working_blob().clone(), self.executable),
+        );
+        Some((base, desired))
+    }
+
+    fn finish_stage(&mut self, workspace: &Workspace, conflicts: Vec<String>) -> bool {
+        if !self.dirty {
+            self.reserved = false;
+            return false;
+        }
         let conflicted = !conflicts.is_empty();
         for conflict in conflicts {
             eprintln!("Project edit preserved at {conflict:?}");
             self.target = Some(conflict);
         }
-        self.accept(blob);
+        self.accept(self.working_blob().clone());
         self.reuse_stored(workspace);
-        Ok(conflicted)
+        conflicted
     }
 
     fn reuse_stored(&mut self, workspace: &Workspace) {
@@ -634,20 +732,6 @@ impl Project {
                 return Ok(file);
             }
         }
-    }
-
-    pub(super) fn flush(&self, ino: INodeNo, id: FileHandle) -> io::Result<()> {
-        let mut state = self.state.lock().unwrap();
-        let handle = state
-            .files
-            .get(&id)
-            .cloned()
-            .ok_or_else(|| os(libc::EBADF))?;
-        let mut file = handle.lock().unwrap();
-        if file.ino != ino {
-            return Err(os(libc::EBADF));
-        }
-        state.stage_file(&self.workspace, &mut file)
     }
 
     pub(super) fn release(&self, ino: INodeNo, id: FileHandle) -> io::Result<()> {

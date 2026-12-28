@@ -10,7 +10,12 @@ use std::io::{self, Write};
 use std::sync::Arc;
 
 mod delta;
+mod pages;
 pub use delta::{decode_delta, encode_delta};
+pub use pages::{
+    DecodedPage, MAX_PAGE_BYTES, MAX_RECORD_BYTES, MAX_ROOT_BYTES, PageDescriptor, PageRoot,
+    RevisionIndex, decode_revision, encode_revision, index_size, is_paged,
+};
 
 pub const MAX_INDEX_BYTES: usize = MAX_ENTRIES * MAX_ENTRY_JSON_BYTES
     + MAX_CHUNKS * MAX_CHUNK_SPAN_JSON_BYTES
@@ -18,7 +23,7 @@ pub const MAX_INDEX_BYTES: usize = MAX_ENTRIES * MAX_ENTRY_JSON_BYTES
 pub const MAX_JOURNAL_BYTES: usize = MAX_JOURNAL_PAYLOAD + MAX_JOURNAL_INDEX + TRAILER_BYTES;
 
 const TRAILER_BYTES: usize = size_of::<u64>();
-const MAX_RECORD_BYTES: usize = MAX_PENDING_BYTES + MAX_INDEX_BYTES + TRAILER_BYTES;
+const MAX_FLAT_RECORD_BYTES: usize = MAX_PENDING_BYTES + MAX_INDEX_BYTES + TRAILER_BYTES;
 const MAX_JOURNAL_PAYLOAD: usize = 3 * MAX_PENDING_BYTES;
 const MAX_JOURNAL_INDEX: usize = 3 * MAX_INDEX_BYTES + JOURNAL_JSON_BYTES;
 const JSON_ESCAPE_BYTES: usize = br"\u0000".len();
@@ -89,6 +94,13 @@ struct WirePending {
 }
 
 pub fn encode(snapshot: &Snapshot) -> io::Result<(Vec<u8>, Snapshot)> {
+    let (mut pack, index) = pack_revision(snapshot)?;
+    append_index(&mut pack.data, &index, MAX_INDEX_BYTES)?;
+    let normalized = decode_snapshot(index, false, |span| Ok(Blob::Stored(span)))?;
+    Ok((pack.data, normalized))
+}
+
+fn pack_revision(snapshot: &Snapshot) -> io::Result<(Pack, WireSnapshot)> {
     let mut pack = Pack::new(MAX_PENDING_BYTES);
     let index = encode_snapshot(snapshot, false, |blob| match blob {
         Blob::Local { data, digest } => pack.push(data, *digest, snapshot.revision),
@@ -96,18 +108,15 @@ pub fn encode(snapshot: &Snapshot) -> io::Result<(Vec<u8>, Snapshot)> {
         Blob::Stored(_) => Err(invalid_input("stored span must precede its new revision")),
         Blob::Chunks { .. } => Err(invalid_input("unexpected nested chunks")),
     })?;
-    append_index(&mut pack.data, &index, MAX_INDEX_BYTES)?;
-    let normalized = decode_snapshot(index, false, |span| Ok(Blob::Stored(span)))?;
-    Ok((pack.data, normalized))
-}
-
-pub fn index_size(tail: &[u8]) -> io::Result<usize> {
-    read_index_size(tail, MAX_INDEX_BYTES)
+    Ok((pack, index))
 }
 
 pub fn decode(tail: &[u8], object_size: u64, revision: u64) -> io::Result<Snapshot> {
-    let size = index_size(tail)?;
-    if revision == 0 || object_size > MAX_RECORD_BYTES as u64 || object_size < tail.len() as u64 {
+    let size = read_index_size(tail, MAX_INDEX_BYTES)?;
+    if revision == 0
+        || object_size > MAX_FLAT_RECORD_BYTES as u64
+        || object_size < tail.len() as u64
+    {
         return Err(invalid_data("invalid revision record size or number"));
     }
     let payload_size = object_size
@@ -119,19 +128,27 @@ pub fn decode(tail: &[u8], object_size: u64, revision: u64) -> io::Result<Snapsh
         return Err(invalid_data("revision record number mismatch"));
     }
     decode_snapshot(index, false, |span| {
-        if span.revision > revision {
-            return Err(invalid_data("file span references a future revision"));
-        }
-        if span.revision == revision
-            && span
-                .offset
-                .checked_add(span.size)
-                .is_none_or(|end| end > payload_size)
-        {
-            return Err(invalid_data("file span exceeds revision payload"));
-        }
-        Ok(Blob::Stored(span))
+        revision_span(span, revision, payload_size)
     })
+}
+
+fn revision_span(span: Span, revision: u64, payload_size: u64) -> io::Result<Blob> {
+    if span.revision == 0 || span.revision > revision {
+        return Err(invalid_data("invalid file span revision"));
+    }
+    let limit = if span.revision == revision {
+        payload_size
+    } else {
+        MAX_PENDING_BYTES as u64
+    };
+    if span
+        .offset
+        .checked_add(span.size)
+        .is_none_or(|end| end > limit)
+    {
+        return Err(invalid_data("file span exceeds revision payload"));
+    }
+    Ok(Blob::Stored(span))
 }
 
 pub fn encode_pending(identity: &str, pending: &Pending) -> io::Result<Vec<u8>> {
@@ -497,17 +514,25 @@ impl From<WireChunkSpan> for Span {
 
 fn append_index(data: &mut Vec<u8>, index: &impl Serialize, limit: usize) -> io::Result<()> {
     let offset = data.len();
+    write_metadata(data, index, limit)?;
+    let size = (data.len() - offset) as u64;
+    data.extend_from_slice(&size.to_le_bytes());
+    Ok(())
+}
+
+fn write_metadata(
+    data: &mut Vec<u8>,
+    value: &(impl Serialize + ?Sized),
+    limit: usize,
+) -> io::Result<()> {
     serde_json::to_writer(
         IndexWriter {
             data,
             remaining: limit,
         },
-        index,
+        value,
     )
-    .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-    let size = (data.len() - offset) as u64;
-    data.extend_from_slice(&size.to_le_bytes());
-    Ok(())
+    .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))
 }
 
 struct IndexWriter<'a> {
@@ -531,14 +556,18 @@ impl Write for IndexWriter<'_> {
 }
 
 fn read_index_size(tail: &[u8], limit: usize) -> io::Result<usize> {
-    let (_, trailer) = tail
-        .split_last_chunk::<TRAILER_BYTES>()
-        .ok_or_else(|| invalid_data("missing project index length"))?;
-    let length = u64::from_le_bytes(*trailer);
+    let length = index_trailer(tail)?;
     if length == 0 || length > limit as u64 {
         return Err(invalid_data("invalid project index length"));
     }
     Ok(length as usize + TRAILER_BYTES)
+}
+
+fn index_trailer(tail: &[u8]) -> io::Result<u64> {
+    let (_, trailer) = tail
+        .split_last_chunk::<TRAILER_BYTES>()
+        .ok_or_else(|| invalid_data("missing project index length"))?;
+    Ok(u64::from_le_bytes(*trailer))
 }
 
 fn read_index<T: for<'a> Deserialize<'a>>(tail: &[u8], size: usize) -> io::Result<T> {
@@ -559,20 +588,26 @@ fn invalid_input(message: &'static str) -> io::Error {
 }
 
 fn read_entries<'a, D: serde::Deserializer<'a>>(deserializer: D) -> Result<WireTree, D::Error> {
-    struct Entries;
+    read_entries_bounded::<MAX_ENTRIES, D>(deserializer)
+}
 
-    impl<'a> serde::de::Visitor<'a> for Entries {
+fn read_entries_bounded<'a, const LIMIT: usize, D: serde::Deserializer<'a>>(
+    deserializer: D,
+) -> Result<WireTree, D::Error> {
+    struct Entries<const LIMIT: usize>;
+
+    impl<'a, const LIMIT: usize> serde::de::Visitor<'a> for Entries<LIMIT> {
         type Value = WireTree;
 
         fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-            write!(formatter, "a list of up to {MAX_ENTRIES} project entries")
+            write!(formatter, "a list of up to {LIMIT} project entries")
         }
 
         fn visit_seq<A: serde::de::SeqAccess<'a>>(self, mut seq: A) -> Result<WireTree, A::Error> {
             let mut entries = Vec::new();
             let mut chunks = 0;
             while let Some(entry) = seq.next_element::<(String, WireEntry)>()? {
-                if entries.len() == MAX_ENTRIES {
+                if entries.len() == LIMIT {
                     return Err(serde::de::Error::invalid_length(entries.len() + 1, &self));
                 }
                 if entry.0.len() > MAX_PATH_BYTES {
@@ -590,7 +625,7 @@ fn read_entries<'a, D: serde::Deserializer<'a>>(deserializer: D) -> Result<WireT
         }
     }
 
-    deserializer.deserialize_seq(Entries)
+    deserializer.deserialize_seq(Entries::<LIMIT>)
 }
 
 fn read_spans<'a, D: serde::Deserializer<'a>>(
