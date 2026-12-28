@@ -3,9 +3,9 @@ id: storage-projects
 title: Publishing a project
 kind: statechart
 status: implemented
-summary: The workspace groups local saves and publishes immutable revisions with reusable index pages to a shared prefix.
+summary: Project views pin immutable roots, directory streams load pages on demand and the journal retains sparse changes until publication.
 parent: storage
-sourceRevision: "840c2369b6c85e0b4fd1d8232247abf7afe9583d"
+sourceRevision: "0277322e9c85441aa640337c48d80c32b248c12c"
 sources:
   - crates/cli/src/project.rs
   - crates/cli/src/project/native.rs
@@ -14,23 +14,32 @@ sources:
   - crates/project/src/content.rs
   - crates/project/tests/content.rs
   - crates/project/src/workspace.rs
+  - crates/project/src/view.rs
+  - crates/project/src/workspace/projection.rs
+  - crates/project/src/workspace/pins.rs
   - crates/project/tests/workspace.rs
+  - crates/project/tests/sparse.rs
   - crates/journal/src/lib.rs
   - crates/journal/src/log.rs
   - crates/journal/src/tests.rs
   - crates/records/src/lib.rs
   - crates/records/src/delta.rs
   - crates/records/src/pages.rs
+  - crates/records/src/pages/splice.rs
   - crates/records/src/pages/tests.rs
   - crates/records/src/tests.rs
   - crates/s3/src/project.rs
+  - crates/s3/src/project/index.rs
   - crates/s3/src/tests.rs
+  - crates/s3/src/tests/lazy.rs
   - crates/s3/tests/floci.rs
   - crates/mount/src/fuse/project.rs
   - crates/mount/src/fuse/project/filesystem.rs
   - crates/mount/src/fuse/project/handles.rs
   - crates/mount/src/fuse/project/flush.rs
+  - crates/mount/src/fuse/project/directory.rs
   - crates/mount/src/fuse/project/tests.rs
+  - crates/mount/src/fuse/project/tests/directory.rs
   - scripts/project-smoke.py
 diagramLinks: {}
 ---
@@ -43,11 +52,13 @@ One workspace coordinates a local tree, its last published base and at most one 
 stateDiagram-v2
     [*] --> Opening
     Opening --> Checking: load current head
-    Checking --> Clean: validated flat index or assembled pages
-    Checking --> Refused: invalid index or unavailable page
-    Opening --> Pending: recover local edits
-    Opening --> Reconciling: recover an attempted revision
-    Clean --> Clean: adopt a peer revision
+    Checking --> Clean: validated flat index or pinned page root
+    Checking --> Refused: invalid or unavailable root
+    Opening --> Replay: pending journal
+    Replay --> Refused: corrupt record or base check fails
+    Replay --> Pending: recovered changes
+    Replay --> Reconciling: recovered publication attempt
+    Clean --> Clean: refresh open write pins and adopt peer revision
     Clean --> Reserved: open a new regular file
     Reserved --> Pending: flush or capture the new file
     Clean --> Pending: journal local changes or a flush group
@@ -63,7 +74,21 @@ stateDiagram-v2
 
 ## Directory pages
 
-The [store](../../crates/s3/src/project.rs) reads a flat index or a root with ordered path ranges. For a paged revision it assembles every page before returning the tree. It can reuse verified pages from the cache. When it needs a historical page, it checks the source root and the object's strong validator, including any cached siblings. It validates byte ranges, digests, names, descriptors and complete tree limits. A failed fetch or invalid page leaves the candidate tree unavailable. Publication can reuse unchanged pages from a confirmed revision. Losing the conditional write never promotes the rejected candidate to a reference source.
+The [store](../../crates/s3/src/project/index.rs) validates a flat index or pins a paged root. A lookup searches ordered ranges for each required path. On first use of a historical source the adapter proves the retained descriptors belong to that source. Ranges must match their pinned validators, bounds and digests. A failure on an untouched leaf can surface later, when that range is first needed. [Publication](../../crates/records/src/pages/splice.rs) replaces affected leaves, reuses other descriptors and can relocate old leaves to bound the number of sources. A rejected candidate cannot become a reference source.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Pinned: open directory
+    Pinned --> Reading: request offset
+    Reading --> Reading: merge next window with local entries
+    Reading --> Pinned: deliver names and save cursor
+    Reading --> Pinned: error leaves prior cursor intact
+    Pinned --> Reading: replay earlier offset on same view
+    Pinned --> Pinned: another handle changes the workspace
+    Pinned --> [*]: release directory
+```
+
+The [directory handle](../../crates/mount/src/fuse/project/directory.rs) keeps a window of up to 256 children. Rewinding beyond it can require scanning earlier windows again. A newly opened stream sees the current view. The [cursor tests](../../crates/mount/src/fuse/project/tests/directory.rs) cover partial replies, errors, changes and rewinds. The [lazy traversal plan](../../design/features/storage/lazy.md) links the checks for lookup, publication and recovery.
 
 ## Overlapping flushes
 
@@ -86,14 +111,16 @@ The [flush queue](../../crates/mount/src/fuse/project/flush.rs) releases its loc
 
 ## Local journal
 
+On a paged base, the checkpoint identifies the original revision and root fingerprint. It contains original and desired entries for touched paths and required ancestors, plus any outstanding publication attempt. Reopening requires access to the original revision. Flat and sparse records have distinct representations. Changing representation requires checkpoint replacement.
+
 An initial save installs a checkpoint by atomic replacement. Each append links to the previous frame and records the changed entries, parts and new bytes. A successful file sync on the journal makes the append durable. A checkpoint also requires a directory sync. Acknowledging the remote revision can clear the journal only when there is no newer work.
 
 ```mermaid
 stateDiagram-v2
     [*] --> Opening
     Opening --> Empty: no pending record
-    Opening --> Ready: replay complete records and trim incomplete tail
-    Opening --> Refused: corrupt frame or wrong project
+    Opening --> Ready: valid records and verified base when sparse
+    Opening --> Refused: corrupt frame or wrong project or unavailable base
     Empty --> Replacing: first save
     Ready --> Replacing: compact or migrate
     Ready --> Appending: delta within limits
@@ -114,12 +141,14 @@ The workspace can retain older spans when a later draft has changed other chunks
 | --- | --- | --- |
 | A peer publishes while a writer holds the original file | A new open sees the peer's bytes. The older writer's divergent save gets a conflict file. | [Stale handle and truncation](../../crates/mount/src/fuse/project/tests.rs), PROJECT-005 |
 | Two writers choose one number | One conditional PUT succeeds. The other writer merges its edits onto the winning tree. Four consecutive collisions with pending edits return a retryable error. | [Contention scenarios](../../crates/project/tests/workspace.rs), [Floci](../../crates/s3/tests/floci.rs) |
-| A successful PUT loses its reply | Read the attempted revision before retrying. Retain newer local edits even when the head has advanced. | PROJECT-003 lost-reply and overlapping-save |
-| Storage is unavailable after a successful local flush | Preserve pending data. The same journal can reopen after restart. A different project identity is refused. | [Restart and wrong-project](../../crates/journal/src/tests.rs), PROJECT-006 |
+| A successful PUT loses its reply | Check the complete intended revision, including the paged root fingerprint, before retrying. Retain newer local edits even when the head has advanced. | PROJECT-003 lost-reply and overlapping-save |
+| Storage is unavailable after a successful local flush | Preserve pending data. The sparse journal can reopen once its base is available. A different project identity is refused. | [Restart and wrong-project](../../crates/journal/src/tests.rs), PROJECT-006 |
 | The journal changes on disk but its final directory sync fails | Reject further changes through the open journal. Reopen to inspect the surviving record. | [Uncertain save and clear](../../crates/journal/src/tests.rs) |
 | An acknowledged group precedes a torn append | Replay the complete group and trim only the incomplete tail. Reject a corrupt complete frame. | [Recovery scenarios](../../crates/journal/src/tests.rs), GROUP-003 |
 | Another request arrives while a save is in progress | Complete it only after its own group has reached the required durability boundary. | [Overlapping saves](../../crates/mount/src/fuse/project/tests.rs), GROUP-002 |
-| A source revision changes during a page fetch | Reject the candidate tree before accepting its pages. | [Range and origin tests](../../crates/s3/src/tests.rs), PAGE-003 |
+| A source revision changes during a page fetch | Refuse the read before admitting the affected page. | [Range and origin tests](../../crates/s3/src/tests.rs), PAGE-003 |
+| A peer revision arrives while a writable file is open | Refresh the verified metadata for the open path and its parents before adoption. On failure keep the prior state and any outstanding attempt. | [Pin refresh tests](../../crates/project/tests/sparse.rs) |
+| The sparse base fingerprint or original entries disagree | Refuse recovery and retain the journal. | [Wrong base and lost replies](../../crates/project/tests/sparse.rs), LAZY-004 |
 | The mount cannot attach | Do not start publishing recovered edits. Once attached, stop the worker on exit and try to flush remaining work. | [Failed setup](../../crates/mount/src/fuse/project/tests.rs) |
 | Parent removed before a single-file flush | Preserve the edit at the root if a conflict name and capacity are available. General structural conflicts can block a batch. | [Parent removal and restart](../../crates/project/tests/workspace.rs) |
 

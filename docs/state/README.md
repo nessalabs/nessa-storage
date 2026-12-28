@@ -3,14 +3,17 @@ id: storage
 title: Nessa Storage
 kind: system
 status: implemented
-summary: The CLI streams single objects and synchronizes versioned project directories with chunked files and paged indexes.
+summary: The CLI streams single objects and synchronizes versioned project directories with on-demand directory pages and sparse journals.
 parent: null
-sourceRevision: "840c2369b6c85e0b4fd1d8232247abf7afe9583d"
+sourceRevision: "0277322e9c85441aa640337c48d80c32b248c12c"
 sources:
   - crates/cli/src/main.rs
   - crates/cli/src/commands.rs
   - crates/cli/src/project.rs
   - crates/project/src/workspace.rs
+  - crates/project/src/view.rs
+  - crates/s3/src/project/index.rs
+  - crates/mount/src/fuse/project/directory.rs
   - crates/mount/src/fuse/project/flush.rs
   - crates/records/src/pages.rs
   - crates/s3/src/project.rs
@@ -39,12 +42,13 @@ flowchart LR
     Reader --> S3[S3 range source]
     CLI --> Projects[Project workspace]
     Projects -->|Grouped saves| Journal[Private recovery journal]
-    Projects -->|Payload and index| Revisions[Immutable S3 revisions]
+    Revisions[Immutable S3 revisions] -->|Root and verified ranges| Projects
+    Projects -->|Changed bytes and index| Revisions
 ```
 
 ## Mount a project
 
-The [project workspace](projects.md) shares a journal sync across overlapping flushes, publishes changed chunks and index pages, and adopts peer revisions. The CLI can also list history and read a specific version without a mount. The macOS launcher runs the single-object command.
+The [project workspace](projects.md) opens a paged revision from its root and verifies leaves as requested. An open directory retains its snapshot. The workspace journals changes with their base identity, shares a journal sync across overlapping flushes, publishes changed chunks and index pages, and adopts peer revisions. The CLI can also list history and read a specific version without a mount. The macOS launcher runs the single-object command.
 
 ## Mount one source
 
