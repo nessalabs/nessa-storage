@@ -21,9 +21,12 @@ use aws_smithy_runtime_api::client::{
 use aws_smithy_types::{body::SdkBody, retry::RetryConfig};
 use bytes::Bytes;
 use http_body::{Body, Frame};
-use nessa_storage_project::{Blob, Entry, Snapshot, Span, Store, Tree, local_blob};
+use nessa_storage_project::{
+    Blob, CHUNK_BYTES, Entry, MAX_WHOLE_BYTES, Publish, Snapshot, Span, Store, Tree, chunks_blob,
+    local_blob, read_range,
+};
 use nessa_storage_reader::RangeSource;
-use nessa_storage_records::encode;
+use nessa_storage_records::{encode, index_size};
 
 use crate::{S3Object, S3Project, aws::AwsTransport, validate_project_location};
 
@@ -198,8 +201,14 @@ struct ProjectGet {
 }
 
 #[derive(Debug)]
+enum ProjectRequest {
+    Get(Box<ProjectGet>),
+    Put(usize),
+}
+
+#[derive(Debug)]
 struct ProjectConnector {
-    requests: Mutex<VecDeque<ProjectGet>>,
+    requests: Mutex<VecDeque<ProjectRequest>>,
     calls: Arc<AtomicUsize>,
 }
 
@@ -207,13 +216,24 @@ impl HttpConnector for ProjectConnector {
     fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
         self.calls.fetch_add(1, Ordering::Relaxed);
         let expected = self.requests.lock().unwrap().pop_front().unwrap();
-        assert_eq!(request.method(), "GET");
-        assert_eq!(
-            request.headers().get("range"),
-            Some(expected.range.as_str())
-        );
-        assert_eq!(request.headers().get("if-match"), expected.if_match);
-        HttpConnectorFuture::ready(Ok(expected.reply))
+        let reply = match expected {
+            ProjectRequest::Get(expected) => {
+                assert_eq!(request.method(), "GET");
+                assert_eq!(
+                    request.headers().get("range"),
+                    Some(expected.range.as_str())
+                );
+                assert_eq!(request.headers().get("if-match"), expected.if_match);
+                expected.reply
+            }
+            ProjectRequest::Put(length) => {
+                assert_eq!(request.method(), "PUT");
+                assert_eq!(request.headers().get("if-none-match"), Some("*"));
+                assert_eq!(request.body().bytes().unwrap().len(), length);
+                response(200, [("etag", ETAG)], SdkBody::empty())
+            }
+        };
+        HttpConnectorFuture::ready(Ok(reply))
     }
 }
 
@@ -228,6 +248,16 @@ fn project(reply: HttpResponse) -> S3Project {
 
 fn project_requests(
     requests: impl IntoIterator<Item = ProjectGet>,
+) -> (S3Project, Arc<AtomicUsize>) {
+    project_connector(
+        requests
+            .into_iter()
+            .map(|get| ProjectRequest::Get(Box::new(get))),
+    )
+}
+
+fn project_connector(
+    requests: impl IntoIterator<Item = ProjectRequest>,
 ) -> (S3Project, Arc<AtomicUsize>) {
     let calls = Arc::new(AtomicUsize::new(0));
     let connector = SharedHttpConnector::new(ProjectConnector {
@@ -323,6 +353,67 @@ fn project_suffix_rejects_wrong_range_etag_and_length() {
     assert!(project(invalid_status).revision(1).is_err());
 }
 
+fn wide_revision() -> (Vec<u8>, Snapshot, usize) {
+    let file = local_file(b"cached origin".to_vec());
+    let tree = (0..512)
+        .map(|index| (format!("whole-file-{index:04}.bin"), file.clone()))
+        .collect();
+    let snapshot = Snapshot {
+        revision: 1,
+        author: "alice".into(),
+        tree,
+    };
+    let (record, stored) = encode(&snapshot).unwrap();
+    let metadata_size = index_size(&record).unwrap();
+    assert!(metadata_size > 65_536);
+    let payload_size = record.len() - metadata_size;
+    assert_eq!(&record[..payload_size], b"cached origin");
+    (record, stored, payload_size)
+}
+
+#[test]
+fn spec_chunk_007_suffix_reuse() {
+    let (record, stored, payload_size) = wide_revision();
+    let tail_start = record.len() - 65_536;
+    let (project, calls) = project_requests([
+        suffix_get(&record),
+        record_get(
+            record.len(),
+            payload_size,
+            &record[payload_size..tail_start],
+        ),
+    ]);
+
+    assert_eq!(project.revision(1).unwrap(), Some(stored));
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+}
+
+#[test]
+fn spec_chunk_007_changed_validator() {
+    let (record, stored, payload_size) = wide_revision();
+    let tail_start = record.len() - 65_536;
+    let prefix = &record[payload_size..tail_start];
+    let mut changed = record_get(record.len(), payload_size, prefix);
+    changed.reply.headers_mut().insert("etag", r#""changed""#);
+    let (project, calls) = project_requests([
+        suffix_get(&record),
+        changed,
+        suffix_get(&record),
+        record_get(record.len(), payload_size, prefix),
+        record_get(record.len(), 0, &record[..payload_size]),
+    ]);
+
+    assert_eq!(
+        project.revision(1).unwrap_err().kind(),
+        ErrorKind::InvalidData
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+
+    let span = stored_span(&stored, "whole-file-0000.bin");
+    assert_eq!(&*project.read_verified(span).unwrap(), b"cached origin");
+    assert_eq!(calls.load(Ordering::Relaxed), 5);
+}
+
 #[test]
 fn project_prefix_reserves_nessa_components() {
     for key in [
@@ -404,10 +495,211 @@ fn project_rejects_corrupt_adjacent_bytes_and_reads_large_files_exactly() {
 
     assert_eq!(project.revision(1).unwrap(), Some(stored.clone()));
     assert_eq!(&*project.read(first).unwrap(), &[5; 4096]);
-    let error = project.read(corrupt).unwrap_err();
+    let error = project.read_verified(corrupt).unwrap_err();
     assert_eq!(error.kind(), ErrorKind::InvalidData);
-    assert_eq!(error.to_string(), "S3 project span digest mismatch");
+    assert_eq!(error.to_string(), "invalid project file span digest");
     assert_eq!(calls.load(Ordering::Relaxed), 2);
     assert_eq!(&*project.read(third).unwrap(), &large);
     assert_eq!(calls.load(Ordering::Relaxed), 3);
+}
+
+fn chunked_record(count: usize, final_size: usize) -> (Vec<u8>, Snapshot) {
+    let parts = (0..count)
+        .map(|index| {
+            let size = if index + 1 == count {
+                final_size
+            } else {
+                CHUNK_BYTES
+            };
+            local_blob(vec![u8::try_from(index).unwrap(); size])
+        })
+        .collect();
+    encode(&Snapshot {
+        revision: 1,
+        author: "alice".into(),
+        tree: Tree::from([(
+            "data.bin".into(),
+            Entry::File {
+                blob: chunks_blob(parts).unwrap(),
+                executable: false,
+            },
+        )]),
+    })
+    .unwrap()
+}
+
+fn chunked_file(snapshot: &Snapshot) -> &Blob {
+    let Entry::File { blob, .. } = &snapshot.tree["data.bin"] else {
+        panic!("expected chunked file");
+    };
+    assert!(matches!(blob, Blob::Chunks { .. }));
+    blob
+}
+
+#[test]
+fn project_reads_isolated_chunk_ranges_exactly_and_caches_suffix_parts() {
+    let (record, stored) = chunked_record(128, 4096);
+    let blob = chunked_file(&stored);
+    let mut requests = vec![suffix_get(&record)];
+    for index in [105, 1, 2] {
+        let start = index * CHUNK_BYTES;
+        requests.push(record_get(
+            record.len(),
+            start,
+            &record[start..start + CHUNK_BYTES],
+        ));
+    }
+    let (project, calls) = project_requests(requests);
+    assert_eq!(project.revision(1).unwrap(), Some(stored.clone()));
+    assert_eq!(
+        read_range(&project, blob, (105 * CHUNK_BYTES + 1024) as u64, 4096).unwrap(),
+        vec![105; 4096]
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    assert_eq!(
+        read_range(&project, blob, (2 * CHUNK_BYTES - 2048) as u64, 4096).unwrap(),
+        [vec![1; 2048], vec![2; 2048]].concat()
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 4);
+    assert_eq!(
+        read_range(&project, blob, (105 * CHUNK_BYTES + 2048) as u64, 4096).unwrap(),
+        vec![105; 4096]
+    );
+    assert_eq!(
+        read_range(&project, blob, (127 * CHUNK_BYTES) as u64, 4096).unwrap(),
+        vec![127; 4096]
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 4);
+}
+
+#[test]
+fn project_caches_published_local_chunks_without_a_get() {
+    let (record, stored) = chunked_record(4, CHUNK_BYTES);
+    let blob = chunked_file(&stored);
+    let mut parts = blob.parts().to_vec();
+    parts[2] = local_blob(vec![201; CHUNK_BYTES]);
+    let candidate = Snapshot {
+        revision: 2,
+        author: "alice".into(),
+        tree: Tree::from([(
+            "data.bin".into(),
+            Entry::File {
+                blob: chunks_blob(parts).unwrap(),
+                executable: false,
+            },
+        )]),
+    };
+    let (next_record, _) = encode(&candidate).unwrap();
+    let (project, calls) = project_connector([
+        ProjectRequest::Get(Box::new(suffix_get(&record))),
+        ProjectRequest::Put(next_record.len()),
+    ]);
+    assert_eq!(project.revision(1).unwrap(), Some(stored));
+    let Publish::Created(published) = project.publish(&candidate).unwrap() else {
+        panic!("expected successful publication");
+    };
+    assert_eq!(
+        read_range(
+            &project,
+            chunked_file(&published),
+            (2 * CHUNK_BYTES) as u64,
+            4096
+        )
+        .unwrap(),
+        vec![201; 4096]
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+}
+
+#[test]
+fn project_refuses_corrupt_local_chunks_before_caching_or_sending() {
+    let first = local_blob(vec![19; CHUNK_BYTES]);
+    let corrupt = Blob::Local {
+        data: vec![20; CHUNK_BYTES].into(),
+        digest: first.digest(),
+    };
+    let blob = chunks_blob(vec![first, corrupt]).unwrap();
+    let candidate = Snapshot {
+        revision: 1,
+        author: "alice".into(),
+        tree: Tree::from([(
+            "data.bin".into(),
+            Entry::File {
+                blob,
+                executable: false,
+            },
+        )]),
+    };
+    let (project, calls) = project_requests([]);
+    let Err(error) = project.publish(&candidate) else {
+        panic!("expected an invalid local chunk to fail publishing");
+    };
+    assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn project_rejects_corrupt_chunk_in_suffix() {
+    let (mut record, _) = chunked_record(2, 4096);
+    record[CHUNK_BYTES] ^= 1;
+    let (project, calls) = project_requests([suffix_get(&record)]);
+    let error = project.revision(1).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidData);
+    assert_eq!(error.to_string(), "invalid project file span digest");
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn project_scans_contiguous_chunk_ranges_in_bounded_batches() {
+    let chunks = 128;
+    let size = chunks * CHUNK_BYTES;
+    let (record, stored) = chunked_record(chunks, CHUNK_BYTES);
+    let mut requests = vec![
+        suffix_get(&record),
+        record_get(record.len(), 0, &record[..CHUNK_BYTES]),
+        record_get(
+            record.len(),
+            CHUNK_BYTES,
+            &record[CHUNK_BYTES..2 * CHUNK_BYTES],
+        ),
+    ];
+    let batch = 1024 * 1024;
+    for start in (2 * CHUNK_BYTES..size).step_by(batch) {
+        requests.push(record_get(
+            record.len(),
+            start,
+            &record[start..(start + batch).min(size)],
+        ));
+    }
+    let (project, calls) = project_requests(requests);
+    assert_eq!(project.revision(1).unwrap(), Some(stored.clone()));
+    let blob = chunked_file(&stored);
+    for index in 0..chunks {
+        let start = (index * CHUNK_BYTES) as u64;
+        assert_eq!(
+            read_range(&project, blob, start, CHUNK_BYTES).unwrap(),
+            record[index * CHUNK_BYTES..(index + 1) * CHUNK_BYTES]
+        );
+        assert_eq!(
+            read_range(&project, blob, start, 1).unwrap(),
+            vec![index as u8]
+        );
+    }
+    assert_eq!(calls.load(Ordering::Relaxed), 11);
+}
+
+#[test]
+fn project_refuses_a_span_larger_than_the_whole_file_limit_without_io() {
+    let (project, calls) = project_requests([]);
+    let span = Span {
+        revision: 1,
+        offset: 0,
+        size: (MAX_WHOLE_BYTES + 1) as u64,
+        digest: [0; 32],
+    };
+    assert_eq!(
+        project.read(span).unwrap_err().kind(),
+        ErrorKind::InvalidData
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
 }

@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
 
 use fuser::{FileAttr, FileHandle, FileType, INodeNo, OpenFlags};
-use nessa_storage_project::{Blob, Entry, MAX_FILE_BYTES, Tree, Workspace, local_blob};
+use nessa_storage_project::{Blob, Entry, MAX_FILE_BYTES, ReadView, Tree, Workspace, local_blob};
 
 use super::{Project, check_directory, descendants, entry, kind, os, parent_of, under};
 
@@ -18,6 +18,7 @@ pub(super) struct State {
     dirs: HashMap<FileHandle, (INodeNo, DirEntries)>,
     next_ino: u64,
     next_handle: u64,
+    stored_revision: u64,
 }
 
 struct Node {
@@ -43,6 +44,7 @@ impl State {
             dirs: HashMap::new(),
             next_ino: INodeNo::ROOT.0,
             next_handle: 1,
+            stored_revision: 0,
         };
         state.intern("", FileType::Directory);
         state
@@ -232,7 +234,7 @@ impl State {
                 {
                     return None;
                 }
-                let blob = file.desired_blob();
+                let blob = file.working_blob().clone();
                 Some((file, blob))
             })
             .collect();
@@ -300,6 +302,17 @@ impl State {
         result
     }
 
+    pub(super) fn refresh_stored(&mut self, workspace: &Workspace) {
+        let revision = workspace.revision();
+        if revision == self.stored_revision {
+            return;
+        }
+        for handle in self.files.values() {
+            handle.lock().unwrap().reuse_stored(workspace);
+        }
+        self.stored_revision = revision;
+    }
+
     fn open_directory(&mut self, tree: &Tree, ino: INodeNo) -> io::Result<FileHandle> {
         let path = self.name(ino)?.to_owned();
         check_directory(tree, &path)?;
@@ -347,7 +360,9 @@ pub(super) struct File {
     blob: Blob,
     starting_executable: bool,
     executable: bool,
-    edited: Option<Vec<u8>>,
+    edited: Option<Blob>,
+    content_generation: u64,
+    read_view: Option<Arc<ReadView>>,
     dirty: bool,
     pub(super) reserved: bool,
     readable: bool,
@@ -377,6 +392,8 @@ impl File {
             starting_executable: *executable,
             executable: *executable,
             edited: None,
+            content_generation: 0,
+            read_view: None,
             dirty: false,
             reserved: false,
             readable: access != libc::O_WRONLY,
@@ -387,10 +404,15 @@ impl File {
         })
     }
 
+    fn check_writable(&self) -> io::Result<()> {
+        if !self.writable || self.released {
+            return Err(os(libc::EBADF));
+        }
+        Ok(())
+    }
+
     fn size(&self) -> u64 {
-        self.edited
-            .as_ref()
-            .map_or_else(|| self.blob.size(), |bytes| bytes.len() as u64)
+        self.working_blob().size()
     }
 
     pub(super) fn attr(&self, project: &Project, ino: INodeNo) -> FileAttr {
@@ -430,7 +452,7 @@ impl File {
             path.into(),
             self.entry_with(self.blob.clone(), self.starting_executable),
         );
-        let blob = self.desired_blob();
+        let blob = self.working_blob().clone();
         let mut desired = base.clone();
         desired.insert(path.into(), self.entry_with(blob.clone(), self.executable));
         let conflicts = workspace.stage(&base, &desired)?;
@@ -440,13 +462,55 @@ impl File {
             self.target = Some(conflict);
         }
         self.accept(blob);
+        self.reuse_stored(workspace);
         Ok(conflicted)
     }
 
-    fn desired_blob(&self) -> Blob {
-        self.edited
-            .as_ref()
-            .map_or_else(|| self.blob.clone(), |data| local_blob(data.clone()))
+    fn reuse_stored(&mut self, workspace: &Workspace) {
+        let path = self.target.as_deref().unwrap_or_default();
+        let mut changed = false;
+        if let Some(blob) = workspace.reuse_stored(&self.blob, path) {
+            self.blob = blob;
+            changed = true;
+        }
+        if let Some(edited) = &mut self.edited
+            && let Some(blob) = workspace.reuse_stored(edited, path)
+        {
+            *edited = blob;
+            changed = true;
+        }
+        if changed {
+            self.content_changed();
+        }
+    }
+
+    fn working_blob(&self) -> &Blob {
+        self.edited.as_ref().unwrap_or(&self.blob)
+    }
+
+    fn read_view(&mut self) -> io::Result<Arc<ReadView>> {
+        if let Some(view) = &self.read_view {
+            return Ok(Arc::clone(view));
+        }
+        let view = Arc::new(ReadView::new(self.working_blob())?);
+        self.read_view = Some(Arc::clone(&view));
+        Ok(view)
+    }
+
+    #[cfg(test)]
+    pub(super) fn cached_read_view(&self) -> Option<&Arc<ReadView>> {
+        self.read_view.as_ref()
+    }
+
+    fn content_changed(&mut self) {
+        self.content_generation = self.content_generation.wrapping_add(1);
+        self.read_view = None;
+    }
+
+    fn edit(&mut self, blob: Blob) {
+        self.edited = Some(blob);
+        self.content_changed();
+        self.dirty = true;
     }
 
     fn starts_from(&self, entry: &Entry) -> bool {
@@ -462,6 +526,7 @@ impl File {
         self.blob = blob;
         self.starting_executable = self.executable;
         self.edited = None;
+        self.content_changed();
         self.dirty = false;
         self.reserved = false;
     }
@@ -474,16 +539,11 @@ fn next_time(previous: SystemTime, now: SystemTime) -> SystemTime {
         .max(now)
 }
 
-fn slice(bytes: &[u8], offset: u64, size: u32) -> &[u8] {
-    let offset = offset.min(bytes.len() as u64) as usize;
-    &bytes[offset..offset.saturating_add(size as usize).min(bytes.len())]
-}
-
-fn check_size(size: u64) -> io::Result<usize> {
+fn check_size(size: u64) -> io::Result<()> {
     if size > MAX_FILE_BYTES as u64 {
         return Err(os(libc::EFBIG));
     }
-    Ok(size as usize)
+    Ok(())
 }
 
 impl Project {
@@ -495,8 +555,7 @@ impl Project {
         let modified = state.observe(ino, entry, self.clock, self.attributes.now);
         let mut file = File::new(ino, path, entry, flags, modified)?;
         if file.writable && flags.0 & libc::O_TRUNC != 0 {
-            file.edited = Some(Vec::new());
-            file.dirty = true;
+            file.edit(local_blob(Vec::new()));
             file.modified = next_time(file.modified, (self.clock)());
         }
         Ok(state.open(ino, file))
@@ -519,20 +578,13 @@ impl Project {
         size: u32,
     ) -> io::Result<Vec<u8>> {
         let handle = self.file(ino, id)?;
-        let file = handle.lock().unwrap();
+        let mut file = handle.lock().unwrap();
         if !file.readable {
             return Err(os(libc::EBADF));
         }
-        if let Some(bytes) = &file.edited {
-            return Ok(slice(bytes, offset, size).to_vec());
-        }
-        let blob = file.blob.clone();
+        let view = file.read_view()?;
         drop(file);
-        if offset >= blob.size() || size == 0 {
-            return Ok(Vec::new());
-        }
-        let bytes = self.workspace.read(&blob)?;
-        Ok(slice(&bytes, offset, size).to_vec())
+        self.workspace.read_view(&view, offset, size as usize)
     }
 
     pub(super) fn write(
@@ -543,44 +595,45 @@ impl Project {
         data: &[u8],
     ) -> io::Result<u32> {
         let handle = self.file(ino, id)?;
-        if !handle.lock().unwrap().writable {
-            return Err(os(libc::EBADF));
-        }
+        let append = {
+            let file = handle.lock().unwrap();
+            file.check_writable()?;
+            file.append
+        };
         if data.is_empty() {
             return Ok(0);
         }
-        let mut file = self.buffer(&handle)?;
-        let offset = if file.append { file.size() } else { offset };
-        let end = offset
-            .checked_add(data.len() as u64)
-            .ok_or_else(|| os(libc::EFBIG))?;
-        let end = check_size(end)?;
-        let bytes = file.edited.as_mut().unwrap();
-        if end > bytes.len() {
-            bytes.resize(end, 0);
-        }
-        bytes[end - data.len()..end].copy_from_slice(data);
-        file.dirty = true;
+        let mut file = self.edit_content(&handle, |blob| {
+            let offset = if append { blob.size() } else { offset };
+            let end = offset
+                .checked_add(data.len() as u64)
+                .ok_or_else(|| os(libc::EFBIG))?;
+            check_size(end)?;
+            self.workspace.write_range(blob, offset, data)
+        })?;
         file.modified = next_time(file.modified, (self.clock)());
         Ok(data.len() as u32)
     }
 
-    fn buffer<'a>(&self, handle: &'a Mutex<File>) -> io::Result<MutexGuard<'a, File>> {
+    fn edit_content<'a>(
+        &self,
+        handle: &'a Mutex<File>,
+        edit: impl Fn(&Blob) -> io::Result<Blob>,
+    ) -> io::Result<MutexGuard<'a, File>> {
         let mut file = handle.lock().unwrap();
-        while file.edited.is_none() {
-            let blob = file.blob.clone();
+        loop {
+            file.check_writable()?;
+            let generation = file.content_generation;
+            let blob = file.working_blob().clone();
             drop(file);
-            let bytes = if blob.size() == 0 {
-                Vec::new()
-            } else {
-                self.workspace.read(&blob)?.to_vec()
-            };
+            let edited = edit(&blob);
             file = handle.lock().unwrap();
-            if file.blob == blob {
-                file.edited.get_or_insert(bytes);
+            if generation == file.content_generation {
+                file.check_writable()?;
+                file.edit(edited?);
+                return Ok(file);
             }
         }
-        Ok(file)
     }
 
     pub(super) fn flush(&self, ino: INodeNo, id: FileHandle) -> io::Result<()> {
@@ -629,7 +682,9 @@ impl Project {
         size: Option<u64>,
         mode: Option<u32>,
     ) -> io::Result<FileAttr> {
-        let size = size.map(check_size).transpose()?;
+        if let Some(size) = size {
+            check_size(size)?;
+        }
         if size.is_none() && mode.is_none() {
             return self.getattr(ino, handle);
         }
@@ -652,35 +707,25 @@ impl Project {
                 modified,
             )?))
         };
-        if size.is_some_and(|size| size > 0) {
-            drop(self.buffer(&file)?);
+        let mut edited = match size {
+            Some(size) => self.edit_content(&file, |blob| self.workspace.resize(blob, size))?,
+            None => file.lock().unwrap(),
+        };
+        if let Some(mode) = mode {
+            edited.executable = mode & 0o111 != 0;
+            edited.dirty = true;
         }
+        edited.modified = next_time(edited.modified, (self.clock)());
+        if handle.is_some() {
+            return Ok(edited.attr(self, ino));
+        }
+        drop(edited);
         let state = self.state.lock().unwrap();
         let mut file = file.lock().unwrap();
-        if handle.is_none() && file.target.as_deref() != Some(state.name(ino)?) {
+        if file.target.as_deref() != Some(state.name(ino)?) {
             return Err(os(libc::ENOENT));
         }
-        if let Some(size) = size {
-            if !file.writable {
-                return Err(os(libc::EBADF));
-            }
-            if size == 0 {
-                file.edited = Some(Vec::new());
-            } else if let Some(bytes) = &mut file.edited {
-                bytes.resize(size, 0);
-            } else {
-                return Err(os(libc::EAGAIN));
-            }
-            file.dirty = true;
-        }
-        if let Some(mode) = mode {
-            file.executable = mode & 0o111 != 0;
-            file.dirty = true;
-        }
-        file.modified = next_time(file.modified, (self.clock)());
-        if handle.is_none() {
-            file.stage(&self.workspace)?;
-        }
+        file.stage(&self.workspace)?;
         Ok(file.attr(self, ino))
     }
 }

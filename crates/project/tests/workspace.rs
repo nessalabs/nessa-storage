@@ -7,7 +7,8 @@ use std::thread;
 use std::time::Duration;
 
 use nessa_storage_project::{
-    Blob, Entry, Journal, Pending, Publish, Snapshot, Span, Store, Tree, Workspace, local_blob,
+    Blob, CHUNK_BYTES, Entry, Journal, MAX_PENDING_BYTES, Pending, Publish, Snapshot, Span, Store,
+    Tree, Workspace, chunks_blob, local_blob,
 };
 
 #[derive(Default)]
@@ -78,25 +79,19 @@ impl History {
         let mut snapshot = candidate.clone();
         let mut offset = 0;
         for entry in snapshot.tree.values_mut() {
-            let Entry::File {
-                blob: blob @ Blob::Local { .. },
-                ..
-            } = entry
-            else {
-                continue;
-            };
-            let Blob::Local { data, digest } = blob else {
-                unreachable!()
-            };
-            let span = Span {
-                revision: candidate.revision,
-                offset,
-                size: data.len() as u64,
-                digest: *digest,
-            };
-            self.contents.insert(span, data.clone());
-            offset += span.size;
-            *blob = Blob::Stored(span);
+            if let Entry::File { blob, .. } = entry {
+                *blob = if matches!(blob, Blob::Chunks { .. }) {
+                    chunks_blob(
+                        blob.parts()
+                            .iter()
+                            .map(|part| self.materialize(part, candidate.revision, &mut offset))
+                            .collect(),
+                    )
+                    .unwrap()
+                } else {
+                    self.materialize(blob, candidate.revision, &mut offset)
+                };
+            }
         }
         assert!(
             self.snapshots
@@ -104,6 +99,29 @@ impl History {
                 .is_none()
         );
         snapshot
+    }
+
+    fn materialize(&mut self, blob: &Blob, revision: u64, offset: &mut u64) -> Blob {
+        let Blob::Local { data, digest } = blob else {
+            return blob.clone();
+        };
+        let span = Span {
+            revision,
+            offset: *offset,
+            size: data.len() as u64,
+            digest: *digest,
+        };
+        self.contents.insert(span, data.clone());
+        *offset += span.size;
+        Blob::Stored(span)
+    }
+
+    fn payload_bytes(&self, revision: u64) -> u64 {
+        self.contents
+            .keys()
+            .filter(|span| span.revision == revision)
+            .map(|span| span.size)
+            .sum()
     }
 }
 
@@ -749,4 +767,291 @@ fn deferred_file_remains_visible_after_failed_checkpoint_and_can_retry() {
     workspace.ensure_journaled().unwrap();
     assert_eq!(journal.saves.load(Ordering::SeqCst), 1);
     assert_eq!(journal.load().unwrap().unwrap().local["empty"], file(b""));
+}
+
+fn chunked_file(fill: &[u8]) -> Entry {
+    let parts = fill
+        .iter()
+        .map(|byte| local_blob(vec![*byte; CHUNK_BYTES]))
+        .collect();
+    Entry::File {
+        blob: chunks_blob(parts).unwrap(),
+        executable: false,
+    }
+}
+
+fn blob(entry: &Entry) -> &Blob {
+    let Entry::File { blob, .. } = entry else {
+        panic!("expected file");
+    };
+    blob
+}
+
+fn assert_chunked_file(workspace: &Workspace, path: &str, fill: &[u8]) {
+    let expected = fill
+        .iter()
+        .flat_map(|byte| std::iter::repeat_n(*byte, CHUNK_BYTES))
+        .collect::<Vec<_>>();
+    assert_file(workspace, path, &expected);
+}
+
+#[test]
+fn repeated_chunk_flush_reuses_spans_while_handle_still_owns_local_parts() {
+    let store = Arc::new(MemoryStore::default());
+    let journal = Arc::new(MemoryJournal::default());
+    let workspace = open(&store, &journal, "alice");
+    let mut handle = Tree::from([("main".into(), chunked_file(&[1, 2, 3]))]);
+    assert!(workspace.stage(&Tree::new(), &handle).unwrap().is_empty());
+    assert_eq!(workspace.sync().unwrap(), 1);
+    assert!(workspace.stage(&handle, &handle).unwrap().is_empty());
+    assert_eq!(workspace.sync().unwrap(), 1);
+
+    for (revision, fill) in [(2, [1, 4, 3]), (3, [1, 4, 5])] {
+        let staged = handle.clone();
+        handle.insert("main".into(), chunked_file(&fill));
+        assert!(workspace.stage(&staged, &handle).unwrap().is_empty());
+        let pending = journal.load().unwrap().unwrap();
+        let local = blob(&pending.local["main"]);
+        assert_eq!(
+            local
+                .parts()
+                .iter()
+                .filter(|part| matches!(part, Blob::Local { .. }))
+                .count(),
+            1
+        );
+        assert_eq!(workspace.sync().unwrap(), revision);
+        assert_eq!(
+            store.history.lock().unwrap().payload_bytes(revision),
+            CHUNK_BYTES as u64
+        );
+        assert_chunked_file(&workspace, "main", &fill);
+    }
+    assert!(journal.load().unwrap().is_none());
+}
+
+#[test]
+fn chunks_accepted_in_flight_are_reused_after_rename_and_later_edit() {
+    let store = Arc::new(MemoryStore::default());
+    let journal = Arc::new(MemoryJournal::default());
+    let workspace = Arc::new(open(&store, &journal, "alice"));
+    workspace
+        .edit(|tree| {
+            tree.insert("main".into(), chunked_file(&[1, 2, 3]));
+            Ok(())
+        })
+        .unwrap();
+
+    let (started, publishing) = sync_channel(0);
+    let (resume, paused) = sync_channel(0);
+    *store.outcome.lock().unwrap() = Some(NextPublish::Block {
+        started,
+        resume: paused,
+    });
+    let syncing = {
+        let workspace = workspace.clone();
+        thread::spawn(move || workspace.sync())
+    };
+    publishing.recv_timeout(Duration::from_secs(5)).unwrap();
+    workspace
+        .edit(|tree| {
+            tree.remove("main");
+            tree.insert("renamed".into(), chunked_file(&[1, 4, 3]));
+            Ok(())
+        })
+        .unwrap();
+    let before_accept = journal.load().unwrap().unwrap();
+    assert!(
+        blob(&before_accept.local["renamed"])
+            .parts()
+            .iter()
+            .all(|part| matches!(part, Blob::Local { .. }))
+    );
+
+    resume.send(()).unwrap();
+    assert_eq!(syncing.join().unwrap().unwrap(), 1);
+    let pending = journal.load().unwrap().unwrap();
+    assert!(pending.attempt.is_none());
+    let parts = blob(&pending.local["renamed"]).parts();
+    assert!(matches!(parts[0], Blob::Stored(span) if span.revision == 1));
+    assert!(matches!(parts[1], Blob::Local { .. }));
+    assert!(matches!(parts[2], Blob::Stored(span) if span.revision == 1));
+    drop(workspace);
+
+    let workspace = open(&store, &journal, "alice");
+    assert_eq!(workspace.sync().unwrap(), 2);
+    assert_eq!(
+        store.history.lock().unwrap().payload_bytes(2),
+        CHUNK_BYTES as u64
+    );
+    assert_chunked_file(&workspace, "renamed", &[1, 4, 3]);
+    assert!(!workspace.tree().contains_key("main"));
+    let original = store.revision(1).unwrap().unwrap();
+    assert_eq!(original.tree["main"], chunked_file(&[1, 2, 3]));
+}
+
+#[test]
+fn workspace_refuses_future_chunk_references_in_staged_or_recovered_work() {
+    let store = Arc::new(MemoryStore::default());
+    let journal = Arc::new(MemoryJournal::default());
+    let workspace = open(&store, &journal, "alice");
+    let local = chunked_file(&[1, 2]);
+    let mut parts = blob(&local).parts().to_vec();
+    parts[0] = Blob::Stored(Span {
+        revision: 1,
+        offset: 0,
+        size: parts[0].size(),
+        digest: parts[0].digest(),
+    });
+    let mixed = Entry::File {
+        blob: chunks_blob(parts).unwrap(),
+        executable: false,
+    };
+    let desired = Tree::from([("main".into(), mixed)]);
+    assert_eq!(
+        workspace.stage(&Tree::new(), &desired).unwrap_err().kind(),
+        ErrorKind::InvalidInput
+    );
+    assert!(journal.load().unwrap().is_none());
+
+    journal
+        .save(&Pending {
+            base: Snapshot::empty(),
+            local: desired.clone(),
+            attempt: None,
+        })
+        .unwrap();
+    assert!(matches!(
+        Workspace::open(store, journal, "alice".into()),
+        Err(error) if error.kind() == ErrorKind::InvalidData
+    ));
+}
+
+#[test]
+fn open_draft_recovers_its_dirty_budget_after_publication_to_a_conflict_sibling() {
+    let store = Arc::new(MemoryStore::default());
+    let workspace = open(&store, &Arc::default(), "alice");
+    let peer = open(&store, &Arc::default(), "peer");
+    let draft = chunks_blob(vec![
+        local_blob(vec![b'a'; CHUNK_BYTES]);
+        MAX_PENDING_BYTES / CHUNK_BYTES
+    ])
+    .unwrap();
+    let desired = Tree::from([(
+        "main".into(),
+        Entry::File {
+            blob: draft.clone(),
+            executable: false,
+        },
+    )]);
+    assert!(workspace.stage(&Tree::new(), &desired).unwrap().is_empty());
+    assert!(workspace.reuse_stored(&draft, "main").is_none());
+    assert_eq!(
+        workspace
+            .write_range(&draft, draft.size(), b"b")
+            .unwrap_err()
+            .kind(),
+        ErrorKind::StorageFull
+    );
+    save(&peer, "main", b"peer");
+    assert_eq!(peer.sync().unwrap(), 1);
+    assert_eq!(workspace.sync().unwrap(), 2);
+    let sibling = "main.conflict-alice";
+    let published = workspace.tree()[sibling].clone();
+
+    let reusable = workspace.reuse_stored(&draft, "main").unwrap();
+    assert_eq!(reusable, draft);
+    assert!(
+        reusable
+            .parts()
+            .iter()
+            .all(|part| matches!(part, Blob::Stored(span) if span.revision == 2))
+    );
+    assert!(workspace.reuse_stored(&reusable, "main").is_none());
+    let appended = workspace
+        .write_range(&reusable, draft.size(), b"b")
+        .unwrap();
+    let desired = Tree::from([(
+        sibling.into(),
+        Entry::File {
+            blob: appended,
+            executable: false,
+        },
+    )]);
+    assert!(
+        workspace
+            .stage(&Tree::from([(sibling.into(), published)]), &desired)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(workspace.sync().unwrap(), 3);
+    assert_eq!(store.history.lock().unwrap().payload_bytes(3), 1);
+    assert_file(&workspace, "main", b"peer");
+    let tree = workspace.tree();
+    assert_eq!(
+        workspace
+            .read_range(blob(&tree[sibling]), draft.size() - 1, 2)
+            .unwrap(),
+        b"ab"
+    );
+}
+
+#[test]
+fn lost_reply_retains_accepted_spans_when_peer_head_replaces_the_file() {
+    let store = Arc::new(MemoryStore::default());
+    let workspace = open(&store, &Arc::default(), "alice");
+    let draft = chunks_blob(vec![
+        local_blob(vec![b'a'; CHUNK_BYTES]);
+        MAX_PENDING_BYTES / CHUNK_BYTES
+    ])
+    .unwrap();
+    let staged = Tree::from([(
+        "main".into(),
+        Entry::File {
+            blob: draft.clone(),
+            executable: false,
+        },
+    )]);
+    assert!(workspace.stage(&Tree::new(), &staged).unwrap().is_empty());
+    assert!(workspace.reuse_stored(&draft, "main").is_none());
+
+    *store.outcome.lock().unwrap() = Some(NextPublish::LostReply {
+        advance_head: true,
+        hide_revisions: false,
+    });
+    assert_eq!(workspace.sync().unwrap(), 2);
+    assert_file(&workspace, "main", b"peer update");
+
+    let reusable = workspace.reuse_stored(&draft, "main").unwrap();
+    assert_eq!(reusable, draft);
+    assert!(
+        reusable
+            .parts()
+            .iter()
+            .all(|part| matches!(part, Blob::Stored(span) if span.revision == 1))
+    );
+    let appended = workspace
+        .write_range(&reusable, draft.size(), b"b")
+        .unwrap();
+    let desired = Tree::from([(
+        "main".into(),
+        Entry::File {
+            blob: appended,
+            executable: false,
+        },
+    )]);
+    assert_eq!(
+        workspace.stage(&staged, &desired).unwrap(),
+        ["main.conflict-alice"]
+    );
+    assert_eq!(workspace.sync().unwrap(), 3);
+    assert_eq!(store.history.lock().unwrap().payload_bytes(3), 1);
+    assert_file(&workspace, "main", b"peer update");
+    let tree = workspace.tree();
+    assert_eq!(
+        workspace
+            .read_range(blob(&tree["main.conflict-alice"]), draft.size() - 1, 2)
+            .unwrap(),
+        b"ab"
+    );
 }

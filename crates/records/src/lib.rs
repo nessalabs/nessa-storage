@@ -1,6 +1,7 @@
 use nessa_storage_project::{
-    Blob, Entry, MAX_AUTHOR_BYTES, MAX_ENTRIES, MAX_FILE_BYTES, MAX_PATH_BYTES, MAX_PENDING_BYTES,
-    Pending, Snapshot, Span, Tree, digest, validate_author, validate_tree,
+    Blob, CHUNK_BYTES, Entry, MAX_AUTHOR_BYTES, MAX_CHUNKS, MAX_ENTRIES, MAX_FILE_BYTES,
+    MAX_PATH_BYTES, MAX_PENDING_BYTES, MAX_WHOLE_BYTES, Pending, Snapshot, Span, Tree, chunks_blob,
+    digest, validate_author, validate_tree,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -8,7 +9,12 @@ use std::fmt;
 use std::io::{self, Write};
 use std::sync::Arc;
 
-pub const MAX_INDEX_BYTES: usize = MAX_ENTRIES * MAX_ENTRY_JSON_BYTES + SNAPSHOT_JSON_BYTES;
+mod delta;
+pub use delta::{decode_delta, encode_delta};
+
+pub const MAX_INDEX_BYTES: usize = MAX_ENTRIES * MAX_ENTRY_JSON_BYTES
+    + MAX_CHUNKS * MAX_CHUNK_SPAN_JSON_BYTES
+    + SNAPSHOT_JSON_BYTES;
 pub const MAX_JOURNAL_BYTES: usize = MAX_JOURNAL_PAYLOAD + MAX_JOURNAL_INDEX + TRAILER_BYTES;
 
 const TRAILER_BYTES: usize = size_of::<u64>();
@@ -19,11 +25,15 @@ const JSON_ESCAPE_BYTES: usize = br"\u0000".len();
 const U64_JSON_BYTES: usize = u64::MAX.ilog10() as usize + 1;
 const DIGEST_JSON_BYTES: usize = 64;
 const MAX_IDENTITY_BYTES: usize = 256;
-const MAX_ENTRY_JSON_BYTES: usize = MAX_PATH_BYTES * JSON_ESCAPE_BYTES
-    + br#"["",{"file":{"span":{"revision":,"offset":,"size":,"digest":""},"executable":false}}],"#
-        .len()
+const MAX_FILE_CHUNKS: usize = MAX_FILE_BYTES / CHUNK_BYTES;
+const MAX_SPAN_JSON_BYTES: usize = br#"{"revision":,"offset":,"size":,"digest":""},"#.len()
     + 3 * U64_JSON_BYTES
     + DIGEST_JSON_BYTES;
+const MAX_CHUNK_SPAN_JSON_BYTES: usize =
+    br#"[,,,""],"#.len() + 3 * U64_JSON_BYTES + DIGEST_JSON_BYTES;
+const MAX_ENTRY_JSON_BYTES: usize = MAX_PATH_BYTES * JSON_ESCAPE_BYTES
+    + br#"["",{"chunks":{"spans":[],"executable":false}}],"#.len()
+    + MAX_SPAN_JSON_BYTES;
 const SNAPSHOT_JSON_BYTES: usize =
     br#"{"revision":,"author":"","entries":[]}"#.len() + U64_JSON_BYTES + MAX_AUTHOR_BYTES;
 const JOURNAL_JSON_BYTES: usize = br#"{"identity":"","base":,"local":[],"attempt":}"#.len()
@@ -44,7 +54,15 @@ type WireTree = Vec<(String, WireEntry)>;
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 enum WireEntry {
     Directory,
-    File { span: WireSpan, executable: bool },
+    File {
+        span: WireSpan,
+        executable: bool,
+    },
+    Chunks {
+        #[serde(deserialize_with = "read_spans")]
+        spans: Vec<WireChunkSpan>,
+        executable: bool,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -56,6 +74,9 @@ struct WireSpan {
     #[serde(with = "hex_digest")]
     digest: [u8; 32],
 }
+
+#[derive(Serialize, Deserialize)]
+struct WireChunkSpan(u64, u64, u64, #[serde(with = "hex_digest")] [u8; 32]);
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -73,6 +94,7 @@ pub fn encode(snapshot: &Snapshot) -> io::Result<(Vec<u8>, Snapshot)> {
         Blob::Local { data, digest } => pack.push(data, *digest, snapshot.revision),
         Blob::Stored(span) if span.revision < snapshot.revision => Ok(*span),
         Blob::Stored(_) => Err(invalid_input("stored span must precede its new revision")),
+        Blob::Chunks { .. } => Err(invalid_input("unexpected nested chunks")),
     })?;
     append_index(&mut pack.data, &index, MAX_INDEX_BYTES)?;
     let normalized = decode_snapshot(index, false, |span| Ok(Blob::Stored(span)))?;
@@ -214,17 +236,39 @@ fn encode_tree(
     mut encode_blob: impl FnMut(&Blob) -> io::Result<Span>,
 ) -> io::Result<WireTree> {
     tree.iter()
-        .map(|(path, entry)| {
-            let entry = match entry {
-                Entry::Directory => WireEntry::Directory,
-                Entry::File { blob, executable } => WireEntry::File {
-                    span: encode_blob(blob)?.into(),
-                    executable: *executable,
-                },
-            };
-            Ok((path.clone(), entry))
-        })
+        .map(|(path, entry)| Ok((path.clone(), encode_entry(entry, &mut encode_blob)?)))
         .collect()
+}
+
+fn encode_entry(
+    entry: &Entry,
+    mut encode_blob: impl FnMut(&Blob) -> io::Result<Span>,
+) -> io::Result<WireEntry> {
+    let Entry::File { blob, executable } = entry else {
+        return Ok(WireEntry::Directory);
+    };
+    let executable = *executable;
+    if let Blob::Chunks {
+        parts,
+        size,
+        digest,
+    } = blob
+    {
+        let canonical = chunks_blob(parts.to_vec())?;
+        if canonical.size() != *size || canonical.digest() != *digest {
+            return Err(invalid_input("invalid chunk aggregate"));
+        }
+        let spans = parts
+            .iter()
+            .map(|part| encode_blob(part).map(WireChunkSpan::from))
+            .collect::<io::Result<_>>()?;
+        Ok(WireEntry::Chunks { spans, executable })
+    } else {
+        Ok(WireEntry::File {
+            span: encode_blob(blob)?.into(),
+            executable,
+        })
+    }
 }
 
 fn decode_snapshot(
@@ -267,19 +311,52 @@ fn decode_tree(
 ) -> io::Result<Tree> {
     let mut tree = Tree::new();
     for (path, entry) in entries {
-        let entry = match entry {
-            WireEntry::Directory => Entry::Directory,
-            WireEntry::File { span, executable } => Entry::File {
-                blob: decode_blob(span.into())?,
-                executable,
-            },
-        };
+        let entry = decode_entry(entry, &mut decode_blob)?;
         if tree.insert(path, entry).is_some() {
             return Err(invalid_data("duplicate project path"));
         }
     }
     validate_tree(&tree).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     Ok(tree)
+}
+
+fn decode_entry(
+    entry: WireEntry,
+    mut decode_blob: impl FnMut(Span) -> io::Result<Blob>,
+) -> io::Result<Entry> {
+    match entry {
+        WireEntry::Directory => Ok(Entry::Directory),
+        WireEntry::File { span, executable } => {
+            if span.size > MAX_WHOLE_BYTES as u64 {
+                return Err(invalid_data("whole file span exceeds size limit"));
+            }
+            Ok(Entry::File {
+                blob: decode_blob(span.into())?,
+                executable,
+            })
+        }
+        WireEntry::Chunks { spans, executable } => {
+            let Some((WireChunkSpan(_, _, last_size, _), prefix)) = spans.split_last() else {
+                return Err(invalid_data("missing chunk spans"));
+            };
+            if !(2..=MAX_FILE_CHUNKS).contains(&spans.len())
+                || *last_size == 0
+                || *last_size > CHUNK_BYTES as u64
+                || prefix
+                    .iter()
+                    .any(|WireChunkSpan(_, _, size, _)| *size != CHUNK_BYTES as u64)
+            {
+                return Err(invalid_data("invalid chunk layout"));
+            }
+            let parts = spans
+                .into_iter()
+                .map(|span| decode_blob(span.into()))
+                .collect::<io::Result<_>>()?;
+            let blob = chunks_blob(parts)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+            Ok(Entry::File { blob, executable })
+        }
+    }
 }
 
 struct Pack {
@@ -328,6 +405,7 @@ impl Pack {
             Blob::Local { data, digest } => self.push(data, *digest, 0),
             Blob::Stored(span) if span.revision <= latest => Ok(*span),
             Blob::Stored(_) => Err(invalid_input("journal span references a future revision")),
+            Blob::Chunks { .. } => Err(invalid_input("unexpected nested chunks")),
         }
     }
 }
@@ -353,10 +431,14 @@ impl LocalData<'_> {
             }
             return Ok(blob.clone());
         }
-        if span.offset != self.consumed || span.size > MAX_FILE_BYTES as u64 {
+        if span.offset != self.consumed {
             return Err(invalid_data("invalid journal file span"));
         }
-        let end = span.offset + span.size;
+        let end = span
+            .offset
+            .checked_add(span.size)
+            .filter(|end| *end <= self.data.len() as u64)
+            .ok_or_else(|| invalid_data("truncated journal file"))?;
         let data = self
             .data
             .get(span.offset as usize..end as usize)
@@ -392,6 +474,23 @@ impl From<WireSpan> for Span {
             offset: span.offset,
             size: span.size,
             digest: span.digest,
+        }
+    }
+}
+
+impl From<Span> for WireChunkSpan {
+    fn from(span: Span) -> Self {
+        Self(span.revision, span.offset, span.size, span.digest)
+    }
+}
+
+impl From<WireChunkSpan> for Span {
+    fn from(WireChunkSpan(revision, offset, size, digest): WireChunkSpan) -> Self {
+        Self {
+            revision,
+            offset,
+            size,
+            digest,
         }
     }
 }
@@ -471,12 +570,19 @@ fn read_entries<'a, D: serde::Deserializer<'a>>(deserializer: D) -> Result<WireT
 
         fn visit_seq<A: serde::de::SeqAccess<'a>>(self, mut seq: A) -> Result<WireTree, A::Error> {
             let mut entries = Vec::new();
+            let mut chunks = 0;
             while let Some(entry) = seq.next_element::<(String, WireEntry)>()? {
                 if entries.len() == MAX_ENTRIES {
                     return Err(serde::de::Error::invalid_length(entries.len() + 1, &self));
                 }
                 if entry.0.len() > MAX_PATH_BYTES {
                     return Err(serde::de::Error::custom("project path exceeds size limit"));
+                }
+                if let WireEntry::Chunks { spans, .. } = &entry.1 {
+                    chunks += spans.len();
+                    if chunks > MAX_CHUNKS {
+                        return Err(serde::de::Error::custom("project exceeds chunk limit"));
+                    }
                 }
                 entries.push(entry);
             }
@@ -485,6 +591,36 @@ fn read_entries<'a, D: serde::Deserializer<'a>>(deserializer: D) -> Result<WireT
     }
 
     deserializer.deserialize_seq(Entries)
+}
+
+fn read_spans<'a, D: serde::Deserializer<'a>>(
+    deserializer: D,
+) -> Result<Vec<WireChunkSpan>, D::Error> {
+    struct Spans;
+
+    impl<'a> serde::de::Visitor<'a> for Spans {
+        type Value = Vec<WireChunkSpan>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(formatter, "a list of up to {MAX_FILE_CHUNKS} chunk spans")
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'a>>(
+            self,
+            mut seq: A,
+        ) -> Result<Vec<WireChunkSpan>, A::Error> {
+            let mut spans = Vec::new();
+            while let Some(span) = seq.next_element()? {
+                if spans.len() == MAX_FILE_CHUNKS {
+                    return Err(serde::de::Error::invalid_length(spans.len() + 1, &self));
+                }
+                spans.push(span);
+            }
+            Ok(spans)
+        }
+    }
+
+    deserializer.deserialize_seq(Spans)
 }
 
 mod hex_digest {

@@ -8,7 +8,8 @@ use std::{
 use clap::Subcommand;
 use nessa_storage_core::ObjectLocation;
 use nessa_storage_project::{
-    Blob, Entry, Journal, Snapshot, Store, Workspace, validate_author, validate_path,
+    Blob, Entry, Journal, Snapshot, Store, Workspace, read_range, validate_author, validate_blob,
+    validate_path,
 };
 use nessa_storage_s3::validate_project_location;
 use serde_json::{Value, json};
@@ -120,15 +121,8 @@ pub(super) fn execute(
                 Some(revision) => read_revision(store.as_ref(), revision)?,
                 None => store.latest()?,
             };
-            let bytes = match snapshot.tree.get(&path) {
-                Some(Entry::File {
-                    blob: Blob::Local { data, .. },
-                    ..
-                }) => data.clone(),
-                Some(Entry::File {
-                    blob: Blob::Stored(span),
-                    ..
-                }) => store.read(*span)?,
+            let blob = match snapshot.tree.get(&path) {
+                Some(Entry::File { blob, .. }) => blob,
                 Some(Entry::Directory) => {
                     return Err(io::Error::new(
                         ErrorKind::IsADirectory,
@@ -148,7 +142,17 @@ pub(super) fn execute(
                     ));
                 }
             };
-            stdout.write_all(&bytes)?;
+            validate_blob(blob).map_err(|error| io::Error::new(ErrorKind::InvalidData, error))?;
+            for part in blob.parts() {
+                if let Blob::Stored(span) = part
+                    && span.size == 0
+                {
+                    store.read_verified(*span)?;
+                    continue;
+                }
+                let bytes = read_range(store.as_ref(), part, 0, part.size() as usize)?;
+                stdout.write_all(&bytes)?;
+            }
             stdout.flush()
         }
     }

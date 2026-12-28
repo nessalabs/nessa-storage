@@ -1,6 +1,6 @@
 use std::{cell::RefCell, collections::BTreeMap, sync::Mutex};
 
-use nessa_storage_project::{Pending, Publish, Span, digest};
+use nessa_storage_project::{CHUNK_BYTES, Pending, Publish, Span, chunks_blob, digest};
 use serde_json::json;
 
 use super::*;
@@ -15,11 +15,14 @@ enum Request {
     Latest,
     Revision(u64),
     Read(Span),
+    Write(usize),
+    Flush,
 }
 
 #[derive(Default)]
 struct ProjectStore {
     snapshots: BTreeMap<u64, Snapshot>,
+    payloads: BTreeMap<Span, Arc<[u8]>>,
     requests: Mutex<Vec<Request>>,
 }
 
@@ -46,7 +49,31 @@ impl Store for ProjectStore {
 
     fn read(&self, span: Span) -> io::Result<Arc<[u8]>> {
         self.requests.lock().unwrap().push(Request::Read(span));
-        Ok(Arc::from(DATA))
+        self.payloads
+            .get(&span)
+            .cloned()
+            .ok_or_else(|| ErrorKind::NotFound.into())
+    }
+}
+
+struct RecordingOutput<'a> {
+    requests: &'a Mutex<Vec<Request>>,
+    bytes: Vec<u8>,
+}
+
+impl Write for RecordingOutput<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.requests
+            .lock()
+            .unwrap()
+            .push(Request::Write(bytes.len()));
+        self.bytes.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.requests.lock().unwrap().push(Request::Flush);
+        Ok(())
     }
 }
 
@@ -121,23 +148,7 @@ impl Fixture {
         Self {
             store: Arc::new(ProjectStore {
                 snapshots: BTreeMap::from([
-                    (
-                        1,
-                        Snapshot {
-                            revision: 1,
-                            author: "alice".into(),
-                            tree: BTreeMap::from([
-                                ("src".into(), Entry::Directory),
-                                (
-                                    PATH.into(),
-                                    Entry::File {
-                                        blob: Blob::Stored(file_span()),
-                                        executable: false,
-                                    },
-                                ),
-                            ]),
-                        },
-                    ),
+                    (1, file_snapshot(1, "alice", Blob::Stored(file_span()))),
                     (
                         2,
                         Snapshot {
@@ -147,18 +158,65 @@ impl Fixture {
                         },
                     ),
                 ]),
+                payloads: BTreeMap::from([(file_span(), Arc::from(DATA))]),
                 ..ProjectStore::default()
             }),
             ..Self::default()
         }
     }
 
-    fn run(&self, args: &[&str]) -> (io::Result<()>, Vec<u8>) {
+    fn with_chunked_file() -> (Self, [Span; 4], [Vec<u8>; 4]) {
+        let payloads = [
+            vec![255; CHUNK_BYTES],
+            vec![0; CHUNK_BYTES],
+            DATA.to_vec(),
+            vec![b'\n'],
+        ];
+        let spans = [
+            span(1, CHUNK_BYTES as u64, &payloads[0]),
+            span(1, 0, &payloads[1]),
+            span(2, 0, &payloads[2]),
+            span(3, 0, &payloads[3]),
+        ];
+        let snapshot = |revision, tail| {
+            let pieces = vec![
+                Blob::Stored(spans[0]),
+                Blob::Stored(spans[1]),
+                Blob::Stored(tail),
+            ];
+            file_snapshot(revision, "alice", chunks_blob(pieces).unwrap())
+        };
+        let fixture = Self {
+            store: Arc::new(ProjectStore {
+                snapshots: BTreeMap::from([(2, snapshot(2, spans[2])), (3, snapshot(3, spans[3]))]),
+                payloads: spans
+                    .into_iter()
+                    .zip(payloads.iter().map(|data| Arc::from(data.as_slice())))
+                    .collect(),
+                ..ProjectStore::default()
+            }),
+            ..Self::default()
+        };
+        (fixture, spans, payloads)
+    }
+
+    fn execute(&self, args: &[&str], stdout: &mut dyn Write) -> io::Result<()> {
         let Command::Project { command } = parse(args).unwrap().command else {
             panic!("expected a project command");
         };
+        execute(command, self, stdout)
+    }
+
+    fn run(&self, args: &[&str]) -> (io::Result<()>, Vec<u8>) {
         let mut stdout = Vec::new();
-        (execute(command, self, &mut stdout), stdout)
+        (self.execute(args, &mut stdout), stdout)
+    }
+
+    fn recording_stdout(&self) -> RecordingOutput<'_> {
+        RecordingOutput {
+            requests: &self.store.requests,
+            bytes: Vec::new(),
+        }
     }
 
     fn assert_no_effects(&self) {
@@ -168,12 +226,33 @@ impl Fixture {
     }
 }
 
+fn file_snapshot(revision: u64, author: &str, blob: Blob) -> Snapshot {
+    Snapshot {
+        revision,
+        author: author.into(),
+        tree: BTreeMap::from([
+            ("src".into(), Entry::Directory),
+            (
+                PATH.into(),
+                Entry::File {
+                    blob,
+                    executable: false,
+                },
+            ),
+        ]),
+    }
+}
+
 fn file_span() -> Span {
+    span(1, 0, &DATA)
+}
+
+fn span(revision: u64, offset: u64, data: &[u8]) -> Span {
     Span {
-        revision: 1,
-        offset: 0,
-        size: DATA.len() as u64,
-        digest: digest(&DATA),
+        revision,
+        offset,
+        size: data.len() as u64,
+        digest: digest(data),
     }
 }
 
@@ -235,6 +314,99 @@ fn project_cat_reads_historical_binary_data() {
         *fixture.store.requests.lock().unwrap(),
         [Request::Revision(1), Request::Read(file_span())]
     );
+}
+
+#[test]
+fn project_cat_streams_latest_and_historical_chunks_in_file_order() {
+    for (args, lookup, tail) in [
+        (vec!["cat", URI, PATH], Request::Latest, 3),
+        (
+            vec!["cat", URI, PATH, "--revision", "2"],
+            Request::Revision(2),
+            2,
+        ),
+    ] {
+        let (fixture, spans, payloads) = Fixture::with_chunked_file();
+        let mut stdout = fixture.recording_stdout();
+        fixture.execute(&args, &mut stdout).unwrap();
+        assert_eq!(
+            stdout.bytes,
+            [payloads[0].as_slice(), &payloads[1], &payloads[tail]].concat(),
+        );
+        assert_eq!(
+            *fixture.store.requests.lock().unwrap(),
+            [
+                lookup,
+                Request::Read(spans[0]),
+                Request::Write(CHUNK_BYTES),
+                Request::Read(spans[1]),
+                Request::Write(CHUNK_BYTES),
+                Request::Read(spans[tail]),
+                Request::Write(payloads[tail].len()),
+                Request::Flush,
+            ],
+        );
+    }
+}
+
+#[test]
+fn project_cat_stops_streaming_after_a_short_chunk() {
+    let (mut fixture, spans, payloads) = Fixture::with_chunked_file();
+    Arc::get_mut(&mut fixture.store)
+        .unwrap()
+        .payloads
+        .insert(spans[1], Arc::from([0]));
+    let mut stdout = fixture.recording_stdout();
+    let error = fixture
+        .execute(&["cat", URI, PATH], &mut stdout)
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::UnexpectedEof);
+    assert_eq!(stdout.bytes, payloads[0]);
+    assert_eq!(
+        *fixture.store.requests.lock().unwrap(),
+        [
+            Request::Latest,
+            Request::Read(spans[0]),
+            Request::Write(CHUNK_BYTES),
+            Request::Read(spans[1]),
+        ],
+    );
+}
+
+#[test]
+fn project_cat_verifies_empty_stored_files() {
+    let empty = span(1, 0, &[]);
+    let corrupt = Span {
+        digest: digest(&DATA),
+        ..empty
+    };
+    for (span, response, expected_error) in [
+        (empty, Some(&[][..]), None),
+        (empty, None, Some(ErrorKind::NotFound)),
+        (corrupt, Some(&[][..]), Some(ErrorKind::InvalidData)),
+        (empty, Some(DATA.as_slice()), Some(ErrorKind::InvalidData)),
+    ] {
+        let fixture = Fixture {
+            store: Arc::new(ProjectStore {
+                snapshots: BTreeMap::from([(2, file_snapshot(2, "alice", Blob::Stored(span)))]),
+                payloads: response
+                    .into_iter()
+                    .map(|bytes| (span, Arc::from(bytes)))
+                    .collect(),
+                ..ProjectStore::default()
+            }),
+            ..Fixture::default()
+        };
+        let mut stdout = fixture.recording_stdout();
+        let result = fixture.execute(&["cat", URI, PATH, "--revision", "2"], &mut stdout);
+        assert_eq!(result.err().map(|error| error.kind()), expected_error);
+        assert!(stdout.bytes.is_empty());
+        let mut requests = vec![Request::Revision(2), Request::Read(span)];
+        if expected_error.is_none() {
+            requests.push(Request::Flush);
+        }
+        assert_eq!(*fixture.store.requests.lock().unwrap(), requests);
+    }
 }
 
 #[test]

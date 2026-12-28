@@ -61,21 +61,74 @@ The [writable CLI](../README.md#share-a-project) uses an S3 prefix as a numbered
 
 1. A new mount lists one key. Each revision name is the 20-digit, zero-padded difference between the maximum unsigned 64-bit value and the revision number, so the newest sorts first. An empty prefix starts at zero.
 2. The mount keeps edits on the open handle until flush. A newly opened file reserves its name in memory. Flush, another durable mutation or publication capture checkpoints that reservation to the private journal. An immediate create, write and close can persist together. Even an empty close must succeed before relying on local recovery. Creation of names, moves and deletions are separate namespace operations. Polling can expose an empty new file before its first write closes. Use a temporary file and rename for atomic replacement.
-3. A worker or file fsync persists the attempted snapshot, then issues a [conditional PUT](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html) for the next number. This object contains changed files, a full ordered index and an index length. Unchanged files point at byte ranges in older versions. There is no separate head update. Keep the full revision history.
+3. A worker or file fsync persists the attempted snapshot, then issues a [conditional PUT](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html) for the next number. This object contains new payload, a full ordered index and an index length. Files larger than 64 KiB use ordered 64 KiB pieces with a possibly shorter tail. The chunk index stores an ordered array of `[revision, offset, length, SHA-256]` descriptors. Each digest retains all 32 bytes as hexadecimal digits. Unchanged pieces point to byte ranges in older versions. There is no separate head update. Keep the full revision history.
 4. A clean reader probes the next revision once per tick. A second consecutive hit triggers a check for a newer head. The default 100 ms interval can approach ten requests per second per idle mount. Include polling cost in deployment estimates. Open handles keep their versions. Reopen files to see changes. File timestamps track changes observed by this mount while it holds the inode. They are not shared commit times.
-5. Each index read starts with the last 64 KiB. Larger indexes require another range. Payloads from the suffix can satisfy small reads immediately. On a miss, files of up to 16 KiB share a rolling window of up to 256 KiB within one revision. Larger files use an exact file range. Check the digest of each requested file before admitting it to the verified cache. Cached payloads including the window are capped at 32 MiB per store. Indexes, open files, pending edits and in-flight transfers have separate memory costs.
+5. Each index read starts with the last 64 KiB. For a longer index, request only the missing prefix and require the same strong ETag. Payloads from the suffix can satisfy small reads immediately. On a miss, files of up to 16 KiB share a rolling window of up to 256 KiB within one revision. An isolated read of a chunked file requests the intersecting pieces. After three consecutive full pieces from one packed revision, the S3 adapter can fetch up to 1 MiB at a time. Each piece must pass a digest check before admission to the verified cache. Cached payloads including the window are capped at 32 MiB per store. Indexes, open files, pending edits and in-flight transfers have separate memory costs.
+
+### Updating one range
+
+The first read on a handle validates the file layout. Later reads divide the requested offset by the fixed chunk size to find the first piece directly. A draft edit or a switch from local bytes to published spans invalidates the handle’s read view. An outstanding read can finish against its earlier immutable view without holding the handle lock during the fetch.
+
+A 4 KiB write inside a chunk needs that chunk's old bytes unless they are already cached. A write spanning a boundary can require two reads. A full aligned overwrite needs no previous bytes. The workspace reuses accepted span references when later edits arrive during publication. Extending a truncated file fills the gap with zeros. A revision still includes a complete project index, so the transfer cost grows with the number of paths and chunks.
+
+A new empty file and a file of up to 64 KiB retain the whole-file encoding. An older file stored as a single span has one digest covering the entire file. Its first partial edit can require a whole-file read and publication to establish independent piece identities. The original revision stays readable. Update all clients together. Older clients cannot read the chunked format or the new recovery log. For a historical export, check the exit status of `project cat`. A failure late in the stream can leave partial output.
 
 ### Conflicts and recovery
 
-A writer can lose a conditional PUT or the reply to one. Compare the attempted revision with the stored object before retrying. If another writer won, merge based on the original tree. Independent changes combine. Identical edits converge. For different edits to one file, preserve the published version at the original name and create a conflict sibling, adding a number if needed. If a peer deletes a parent while a file is open, a single-file save can recover to a conflict file at the root. After four collisions a sync reports contention and keeps pending work for a later retry.
+A writer can lose a conditional PUT or the reply to one. Compare the attempted revision with the stored object before retrying. If another writer won, merge based on the original tree. Changes to independent paths combine. Identical edits converge. Different changes to a single file receive file-level conflict handling, even when the edits touch disjoint chunks. For different edits to one file, preserve the published version at the original name and create a conflict sibling, adding a number if needed. If a peer deletes a parent while a file is open, a single-file save can recover to a conflict file at the root. After four collisions a sync reports contention and keeps pending work for a later retry.
 
 A temporary file has no intrinsic connection to the document an editor read. Renaming it over an already visible peer change replaces that change. Inspect earlier versions with `project log` and `project cat`. The tree identifies a file by path, content and executable flag. Recreating identical content at the same path can be indistinguishable from leaving it there. The prototype does not provide shared locks, full POSIX metadata, symbolic links, remote filesystem notifications or automatic text merging.
 
-Local saves rewrite the pending journal, including the common base and any unresolved attempt. Disk, memory and processing costs therefore grow with tree size and pending data. Use persistent private storage. An accepted local flush survives a mount process restart with that journal. A successful file fsync waits for remote publication. If flush fails, save the draft separately before closing the application. Multi-path directory conflicts can block automatic publication. Preserve the journal and recover edits from the local view. Uncached remote data still needs the network. Losing the journal before publication can lose unsynced edits.
+The first local save writes a checkpoint. Further saves append checksummed, ordered records with changed paths, chunk descriptors and new bytes. The log can reuse inline content from the preceding state. A local piece becoming a stored span counts as a descriptor change even when the bytes match. Recovery validates the checkpoint identity and frame sequence, trims an incomplete final append and refuses a corrupt complete record. An uncertain write requires reopening the journal. Legacy journals migrate on the next save.
+
+Before a change would exceed 512 appended records or 8 MiB of appended data, the writer installs a replacement checkpoint. This bounds replay between checkpoints. The checkpoint and its temporary replacement can both occupy disk during compaction. Finding changes still scans metadata, so a large tree can increase CPU and memory costs even for a small write. See the [recovery transitions](state/projects.md). Use persistent private storage. An accepted local flush survives a mount process restart with that journal. A successful file fsync waits for remote publication. If flush fails, save the draft separately before closing the application. Multi-path directory conflicts can block automatic publication. Preserve the journal and recover edits from the local view. Uncached remote data still needs the network. Losing the journal before publication can lose unsynced edits.
 
 [Skywake’s ref updates](https://github.com/skywakehq/skywake/blob/f0725d0d9483eb1a5579deb3702b48f395e46908/crates/core/src/store/refs/bucket.rs#L41-L139) and [LayerFS’s commit flow](https://github.com/Ephemeral-AI-Lab/layerfs/blob/55f2f59f06e53a1b86b1828aaf352ad904d6f15e/docs/architecture/flows/commit.md#L45-L65) informed the publication design. See the [project plan](../design/features/storage/projects.md) for checked failure orderings.
 
-### Two-machine experiment
+### Chunk benchmark on Linux
+
+Run `just bench projects` to compare a release build with native disk. To repeat with an earlier binary, set `NESSA_BIN` to its absolute path. The [workload](../scripts/project-bench.py) uses one deterministic 8 MiB file, page-aligned 4 KiB edits and two groups of 256 small files. It remounts, checks every file byte for byte and checks the first two historical versions.
+
+The table compares [the previous release build](https://github.com/nessalabs/nessa-storage/commit/e28dd6a7fb0d6f27d352d9c988951389f7b4ad7e) and the chunked build. Both ran three times on the same Linux VM with ext4, FUSE and pinned Floci on loopback. The order was old, new, new, old, old, new. The native column uses the native trials paired with the new build. Each percentile is the median of the three per-run percentiles in milliseconds. Burst and first-read times are medians of three single measurements.
+
+| Operation | Native ext4 | Previous project | Chunked project |
+| --- | ---: | ---: | ---: |
+| Warm 4 KiB pread, 128 calls, p50 / p95 | 0.0005 / 0.0006 | 0.0163 / 0.1168 | 0.0107 / 0.0234 |
+| 4 KiB patch + close, 24 edits, p50 / p95 | 0.0095 / 0.0779 | 49.45 / 63.48 | 3.33 / 12.08 |
+| 4 KiB patch + fsync, 24 edits, p50 / p95 | 1.15 / 5.88 | 148.98 / 192.12 | 15.01 / 28.28 |
+| Create and close 256 files, total | 9.92 | 2,722.84 | 1,236.80 |
+| Create and fsync 256 files, total | 569.75 | 6,897.01 | 5,133.66 |
+| First 4 KiB read after eviction hint or remount | 0.58 | 30.15 | 8.60 |
+
+The benchmark uses a one-hour polling interval so the background worker does not publish during the close loop. Each patch includes open, write and close. A native close can leave dirty pages in memory. A project close waits for the private recovery journal. File fsync waits for disk on ext4 and publication on the project. The first read follows an eviction hint on ext4 and a remount on the project. Neither guarantees a cold underlying device. These figures include VM and emulator variability.
+
+| Storage cost | Previous project | Chunked project |
+| --- | ---: | ---: |
+| Initial revision | 8,388,831 B | 8,399,577 B |
+| Next revision for a single 4 KiB edit | 8,388,831 B | 76,499 B |
+| Cumulative journal growth for 24 edits | 201,338,664 B | 1,605,727 B |
+
+The new revision contains 65,536 payload bytes and 10,963 bytes of index and length. The index adds overhead to the first upload but lets a later revision reuse 127 unchanged pieces. Revision measurements use object lengths, excluding protocol traffic. Journal growth counts logical bytes added or replaced after each close. Device writes and transient buffers can differ.
+
+#### Network and concurrent writers
+
+A separate Linux experiment added a 40 ms delay per GET through a loopback proxy. It wrote a synthetic 64 MiB file in eight separately published 8 MiB batches, remounted and timed verified 4 KiB reads on one handle. The table gives the median of each percentile over three runs. GET counts and response body sizes were identical across runs. Mounting required one LIST and two ranges totaling 86,968 index bytes. Those requests are excluded from read measurements.
+
+| Access pattern | p50 / p95 | GETs | Body bytes |
+| --- | ---: | ---: | ---: |
+| 16 cold seeks spaced 512 KiB apart in the latest batch | 48.15 / 53.06 ms | 16 | 1,048,576 |
+| Same offsets repeated 128 times | 0.0078 / 0.2410 ms | 0 | 0 |
+| One cold seek in each of seven older batches | 95.60 / 177.42 ms | 15 | 928,078 |
+
+Each isolated miss in the current batch fetched 16 times the requested bytes. Older batches required extra metadata reads to establish object identity and payload boundaries. On an 8 MiB sequential scan with one piece already cached, bounded read-ahead used ten GETs and transferred 8 MiB, including some cached data. Actual S3 latency and throughput depend on the network and backend.
+
+Two costs remain visible in these measurements. Directory-wide indexes grow with every path, and sequential small-file saves each wait for local durability. Measure a paged index and group commits for concurrent callers separately. Compare bytes, requests, recovery and tail latency while keeping the rule that a successful flush has durable evidence.
+
+Two independent Linux machines mounted one project through separate journals. One changed 4 KiB across a chunk boundary and published a 142,031-byte revision. A writer holding the original version changed 4 KiB in a different chunk and published an 87,414-byte revision with both files indexed. Both machines read the expected 8 MiB original-path and conflict files in full. Historical reads matched the base and subsequent versions. The file is the unit of conflict resolution even when the edited chunks differ.
+
+### Earlier two-machine experiment
+
+These measurements predate chunked projects and the incremental journal.
 
 Two independent Linux VMs ran the same release binary, separate FUSE mounts and separate journals. A private HTTPS forwarding service connected machine A to a disposable Floci container on B. The mounts polled every 50 ms plus request time. The measurements include Linux FUSE. They exclude the initial mount. These are synthetic emulator results. Real S3, other regions, other devices and large projects can behave differently.
 

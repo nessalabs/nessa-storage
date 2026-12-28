@@ -309,12 +309,22 @@ impl Project {
 
     fn sync(&self, closing: bool) -> io::Result<()> {
         let staged = self.stage_released(closing);
-        let synced = sync_workspace(&self.workspace);
+        let synced = self.sync_workspace();
         if closing && staged.is_err() && synced.is_ok() {
             self.stage_released(true)?;
-            return sync_workspace(&self.workspace);
+            return self.sync_workspace();
         }
         staged.and(synced)
+    }
+
+    fn sync_workspace(&self) -> io::Result<()> {
+        let result = self.workspace.sync_reporting_conflicts(|conflicts| {
+            for path in conflicts {
+                eprintln!("Project edit preserved at {path:?}");
+            }
+        });
+        self.state.lock().unwrap().refresh_stored(&self.workspace);
+        result.map(|_| ())
     }
 
     fn stage_released(&self, closing: bool) -> io::Result<()> {
@@ -323,16 +333,6 @@ impl Project {
             .unwrap()
             .stage_released(&self.workspace, closing)
     }
-}
-
-fn sync_workspace(workspace: &Workspace) -> io::Result<()> {
-    workspace
-        .sync_reporting_conflicts(|conflicts| {
-            for path in conflicts {
-                eprintln!("Project edit preserved at {path:?}");
-            }
-        })
-        .map(|_| ())
 }
 
 fn kind(entry: &Entry) -> FileType {

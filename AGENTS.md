@@ -5,7 +5,7 @@
 ## Before changing a feature
 
 1. Read [change size and gates](CODING_STANDARDS.md#change-size-and-gates) and [ownership](CODING_STANDARDS.md#ownership-and-dependencies).
-2. Find the affected layer in the [module map](docs/ARCHITECTURE.md) and the existing rule in [design/features](design/features). Follow the [single-object read](design/features/storage/reads.md) or [writable project](design/features/storage/projects.md) plan.
+2. Find the affected layer in the [module map](docs/ARCHITECTURE.md) and the existing rule in [design/features](design/features). Follow the [single-object read](design/features/storage/reads.md), [writable project](design/features/storage/projects.md) or [chunk and journal](design/features/storage/chunks.md) plan.
 3. For a full change, follow [rules and evidence](CODING_STANDARDS.md#rules-and-evidence) and [ordering and failure](CODING_STANDARDS.md#ordering-and-failure) before implementing it. Review [external effects](CODING_STANDARDS.md#external-effects) when adding an adapter.
 4. For a dependency, support tool or CI change, read [dependency review](CODING_STANDARDS.md#dependency-review) and [public repository hygiene](CODING_STANDARDS.md#public-repository-hygiene).
 

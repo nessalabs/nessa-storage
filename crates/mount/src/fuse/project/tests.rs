@@ -2,12 +2,14 @@ use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread;
+use std::time::{Duration, SystemTime};
 
 use fuser::{FileHandle, FileType, INodeNo, OpenFlags};
 use nessa_storage_project::{
-    Blob, Entry, Journal, Pending, Publish, Snapshot, Span, Store, Workspace, local_blob,
+    Blob, CHUNK_BYTES, Entry, Journal, MAX_PENDING_BYTES, Pending, Publish, ReadView, Snapshot,
+    Span, Store, Workspace, chunks_blob, local_blob,
 };
 
 use super::{Attributes, Project};
@@ -47,13 +49,53 @@ struct History {
     bytes: BTreeMap<Span, Arc<[u8]>>,
 }
 
+struct Gate {
+    started: mpsc::Sender<()>,
+    resume: mpsc::Receiver<()>,
+}
+
+impl Gate {
+    fn pause(slot: &Mutex<Option<Self>>) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let (started, observed) = mpsc::channel();
+        let (proceed, resume) = mpsc::channel();
+        *slot.lock().unwrap() = Some(Self { started, resume });
+        (observed, proceed)
+    }
+
+    fn wait(slot: &Mutex<Option<Self>>) {
+        let pause = slot.lock().unwrap().take();
+        if let Some(pause) = pause {
+            pause.started.send(()).unwrap();
+            pause.resume.recv_timeout(Duration::from_secs(10)).unwrap();
+        }
+    }
+}
+
 #[derive(Default)]
-struct StoreMemory(Mutex<History>);
+struct StoreMemory {
+    history: Mutex<History>,
+    publishing: Mutex<Option<Gate>>,
+    reading: Mutex<Option<Gate>>,
+    reads: AtomicUsize,
+}
+
+impl StoreMemory {
+    fn published_bytes(&self, revision: u64) -> u64 {
+        self.history
+            .lock()
+            .unwrap()
+            .bytes
+            .keys()
+            .filter(|span| span.revision == revision)
+            .map(|span| span.size)
+            .sum()
+    }
+}
 
 impl Store for StoreMemory {
     fn latest(&self) -> io::Result<Snapshot> {
         Ok(self
-            .0
+            .history
             .lock()
             .unwrap()
             .snapshots
@@ -62,29 +104,43 @@ impl Store for StoreMemory {
     }
 
     fn revision(&self, revision: u64) -> io::Result<Option<Snapshot>> {
-        Ok(self.0.lock().unwrap().snapshots.get(&revision).cloned())
+        Ok(self
+            .history
+            .lock()
+            .unwrap()
+            .snapshots
+            .get(&revision)
+            .cloned())
     }
 
     fn publish(&self, candidate: &Snapshot) -> io::Result<Publish> {
-        let mut history = self.0.lock().unwrap();
+        Gate::wait(&self.publishing);
+        let mut history = self.history.lock().unwrap();
         if history.snapshots.contains_key(&candidate.revision) {
             return Ok(Publish::Occupied);
         }
         let mut snapshot = candidate.clone();
         let mut offset = 0;
         for entry in snapshot.tree.values_mut() {
-            if let Entry::File { blob, .. } = entry
-                && let Blob::Local { data, digest } = blob
-            {
-                let span = Span {
-                    revision: candidate.revision,
-                    offset,
-                    size: data.len() as u64,
-                    digest: *digest,
-                };
-                history.bytes.insert(span, Arc::clone(data));
-                offset += span.size;
-                *blob = Blob::Stored(span);
+            if let Entry::File { blob, .. } = entry {
+                let mut parts = Vec::with_capacity(blob.parts().len());
+                for part in blob.parts() {
+                    let stored = if let Blob::Local { data, digest } = part {
+                        let span = Span {
+                            revision: candidate.revision,
+                            offset,
+                            size: data.len() as u64,
+                            digest: *digest,
+                        };
+                        history.bytes.insert(span, Arc::clone(data));
+                        offset += span.size;
+                        Blob::Stored(span)
+                    } else {
+                        part.clone()
+                    };
+                    parts.push(stored);
+                }
+                *blob = chunks_blob(parts)?;
             }
         }
         history
@@ -94,7 +150,9 @@ impl Store for StoreMemory {
     }
 
     fn read(&self, span: Span) -> io::Result<Arc<[u8]>> {
-        self.0
+        self.reads.fetch_add(1, Ordering::Relaxed);
+        Gate::wait(&self.reading);
+        self.history
             .lock()
             .unwrap()
             .bytes
@@ -628,4 +686,230 @@ fn directory_and_regular_node_creation_remain_durable_before_return() {
         FileType::Directory
     );
     assert_eq!(read(&recovered, ROOT, "node"), b"");
+}
+
+#[test]
+fn spec_chunk_004_stale_writer() {
+    let store = Arc::new(StoreMemory::default());
+    let alice = project(&store, "alice", Arc::default());
+    let original = vec![1; CHUNK_BYTES * 3];
+    let (ino, writer) = create(&alice, ROOT, "note", &original);
+    alice.fsync_file(ino, writer).unwrap();
+    let bob = project(&store, "bob", Arc::default());
+    let peer = bob.lookup(ROOT, "note".as_ref()).unwrap().ino;
+    let peer_writer = bob.open(peer, OpenFlags(libc::O_RDWR)).unwrap();
+
+    alice.write(ino, writer, 5, b"alice").unwrap();
+    alice.flush(ino, writer).unwrap();
+    bob.write(peer, peer_writer, 2 * CHUNK_BYTES as u64 + 5, b"bob")
+        .unwrap();
+    bob.fsync_file(peer, peer_writer).unwrap();
+    alice.fsync_file(ino, writer).unwrap();
+
+    let mut ours = original.clone();
+    ours[5..10].copy_from_slice(b"alice");
+    let mut theirs = original;
+    theirs[2 * CHUNK_BYTES + 5..2 * CHUNK_BYTES + 8].copy_from_slice(b"bob");
+    assert_eq!(alice.read(ino, writer, 0, u32::MAX).unwrap(), ours);
+    let head = store.latest().unwrap();
+    for (path, expected) in [("note", theirs), ("note.conflict-alice", ours)] {
+        let Entry::File { blob, .. } = &head.tree[path] else {
+            panic!("expected a file at {path}");
+        };
+        assert_eq!(&*alice.workspace.read(blob).unwrap(), expected);
+    }
+    assert_eq!(head.tree.len(), 2);
+}
+
+#[test]
+fn spec_chunk_004_repeated_flush() {
+    let store = Arc::new(StoreMemory::default());
+    let mounted = project(&store, "alice", Arc::default());
+    let batch = vec![1; MAX_PENDING_BYTES / 2 + CHUNK_BYTES];
+    let end = batch.len() as u64;
+    let (ino, writer) = create(&mounted, ROOT, "large", &batch);
+    for _ in 0..2 {
+        mounted.flush(ino, writer).unwrap();
+    }
+    assert_eq!(store.latest().unwrap().revision, 0);
+    assert_eq!(
+        mounted.write(ino, writer, end, &batch).unwrap_err().kind(),
+        io::ErrorKind::StorageFull
+    );
+    assert_eq!(mounted.getattr(ino, Some(writer)).unwrap().size, end);
+
+    let (publishing, resume) = Gate::pause(&store.publishing);
+    thread::scope(|scope| {
+        let first = scope.spawn(|| mounted.fsync_file(ino, writer));
+        publishing.recv_timeout(Duration::from_secs(10)).unwrap();
+        mounted.write(ino, writer, 0, b"kept").unwrap();
+        mounted.flush(ino, writer).unwrap();
+        resume.send(()).unwrap();
+        first.join().unwrap().unwrap();
+    });
+    assert_eq!(store.latest().unwrap().revision, 1);
+    assert_eq!(store.published_bytes(1), end);
+    assert_eq!(mounted.read(ino, writer, 0, 4).unwrap(), b"kept");
+
+    mounted.write(ino, writer, end, &batch).unwrap();
+    mounted.fsync_file(ino, writer).unwrap();
+    assert_eq!(mounted.getattr(ino, Some(writer)).unwrap().size, end * 2);
+    assert_eq!(store.published_bytes(2), end + CHUNK_BYTES as u64);
+    mounted.write(ino, writer, end * 2, b"end").unwrap();
+    mounted.fsync_file(ino, writer).unwrap();
+    assert_eq!(store.published_bytes(3), 3);
+    mounted.flush(ino, writer).unwrap();
+    mounted.fsync_file(ino, writer).unwrap();
+    assert_eq!(store.latest().unwrap().revision, 3);
+}
+
+#[test]
+fn spec_chunk_004_truncate() {
+    let store = Arc::new(StoreMemory::default());
+    let mounted = project(&store, "alice", Arc::default());
+    let original = vec![1; CHUNK_BYTES * 3];
+    let (ino, writer) = create(&mounted, ROOT, "note", &original);
+    mounted.fsync_file(ino, writer).unwrap();
+    let (reading, resume) = Gate::pause(&store.reading);
+
+    let retained = CHUNK_BYTES as u64;
+    let offset = CHUNK_BYTES as u64 * 2 + 17;
+    thread::scope(|scope| {
+        let write = scope.spawn(|| mounted.write(ino, writer, offset, b"edit"));
+        reading.recv_timeout(Duration::from_secs(10)).unwrap();
+        mounted
+            .setattr(ino, Some(writer), Some(retained), None)
+            .unwrap();
+        assert_eq!(mounted.getattr(ino, Some(writer)).unwrap().size, retained);
+        resume.send(()).unwrap();
+        assert_eq!(write.join().unwrap().unwrap(), 4);
+    });
+    mounted.fsync_file(ino, writer).unwrap();
+
+    let mut expected = original[..CHUNK_BYTES].to_vec();
+    expected.resize(offset as usize, 0);
+    expected.extend_from_slice(b"edit");
+    assert_eq!(mounted.read(ino, writer, 0, u32::MAX).unwrap(), expected);
+    let Entry::File { blob, .. } = &store.latest().unwrap().tree["note"] else {
+        panic!("expected a file");
+    };
+    assert_eq!(&*mounted.workspace.read(blob).unwrap(), expected);
+    assert_eq!(store.published_bytes(2), offset + 4 - retained);
+}
+
+#[test]
+fn append_after_publication_conflict_reuses_stored_chunks() {
+    let store = Arc::new(StoreMemory::default());
+    let alice = project(&store, "alice", Arc::default());
+    let (ino, empty) = create(&alice, ROOT, "large", b"");
+    alice.fsync_file(ino, empty).unwrap();
+    alice.release(ino, empty).unwrap();
+    let bob = project(&store, "bob", Arc::default());
+    let peer = bob.lookup(ROOT, "large".as_ref()).unwrap().ino;
+    let peer_writer = bob.open(peer, OpenFlags(libc::O_RDWR)).unwrap();
+    let writer = alice
+        .open(ino, OpenFlags(libc::O_RDWR | libc::O_APPEND))
+        .unwrap();
+
+    let batch = vec![1; MAX_PENDING_BYTES];
+    alice.write(ino, writer, 0, &batch).unwrap();
+    alice.flush(ino, writer).unwrap();
+    bob.write(peer, peer_writer, 0, b"peer").unwrap();
+    bob.fsync_file(peer, peer_writer).unwrap();
+    alice.fsync_file(ino, writer).unwrap();
+    assert_eq!(store.latest().unwrap().revision, 3);
+    let len = batch.len() as u64;
+    assert_eq!(store.published_bytes(3), len);
+
+    alice.write(ino, writer, 0, b"tail").unwrap();
+    alice.fsync_file(ino, writer).unwrap();
+    assert_eq!(store.published_bytes(4), 4);
+    assert_eq!(read(&alice, ROOT, "large"), b"peer");
+    let head = store.latest().unwrap();
+    let appended = head
+        .tree
+        .values()
+        .find_map(|entry| match entry {
+            Entry::File { blob, .. } if blob.size() == len + 4 => Some(blob),
+            _ => None,
+        })
+        .unwrap();
+    let bytes = alice.workspace.read(appended).unwrap();
+    assert_eq!(&bytes[..batch.len()], batch);
+    assert_eq!(&bytes[batch.len()..], b"tail");
+}
+
+fn cached_read_view(project: &Project, handle: FileHandle) -> Option<Arc<ReadView>> {
+    let file = Arc::clone(&project.state.lock().unwrap().files[&handle]);
+    file.lock().unwrap().cached_read_view().cloned()
+}
+
+#[test]
+fn spec_chunk_007_read_plan() {
+    let store = Arc::new(StoreMemory::default());
+    let mounted = project(&store, "writer", Arc::default());
+    let mut bytes = vec![1; CHUNK_BYTES];
+    bytes.push(2);
+    let (ino, writer) = create(&mounted, ROOT, "note", &bytes);
+    mounted.fsync_file(ino, writer).unwrap();
+    assert!(cached_read_view(&mounted, writer).is_none());
+
+    assert_eq!(
+        mounted
+            .read(ino, writer, CHUNK_BYTES as u64 - 1, 2)
+            .unwrap(),
+        [1, 2]
+    );
+    let first = cached_read_view(&mounted, writer).unwrap();
+    assert_eq!(store.reads.load(Ordering::Relaxed), 2);
+    assert_eq!(
+        mounted.read(ino, writer, CHUNK_BYTES as u64, 32).unwrap(),
+        [2]
+    );
+    let again = cached_read_view(&mounted, writer).unwrap();
+    assert!(Arc::ptr_eq(&first, &again));
+    assert_eq!(store.reads.load(Ordering::Relaxed), 3);
+}
+
+#[test]
+fn spec_chunk_007_changed_file() {
+    let store = Arc::new(StoreMemory::default());
+    let mounted = project(&store, "writer", Arc::default());
+    let (ino, writer) = create(&mounted, ROOT, "note", &vec![1; CHUNK_BYTES + 1]);
+    mounted.fsync_file(ino, writer).unwrap();
+    let (reading, resume) = Gate::pause(&store.reading);
+
+    thread::scope(|scope| {
+        let old_reader = scope.spawn(|| mounted.read(ino, writer, 0, 1));
+        reading.recv_timeout(Duration::from_secs(10)).unwrap();
+        let old = cached_read_view(&mounted, writer).unwrap();
+
+        mounted
+            .write(ino, writer, 0, &vec![2; CHUNK_BYTES])
+            .unwrap();
+        assert!(cached_read_view(&mounted, writer).is_none());
+        assert_eq!(mounted.read(ino, writer, 0, 1).unwrap(), [2]);
+        let edited = cached_read_view(&mounted, writer).unwrap();
+        assert!(!Arc::ptr_eq(&old, &edited));
+
+        resume.send(()).unwrap();
+        assert_eq!(old_reader.join().unwrap().unwrap(), [1]);
+        assert_eq!(mounted.workspace.read_view(&old, 0, 1).unwrap(), [1]);
+    });
+
+    mounted.flush(ino, writer).unwrap();
+    assert!(cached_read_view(&mounted, writer).is_none());
+    let previous_reads = store.reads.load(Ordering::Relaxed);
+    assert_eq!(mounted.read(ino, writer, 0, 1).unwrap(), [2]);
+    let local = cached_read_view(&mounted, writer).unwrap();
+    assert_eq!(store.reads.load(Ordering::Relaxed), previous_reads);
+
+    mounted.sync_workspace().unwrap();
+    assert!(cached_read_view(&mounted, writer).is_none());
+    assert_eq!(mounted.read(ino, writer, 0, 1).unwrap(), [2]);
+    let published = cached_read_view(&mounted, writer).unwrap();
+    assert_eq!(store.reads.load(Ordering::Relaxed), previous_reads + 1);
+    assert!(!Arc::ptr_eq(&local, &published));
+    assert_eq!(mounted.workspace.read_view(&local, 0, 1).unwrap(), [2]);
+    assert_eq!(store.reads.load(Ordering::Relaxed), previous_reads + 1);
 }

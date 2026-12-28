@@ -1,27 +1,29 @@
 use std::io;
 use std::sync::Arc;
 
-use sha2::{Digest, Sha256};
-
 pub use nessa_storage_core::project::*;
 
-pub fn local_blob(data: Vec<u8>) -> Blob {
-    let digest = digest(&data);
-    Blob::Local {
-        data: data.into(),
-        digest,
-    }
-}
+mod content;
+mod workspace;
 
-pub fn digest(data: &[u8]) -> [u8; 32] {
-    Sha256::digest(data).into()
-}
+pub use content::{ReadView, chunks_blob, digest, local_blob, read_range, verify_span};
+pub use workspace::Workspace;
 
 pub trait Store: Send + Sync {
     fn latest(&self) -> io::Result<Snapshot>;
     fn revision(&self, revision: u64) -> io::Result<Option<Snapshot>>;
     fn publish(&self, candidate: &Snapshot) -> io::Result<Publish>;
     fn read(&self, span: Span) -> io::Result<Arc<[u8]>>;
+
+    /// Returns bytes verified against the span's length and digest.
+    ///
+    /// Stores may reuse an earlier verification for immutable cached bytes
+    /// identified by the same span.
+    fn read_verified(&self, span: Span) -> io::Result<Arc<[u8]>> {
+        let data = self.read(span)?;
+        verify_span(span, &data)?;
+        Ok(data)
+    }
 }
 
 pub enum Publish {
@@ -41,6 +43,3 @@ pub trait Journal: Send + Sync {
     fn save(&self, pending: &Pending) -> io::Result<()>;
     fn clear(&self) -> io::Result<()>;
 }
-
-mod workspace;
-pub use workspace::Workspace;

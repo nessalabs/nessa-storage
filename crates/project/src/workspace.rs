@@ -1,15 +1,16 @@
+use std::collections::HashMap;
 use std::io::{self, ErrorKind};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use crate::{
-    Blob, Entry, Journal, MAX_ENTRIES, Pending, ProjectError, Publish, Snapshot, Store, Tree,
-    local_blob, merge, merge_file, validate_author, validate_path, validate_tree,
+    Blob, Entry, Journal, MAX_ENTRIES, Pending, ProjectError, Publish, Snapshot, Span, Store, Tree,
+    local_blob, merge, merge_file, read_range, validate_author, validate_path, validate_tree,
 };
 
 const MAX_PUBLICATION_COLLISIONS: usize = 4;
 
 pub struct Workspace {
-    store: Arc<dyn Store>,
+    pub(super) store: Arc<dyn Store>,
     journal: Arc<dyn Journal>,
     author: String,
     state: Mutex<State>,
@@ -23,12 +24,27 @@ struct PollState {
 
 #[derive(Clone)]
 struct State {
-    base: Arc<Snapshot>,
+    base: Arc<StoredSnapshot>,
+    accepted: Option<Arc<StoredSnapshot>>,
     local: Arc<Tree>,
     attempt: Option<Attempt>,
     generation: u64,
     changed: bool,
     deferred: bool,
+}
+
+struct StoredSnapshot {
+    snapshot: Snapshot,
+    parts: OnceLock<StoredParts>,
+}
+
+impl StoredSnapshot {
+    fn new(snapshot: Snapshot) -> Arc<Self> {
+        Arc::new(Self {
+            snapshot,
+            parts: OnceLock::new(),
+        })
+    }
 }
 
 #[derive(Clone)]
@@ -70,14 +86,28 @@ impl Workspace {
     }
 
     pub fn revision(&self) -> u64 {
-        self.state().base.revision
+        self.state().base.snapshot.revision
     }
 
     pub fn read(&self, blob: &Blob) -> io::Result<Arc<[u8]>> {
-        match blob {
-            Blob::Local { data, .. } => Ok(data.clone()),
-            Blob::Stored(span) => self.store.read(*span),
+        read_range(&*self.store, blob, 0, usize::MAX).map(Arc::from)
+    }
+
+    /// Replace matching local pieces with spans from the committed base or latest publication.
+    pub fn reuse_stored(&self, blob: &Blob, path: &str) -> Option<Blob> {
+        let (base, accepted) = {
+            let state = self.state();
+            (state.base.clone(), state.accepted.clone())
+        };
+        let mut reused = blob.clone();
+        let mut changed = prefer_stored_parts(&mut reused, path, &base.snapshot.tree, &base.parts);
+        if let Some(accepted) = accepted
+            && !Arc::ptr_eq(&base, &accepted)
+        {
+            changed |=
+                prefer_stored_parts(&mut reused, path, &accepted.snapshot.tree, &accepted.parts);
         }
+        changed.then_some(reused)
     }
 
     pub fn reserve_file(&self, path: &str, executable: bool) -> io::Result<()> {
@@ -135,14 +165,17 @@ impl Workspace {
         let mut local = (*state.local).clone();
         let result = change(&mut local)?;
         validate_tree(&local).map_err(invalid_input)?;
+        prefer_stored(&mut local, &state.base.snapshot.tree, &state.base.parts);
         self.update_local(&mut state, local)?;
         Ok(result)
     }
 
     pub fn stage(&self, base: &Tree, desired: &Tree) -> io::Result<Vec<String>> {
         let mut state = self.state();
+        let mut desired = desired.clone();
+        prefer_stored(&mut desired, &state.base.snapshot.tree, &state.base.parts);
         let staged =
-            merge_file(base, desired, &state.local, &self.author).map_err(invalid_input)?;
+            merge_file(base, &desired, &state.local, &self.author).map_err(invalid_input)?;
         self.update_local(&mut state, staged.tree)?;
         Ok(staged.conflicts)
     }
@@ -207,12 +240,11 @@ impl Workspace {
             .unwrap_or_else(|poison| poison.into_inner())
     }
 
-    fn update_local(&self, state: &mut State, mut local: Tree) -> io::Result<()> {
+    fn update_local(&self, state: &mut State, local: Tree) -> io::Result<()> {
         if local == *state.local {
             return self.ensure_state_journaled(state);
         }
-        prefer_stored(&mut local, &state.base.tree);
-        validate_known_revisions(&local, state.base.revision).map_err(invalid_input)?;
+        validate_known_revisions(&local, state.base.snapshot.revision).map_err(invalid_input)?;
         let next = state.with_local(local)?;
         self.replace(state, next)
     }
@@ -228,7 +260,7 @@ impl Workspace {
         next.deferred = false;
         if next.dirty() {
             self.journal.save(&Pending {
-                base: (*next.base).clone(),
+                base: next.base.snapshot.clone(),
                 local: (*next.local).clone(),
                 attempt: next
                     .attempt
@@ -254,7 +286,7 @@ impl Workspace {
         }
         let attempt = Attempt {
             snapshot: Arc::new(Snapshot {
-                revision: next_revision(state.base.revision)?,
+                revision: next_revision(state.base.snapshot.revision)?,
                 author: self.author.clone(),
                 tree: (*state.local).clone(),
             }),
@@ -325,19 +357,22 @@ impl Workspace {
         match resolution {
             Resolution::Collision(head) => self.move_head(&mut state, head),
             Resolution::Committed { snapshot, head } => {
+                let accepted = StoredSnapshot::new(snapshot);
                 let mut local = (*state.local).clone();
-                prefer_stored(&mut local, &snapshot.tree);
-                let (snapshot, conflicts) = match head {
+                let (base, conflicts) = match head {
                     Some(head) => {
-                        let merged = merge(&snapshot.tree, &local, &head.tree, &self.author)
+                        let published = &accepted.snapshot.tree;
+                        prefer_stored(&mut local, published, &accepted.parts);
+                        let merged = merge(published, &local, &head.tree, &self.author)
                             .map_err(invalid_input)?;
                         local = merged.tree;
-                        (head, merged.conflicts)
+                        (StoredSnapshot::new(head), merged.conflicts)
                     }
-                    None => (snapshot, Vec::new()),
+                    None => (accepted.clone(), Vec::new()),
                 };
-                let revision = snapshot.revision;
-                let next = State::rebased(snapshot, local, state.generation);
+                let revision = base.snapshot.revision;
+                let mut next = State::rebased(base, local, state.generation);
+                next.accepted = Some(accepted);
                 self.replace(&mut state, next)?;
                 Ok((revision, conflicts))
             }
@@ -369,13 +404,19 @@ impl Workspace {
     fn move_head(&self, state: &mut State, head: Snapshot) -> io::Result<(u64, Vec<String>)> {
         let revision = head.revision;
         let (local, conflicts) = if state.changed {
-            let merged = merge(&state.base.tree, &state.local, &head.tree, &self.author)
-                .map_err(invalid_input)?;
+            let merged = merge(
+                &state.base.snapshot.tree,
+                &state.local,
+                &head.tree,
+                &self.author,
+            )
+            .map_err(invalid_input)?;
             (merged.tree, merged.conflicts)
         } else {
             (head.tree.clone(), Vec::new())
         };
-        let next = State::rebased(head, local, state.generation);
+        let mut next = State::rebased(StoredSnapshot::new(head), local, state.generation);
+        next.accepted = state.accepted.clone();
         self.replace(state, next)?;
         Ok((revision, conflicts))
     }
@@ -384,23 +425,24 @@ impl Workspace {
 impl State {
     fn clean(base: Snapshot) -> Self {
         let local = base.tree.clone();
-        Self::rebased(base, local, 0)
+        Self::rebased(StoredSnapshot::new(base), local, 0)
     }
 
     fn recover(pending: Pending) -> io::Result<Self> {
         let base = remote_snapshot(pending.base)?;
         validate_tree(&pending.local).map_err(invalid_data)?;
         validate_known_revisions(&pending.local, base.revision).map_err(invalid_data)?;
-        let mut state = Self::rebased(base, pending.local, 0);
+        let mut state = Self::rebased(StoredSnapshot::new(base), pending.local, 0);
         if let Some(snapshot) = pending.attempt {
-            if snapshot.revision != next_revision(state.base.revision)? {
+            if snapshot.revision != next_revision(state.base.snapshot.revision)? {
                 return Err(invalid_data(
                     "pending attempt is not the next project revision",
                 ));
             }
             validate_author(&snapshot.author).map_err(invalid_data)?;
             validate_tree(&snapshot.tree).map_err(invalid_data)?;
-            validate_known_revisions(&snapshot.tree, state.base.revision).map_err(invalid_data)?;
+            validate_known_revisions(&snapshot.tree, state.base.snapshot.revision)
+                .map_err(invalid_data)?;
             state.generation = u64::from(snapshot.tree != *state.local);
             state.attempt = Some(Attempt {
                 snapshot: Arc::new(snapshot),
@@ -410,11 +452,12 @@ impl State {
         Ok(state)
     }
 
-    fn rebased(base: Snapshot, mut local: Tree, generation: u64) -> Self {
-        prefer_stored(&mut local, &base.tree);
+    fn rebased(base: Arc<StoredSnapshot>, mut local: Tree, generation: u64) -> Self {
+        prefer_stored(&mut local, &base.snapshot.tree, &base.parts);
         Self {
-            changed: local != base.tree,
-            base: Arc::new(base),
+            changed: local != base.snapshot.tree,
+            base,
+            accepted: None,
             local: Arc::new(local),
             attempt: None,
             generation,
@@ -424,7 +467,7 @@ impl State {
 
     fn with_local(&self, local: Tree) -> io::Result<Self> {
         Ok(Self {
-            changed: local != self.base.tree,
+            changed: local != self.base.snapshot.tree,
             local: Arc::new(local),
             generation: self
                 .generation
@@ -449,11 +492,12 @@ fn remote_snapshot(snapshot: Snapshot) -> io::Result<Snapshot> {
     validate_author(&snapshot.author).map_err(invalid_data)?;
     validate_tree(&snapshot.tree).map_err(invalid_data)?;
     for entry in snapshot.tree.values() {
-        if let Entry::File { blob, .. } = entry {
-            match blob {
-                Blob::Stored(span) if (1..=snapshot.revision).contains(&span.revision) => {}
-                _ => return Err(invalid_data("invalid stored file in project snapshot")),
-            }
+        if let Entry::File { blob, .. } = entry
+            && blob.parts().iter().any(
+                |part| !matches!(part, Blob::Stored(span) if span.revision <= snapshot.revision),
+            )
+        {
+            return Err(invalid_data("invalid stored file in project snapshot"));
         }
     }
     Ok(snapshot)
@@ -461,11 +505,11 @@ fn remote_snapshot(snapshot: Snapshot) -> io::Result<Snapshot> {
 
 fn validate_known_revisions(tree: &Tree, revision: u64) -> Result<(), ProjectError> {
     for (path, entry) in tree {
-        if let Entry::File {
-            blob: Blob::Stored(span),
-            ..
-        } = entry
-            && span.revision > revision
+        if let Entry::File { blob, .. } = entry
+            && blob
+                .parts()
+                .iter()
+                .any(|part| matches!(part, Blob::Stored(span) if span.revision > revision))
         {
             return Err(ProjectError::InvalidSpan(path.clone()));
         }
@@ -501,20 +545,83 @@ fn resolve(candidate: &Snapshot, observed: Snapshot, head: Option<Snapshot>) -> 
     }
 }
 
-fn prefer_stored(local: &mut Tree, remote: &Tree) {
+type StoredParts = HashMap<(usize, u64, [u8; 32]), Span>;
+
+fn prefer_stored(local: &mut Tree, remote: &Tree, indexed: &OnceLock<StoredParts>) {
     for (path, entry) in local {
-        if let Entry::File {
-            blob: blob @ Blob::Local { .. },
-            ..
-        } = entry
-            && let Some(Entry::File {
-                blob: stored @ Blob::Stored(_),
-                ..
-            }) = remote.get(path)
-            && *blob == *stored
-        {
-            *blob = stored.clone();
+        if let Entry::File { blob, .. } = entry {
+            prefer_stored_parts(blob, path, remote, indexed);
         }
+    }
+}
+
+fn prefer_stored_parts(
+    blob: &mut Blob,
+    path: &str,
+    remote: &Tree,
+    indexed: &OnceLock<StoredParts>,
+) -> bool {
+    let mut same_path = None;
+    reuse_parts(blob, |index, part| {
+        let parts = *same_path.get_or_insert_with(|| match remote.get(path) {
+            Some(Entry::File { blob, .. }) => blob.parts(),
+            _ => &[],
+        });
+        matching_span(parts, index, part).or_else(|| {
+            indexed
+                .get_or_init(|| index_stored(remote))
+                .get(&(index, part.size(), part.digest()))
+                .copied()
+        })
+    })
+}
+
+fn index_stored(remote: &Tree) -> StoredParts {
+    let mut indexed = HashMap::new();
+    for entry in remote.values() {
+        if let Entry::File { blob, .. } = entry {
+            for (index, part) in blob.parts().iter().enumerate() {
+                if let Blob::Stored(span) = part {
+                    indexed
+                        .entry((index, span.size, span.digest))
+                        .or_insert(*span);
+                }
+            }
+        }
+    }
+    indexed
+}
+
+fn matching_span(parts: &[Blob], index: usize, local: &Blob) -> Option<Span> {
+    match parts.get(index) {
+        Some(remote @ Blob::Stored(span)) if remote == local => Some(*span),
+        _ => None,
+    }
+}
+
+fn reuse_parts(blob: &mut Blob, mut stored: impl FnMut(usize, &Blob) -> Option<Span>) -> bool {
+    match blob {
+        Blob::Chunks { parts, .. } => {
+            let mut changed = false;
+            for index in 0..parts.len() {
+                let part = &parts[index];
+                if matches!(part, Blob::Local { .. })
+                    && let Some(span) = stored(index, part)
+                {
+                    Arc::make_mut(parts)[index] = Blob::Stored(span);
+                    changed = true;
+                }
+            }
+            changed
+        }
+        Blob::Local { .. } => {
+            let Some(span) = stored(0, blob) else {
+                return false;
+            };
+            *blob = Blob::Stored(span);
+            true
+        }
+        Blob::Stored(_) => false,
     }
 }
 

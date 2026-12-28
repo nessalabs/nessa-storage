@@ -10,7 +10,7 @@ use fuser::{
 };
 use nessa_storage_project::{Entry, MAX_ENTRIES, MAX_FILE_BYTES, local_blob};
 
-use super::{BLOCK_SIZE, Project, sync_workspace};
+use super::{BLOCK_SIZE, Project};
 
 const TTL: Duration = Duration::ZERO;
 
@@ -209,8 +209,7 @@ impl Filesystem for Project {
     ) {
         let result = self.write(ino, handle, offset, data).and_then(|size| {
             if flags.0 & (libc::O_SYNC | libc::O_DSYNC) != 0 {
-                self.flush(ino, handle)?;
-                sync_workspace(&self.workspace)?;
+                self.fsync_file(ino, handle)?;
             }
             Ok(size)
         });
@@ -292,10 +291,7 @@ impl Filesystem for Project {
 
     fn fsyncdir(&self, _: &Request, ino: INodeNo, handle: FileHandle, _: bool, reply: ReplyEmpty) {
         let directory = self.state.lock().unwrap().directory(ino, handle);
-        empty(
-            reply,
-            directory.and_then(|_| sync_workspace(&self.workspace)),
-        );
+        empty(reply, directory.and_then(|_| self.sync_workspace()));
     }
 
     fn statfs(&self, _: &Request, _: INodeNo, reply: ReplyStatfs) {
@@ -332,7 +328,7 @@ impl Filesystem for Project {
 impl Project {
     pub(super) fn fsync_file(&self, ino: INodeNo, handle: FileHandle) -> io::Result<()> {
         self.flush(ino, handle)?;
-        sync_workspace(&self.workspace)
+        self.sync_workspace()
     }
 }
 

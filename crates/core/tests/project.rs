@@ -1,8 +1,9 @@
 use std::sync::Arc;
 
 use nessa_storage_core::project::{
-    Blob, Entry, MAX_ENTRIES, MAX_FILE_BYTES, MAX_PATH_BYTES, MAX_PENDING_BYTES, ProjectError,
-    Span, Tree, merge, merge_file, validate_author, validate_path, validate_tree,
+    Blob, CHUNK_BYTES, Entry, MAX_CHUNKS, MAX_ENTRIES, MAX_FILE_BYTES, MAX_PATH_BYTES,
+    MAX_PENDING_BYTES, MAX_WHOLE_BYTES, ProjectError, Span, Tree, merge, merge_file,
+    validate_author, validate_blob, validate_path, validate_tree,
 };
 
 fn stored(byte: u8) -> Entry {
@@ -130,7 +131,7 @@ fn spec_project_001_bounds() {
 
     let file = Entry::File {
         blob: Blob::Local {
-            data: Arc::from(vec![1; MAX_FILE_BYTES]),
+            data: Arc::from(vec![1; MAX_WHOLE_BYTES]),
             digest: [1; 32],
         },
         executable: false,
@@ -144,7 +145,7 @@ fn spec_project_001_bounds() {
         blob: Blob::Stored(Span {
             revision: 1,
             offset: 0,
-            size: MAX_FILE_BYTES as u64 + 1,
+            size: MAX_WHOLE_BYTES as u64 + 1,
             digest: [1; 32],
         }),
         executable: false,
@@ -347,4 +348,177 @@ fn recovery_keeps_structural_errors_for_multiple_changes() {
         let result = merge_file(&base, &ours, &theirs, "bob");
         assert!(matches!(result, Err(ProjectError::StructuralConflict(_))));
     }
+}
+
+fn stored_part(byte: u8, size: usize) -> Blob {
+    Blob::Stored(Span {
+        revision: 1,
+        offset: 0,
+        size: size as u64,
+        digest: [byte; 32],
+    })
+}
+
+fn chunked(parts: impl Into<Arc<[Blob]>>, size: usize) -> Blob {
+    Blob::Chunks {
+        parts: parts.into(),
+        size: size as u64,
+        digest: [0; 32],
+    }
+}
+
+fn file(blob: Blob) -> Entry {
+    Entry::File {
+        blob,
+        executable: false,
+    }
+}
+
+#[test]
+fn spec_chunk_001_layout() {
+    let full = stored_part(1, CHUNK_BYTES);
+    let tail = stored_part(2, 3);
+    let blob = chunked([full.clone(), tail.clone()], CHUNK_BYTES + 3);
+    validate_blob(&blob).unwrap();
+    assert_eq!(blob.parts(), [full.clone(), tail.clone()]);
+    assert_eq!(blob.size(), CHUNK_BYTES as u64 + 3);
+    assert_eq!(blob.digest(), [0; 32]);
+    assert_eq!(full.parts(), std::slice::from_ref(&full));
+    validate_blob(&stored_part(0, 0)).unwrap();
+
+    let moved = Blob::Stored(Span {
+        revision: 2,
+        offset: 1,
+        size: CHUNK_BYTES as u64,
+        digest: [1; 32],
+    });
+    assert_eq!(blob, chunked([moved, tail], CHUNK_BYTES + 3));
+    let base = tree([(
+        "file",
+        file(chunked(
+            [full.clone(), stored_part(1, CHUNK_BYTES)],
+            CHUNK_BYTES * 2,
+        )),
+    )]);
+    let ours = tree([(
+        "file",
+        file(chunked(
+            [stored_part(2, CHUNK_BYTES), full.clone()],
+            CHUNK_BYTES * 2,
+        )),
+    )]);
+    let theirs = tree([(
+        "file",
+        file(chunked(
+            [full, stored_part(2, CHUNK_BYTES)],
+            CHUNK_BYTES * 2,
+        )),
+    )]);
+    let merged = merge(&base, &ours, &theirs, "writer").unwrap();
+    assert_eq!(merged.conflicts, ["file.conflict-writer"]);
+    assert_eq!(merged.tree["file"], theirs["file"]);
+    assert_eq!(merged.tree["file.conflict-writer"], ours["file"]);
+}
+
+#[test]
+fn spec_chunk_001_invalid_layout() {
+    let full = stored_part(1, CHUNK_BYTES);
+    let short = stored_part(2, 1);
+    let nested = chunked([full.clone(), short.clone()], CHUNK_BYTES);
+    for malformed in [
+        chunked([], 0),
+        chunked([full.clone()], CHUNK_BYTES),
+        chunked([short.clone(), full.clone()], CHUNK_BYTES + 1),
+        chunked([full.clone(), stored_part(2, 0)], CHUNK_BYTES),
+        chunked(
+            [full.clone(), stored_part(2, CHUNK_BYTES + 1)],
+            CHUNK_BYTES * 2 + 1,
+        ),
+        chunked([full.clone(), short.clone()], CHUNK_BYTES + 2),
+        chunked([nested, short.clone()], CHUNK_BYTES + 1),
+    ] {
+        assert!(matches!(
+            validate_blob(&malformed),
+            Err(ProjectError::InvalidLayout(_))
+        ));
+        assert_eq!(
+            validate_tree(&tree([("file", file(malformed))])),
+            Err(ProjectError::InvalidLayout("file".into()))
+        );
+    }
+
+    for span in [
+        Span {
+            revision: 0,
+            offset: 0,
+            size: 1,
+            digest: [2; 32],
+        },
+        Span {
+            revision: 1,
+            offset: u64::MAX,
+            size: 1,
+            digest: [2; 32],
+        },
+        Span {
+            revision: 1,
+            offset: MAX_PENDING_BYTES as u64,
+            size: 1,
+            digest: [2; 32],
+        },
+    ] {
+        let malformed = chunked([full.clone(), Blob::Stored(span)], CHUNK_BYTES + 1);
+        assert!(matches!(
+            validate_blob(&malformed),
+            Err(ProjectError::InvalidSpan(_))
+        ));
+    }
+
+    for malformed in [
+        chunked([full.clone(), short], MAX_FILE_BYTES + 1),
+        chunked(vec![full; MAX_FILE_BYTES / CHUNK_BYTES + 1], MAX_FILE_BYTES),
+    ] {
+        assert!(matches!(
+            validate_blob(&malformed),
+            Err(ProjectError::FileTooLarge(_))
+        ));
+    }
+}
+
+#[test]
+fn spec_chunk_001_budget() {
+    let full = stored_part(1, CHUNK_BYTES);
+    let maximum_file = file(chunked(
+        vec![full.clone(); MAX_FILE_BYTES / CHUNK_BYTES],
+        MAX_FILE_BYTES,
+    ));
+    let mut stored: Tree = (0..MAX_CHUNKS / (MAX_FILE_BYTES / CHUNK_BYTES))
+        .map(|number| (number.to_string(), maximum_file.clone()))
+        .collect();
+    validate_tree(&stored).unwrap();
+    stored.insert("whole".into(), file(stored_part(1, MAX_WHOLE_BYTES)));
+    validate_tree(&stored).unwrap();
+    stored.insert(
+        "extra".into(),
+        file(chunked([full.clone(), full.clone()], CHUNK_BYTES * 2)),
+    );
+    assert_eq!(validate_tree(&stored), Err(ProjectError::TooManyChunks));
+
+    let local_part = Blob::Local {
+        data: Arc::from(vec![1; CHUNK_BYTES]),
+        digest: [1; 32],
+    };
+    let mut parts = vec![local_part.clone(); MAX_PENDING_BYTES / CHUNK_BYTES];
+    parts.push(local_part);
+    assert_eq!(
+        validate_blob(&chunked(parts.clone(), MAX_PENDING_BYTES + CHUNK_BYTES)),
+        Err(ProjectError::PendingTooLarge)
+    );
+    *parts.last_mut().unwrap() = full;
+    let mixed = chunked(parts, MAX_PENDING_BYTES + CHUNK_BYTES);
+    validate_blob(&mixed).unwrap();
+    let mut pending = tree([("file", file(mixed))]);
+    validate_tree(&pending).unwrap();
+    pending.insert("extra".into(), local(1));
+    assert_eq!(validate_tree(&pending), Err(ProjectError::PendingTooLarge));
 }

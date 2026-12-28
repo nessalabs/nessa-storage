@@ -1,6 +1,7 @@
 import json
 import math
 import os
+import random
 import subprocess
 import sys
 import time
@@ -118,6 +119,46 @@ def check_final_tree(root):
     }, root
 
 
+def exercise_chunk_conflict(alice, bob, binary, uri):
+    filename = "chunk-edits.bin"
+    conflict = f"{filename}.conflict-bob"
+    chunk_size = 64 * 1024
+    seed = random.Random(0).randbytes(3 * chunk_size + 37)
+    alice_offset = chunk_size - 3
+    alice_patch = b"alice\x00\xff"
+    bob_offset = 2 * chunk_size + 17
+    bob_patch = b"bob\xff\x00"
+    alice_bytes = seed[:alice_offset] + alice_patch + seed[alice_offset + len(alice_patch):]
+    bob_bytes = seed[:bob_offset] + bob_patch + seed[bob_offset + len(bob_patch):]
+
+    with (alice / filename).open("wb", buffering=0) as writer:
+        assert writer.write(seed) == len(seed)
+        os.fsync(writer.fileno())
+    [base] = json.loads(run_cli(binary, "log", uri, "--limit", "1"))
+    expect_bytes(bob, filename, seed)
+
+    with (bob / filename).open("r+b", buffering=0) as bob_writer:
+        with (alice / filename).open("r+b", buffering=0) as alice_writer:
+            assert bob_writer.read() == alice_writer.read() == seed
+            assert os.pwrite(alice_writer.fileno(), alice_patch, alice_offset) == len(alice_patch)
+            os.fsync(alice_writer.fileno())
+            [alice_save] = json.loads(run_cli(binary, "log", uri, "--limit", "1"))
+            expect_bytes(bob, filename, alice_bytes)
+        assert os.pwrite(bob_writer.fileno(), bob_patch, bob_offset) == len(bob_patch)
+        os.fsync(bob_writer.fileno())
+        for root in (alice, bob):
+            expect_bytes(root, filename, alice_bytes)
+            expect_bytes(root, conflict, bob_bytes)
+
+    assert run_cli(binary, "cat", uri, filename, "--revision", str(base["revision"])) == seed
+    assert run_cli(binary, "cat", uri, filename, "--revision", str(alice_save["revision"])) == alice_bytes
+
+    for relative_path in (filename, conflict):
+        (alice / relative_path).unlink()
+        expect_absent(bob, relative_path)
+    print("Both mounts preserved divergent byte ranges and CLI history returned both revisions.", flush=True)
+
+
 def exercise(work, binary, uri):
     alice, bob = work / "alice", work / "bob"
     assert json.loads(run_cli(binary, "log", uri)) == []
@@ -172,6 +213,7 @@ def exercise(work, binary, uri):
     (bob / EMPTY).rmdir()
     expect_absent(alice, BOB_CARD)
     expect_absent(alice, EMPTY)
+    exercise_chunk_conflict(alice, bob, binary, uri)
     measure(work, alice, bob)
 
 

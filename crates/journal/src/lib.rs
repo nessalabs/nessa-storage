@@ -1,25 +1,30 @@
 use std::fs::{self, DirBuilder, File, Metadata, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 use nessa_storage_project::{Journal, Pending};
-use nessa_storage_records::{MAX_JOURNAL_BYTES, decode_pending, encode_pending};
+use nessa_storage_records::{encode_delta, encode_pending};
+
+mod log;
+use log::Log;
 
 struct Record {
     file: File,
     metadata: Metadata,
+    pending: Pending,
+    log: Option<Log>,
 }
 
 enum State {
-    Ready(Option<Record>),
+    Ready(Option<Box<Record>>),
     RecoveryRequired,
 }
 
 impl State {
-    fn record(&mut self) -> io::Result<&mut Option<Record>> {
+    fn record(&mut self) -> io::Result<&mut Option<Box<Record>>> {
         match self {
             Self::Ready(record) => Ok(record),
             Self::RecoveryRequired => Err(io::Error::other(
@@ -40,7 +45,7 @@ pub struct FileJournal {
 
 impl FileJournal {
     pub fn open(path: &Path, identity: &str) -> io::Result<Self> {
-        Self::open_with_exclusion(path, identity, None)
+        Self::open_with_sync(path, identity, None, File::sync_all, File::sync_all)
     }
 
     pub fn open_outside(
@@ -49,13 +54,21 @@ impl FileJournal {
         excluded_directory: &Path,
     ) -> io::Result<Self> {
         let excluded_directory = excluded_directory.canonicalize()?;
-        Self::open_with_exclusion(path, identity, Some(&excluded_directory))
+        Self::open_with_sync(
+            path,
+            identity,
+            Some(&excluded_directory),
+            File::sync_all,
+            File::sync_all,
+        )
     }
 
-    fn open_with_exclusion(
+    fn open_with_sync(
         path: &Path,
         identity: &str,
         excluded_directory: Option<&Path>,
+        sync_file: impl FnOnce(&File) -> io::Result<()>,
+        sync_parent: impl FnOnce(&File) -> io::Result<()>,
     ) -> io::Result<Self> {
         let encoded = path.as_os_str().as_encoded_bytes();
         let name = path
@@ -104,18 +117,49 @@ impl FileJournal {
         }
         lock.try_lock().map_err(io::Error::from)?;
 
-        let mut current = existing_file(&path, metadata.uid())?;
-        if let Some(record) = &mut current {
-            read_pending(&mut record.file, identity)?;
-        }
-        Ok(Self {
+        let (current, complete_bytes) = match existing_file(&path, metadata.uid())? {
+            Some((mut file, metadata)) => {
+                let replay = log::replay(&mut file, metadata.len(), identity)?;
+                let record = Record {
+                    file,
+                    metadata,
+                    pending: replay.pending,
+                    log: replay.log,
+                };
+                (Some(Box::new(record)), replay.complete_bytes)
+            }
+            None => (None, 0),
+        };
+        let journal = Self {
             path,
             parent,
             identity: identity.to_owned(),
             current: Mutex::new(State::Ready(current)),
             lock_path,
             lock,
-        })
+        };
+        journal.finish_replay(complete_bytes, sync_file, sync_parent)?;
+        Ok(journal)
+    }
+
+    fn finish_replay(
+        &self,
+        complete_bytes: u64,
+        sync_file: impl FnOnce(&File) -> io::Result<()>,
+        sync_parent: impl FnOnce(&File) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let mut current = self.current()?;
+        let record = current.record()?;
+        self.verify(record.as_deref())?;
+        if let Some(record) = record.as_mut() {
+            if record.metadata.len() > complete_bytes {
+                record.file.set_len(complete_bytes)?;
+                record.metadata = record.file.metadata()?;
+            }
+            sync_file(&record.file)?;
+        }
+        self.verify(record.as_deref())?;
+        sync_parent(&self.parent)
     }
 
     fn current(&self) -> io::Result<MutexGuard<'_, State>> {
@@ -156,30 +200,61 @@ impl FileJournal {
     fn save_with_sync(
         &self,
         pending: &Pending,
+        sync_append: impl FnOnce(&File) -> io::Result<()>,
         sync_parent: impl FnOnce(&File) -> io::Result<()>,
     ) -> io::Result<()> {
         let mut current = self.current()?;
         let record = current.record()?;
-        self.verify(record.as_ref())?;
+        self.verify(record.as_deref())?;
+        if let Some(record) = record.as_mut()
+            && let Some(log) = record.log.filter(|log| log.can_append())
+        {
+            match encode_delta(&self.identity, &record.pending, pending) {
+                Ok(delta) if log.fits(delta.len()) => {
+                    self.verify(Some(record))?;
+                    let result = (|| {
+                        let appended = log.append(&mut record.file, &delta)?;
+                        sync_append(&record.file)?;
+                        record.metadata = record.file.metadata()?;
+                        self.verify(Some(record))?;
+                        record.pending = pending.clone();
+                        record.log = Some(appended);
+                        Ok(())
+                    })();
+                    if result.is_err() {
+                        *current = State::RecoveryRequired;
+                    }
+                    return result;
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::FileTooLarge => {}
+                Err(error) => return Err(error),
+            }
+        }
         let contents = encode_pending(&self.identity, pending)?;
         let directory = self.path.parent().expect("journal has a parent directory");
         let (mut file, mut temp) = Temporary::create(directory, &self.path)?;
-        file.write_all(&contents)?;
+        let log = Log::checkpoint(&mut file, &contents)?;
         file.sync_all()?;
-        self.verify(record.as_ref())?;
+        self.verify(record.as_deref())?;
         fs::rename(&temp.path, &self.path)?;
         temp.renamed = true;
         *current = State::RecoveryRequired;
         let metadata = file.metadata()?;
         sync_parent(&self.parent)?;
-        *current = State::Ready(Some(Record { file, metadata }));
+        *current = State::Ready(Some(Box::new(Record {
+            file,
+            metadata,
+            pending: pending.clone(),
+            log: Some(log),
+        })));
         Ok(())
     }
 
     fn clear_with_sync(&self, sync_parent: impl FnOnce(&File) -> io::Result<()>) -> io::Result<()> {
         let mut current = self.current()?;
         let record = current.record()?;
-        self.verify(record.as_ref())?;
+        self.verify(record.as_deref())?;
         if record.is_none() {
             return sync_parent(&self.parent);
         }
@@ -195,15 +270,12 @@ impl Journal for FileJournal {
     fn load(&self) -> io::Result<Option<Pending>> {
         let mut current = self.current()?;
         let record = current.record()?;
-        self.verify(record.as_ref())?;
-        record
-            .as_mut()
-            .map(|record| read_pending(&mut record.file, &self.identity))
-            .transpose()
+        self.verify(record.as_deref())?;
+        Ok(record.as_ref().map(|record| record.pending.clone()))
     }
 
     fn save(&self, pending: &Pending) -> io::Result<()> {
-        self.save_with_sync(pending, File::sync_all)
+        self.save_with_sync(pending, File::sync_data, File::sync_all)
     }
 
     fn clear(&self) -> io::Result<()> {
@@ -260,7 +332,7 @@ impl Drop for Temporary {
     }
 }
 
-fn existing_file(path: &Path, owner: u32) -> io::Result<Option<Record>> {
+fn existing_file(path: &Path, owner: u32) -> io::Result<Option<(File, Metadata)>> {
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -271,27 +343,12 @@ fn existing_file(path: &Path, owner: u32) -> io::Result<Option<Record>> {
             "journal must be a private regular file with one link",
         ));
     }
-    let file = File::open(path)?;
+    let file = OpenOptions::new().read(true).write(true).open(path)?;
     let opened = file.metadata()?;
     if !same_record(&metadata, &opened) || !safe_record(&opened, owner) {
         return Err(invalid("journal changed while opening"));
     }
-    Ok(Some(Record {
-        file,
-        metadata: opened,
-    }))
-}
-
-fn read_pending(file: &mut File, identity: &str) -> io::Result<Pending> {
-    let size = file.metadata()?.len();
-    if size > MAX_JOURNAL_BYTES as u64 {
-        return Err(invalid("journal exceeds the size limit"));
-    }
-    file.seek(SeekFrom::Start(0))?;
-    let mut contents = Vec::with_capacity(size as usize);
-    file.take(MAX_JOURNAL_BYTES as u64 + 1)
-        .read_to_end(&mut contents)?;
-    decode_pending(identity, &contents)
+    Ok(Some((file, opened)))
 }
 
 fn private(metadata: &Metadata, owner: u32) -> bool {

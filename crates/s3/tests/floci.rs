@@ -3,9 +3,11 @@ use std::{
     io::ErrorKind,
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     process,
-    sync::Barrier,
+    sync::{
+        Barrier,
+        atomic::{AtomicUsize, Ordering},
+    },
     thread,
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 use aws_sdk_s3::{
@@ -14,9 +16,12 @@ use aws_sdk_s3::{
     primitives::ByteStream,
     types::{Delete, ObjectIdentifier},
 };
-use nessa_storage_project::{Blob, Entry, Publish, Snapshot, Span, Store, Tree, local_blob};
+use nessa_storage_project::{
+    Blob, CHUNK_BYTES, Entry, Publish, Snapshot, Span, Store, Tree, chunks_blob, local_blob,
+    read_range,
+};
 use nessa_storage_reader::RangeSource;
-use nessa_storage_records::encode;
+use nessa_storage_records::{decode, encode, index_size};
 use nessa_storage_s3::{S3Object, S3Project, S3Settings};
 use tokio::runtime::Runtime;
 
@@ -43,11 +48,7 @@ fn reads_only_the_requested_range_and_rejects_changed_objects() {
             .build(),
     );
 
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let bucket = format!("nessa-storage-test-{}-{now}", process::id());
+    let bucket = fixture_bucket();
     let key = "nested/a +%#? café.bin";
     let location = format!("s3://{bucket}/{key}").parse().unwrap();
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -104,6 +105,12 @@ fn reads_only_the_requested_range_and_rejects_changed_objects() {
     }
     delete_object.unwrap();
     delete_bucket.unwrap();
+}
+
+fn fixture_bucket() -> String {
+    static NEXT_BUCKET: AtomicUsize = AtomicUsize::new(0);
+    let sequence = NEXT_BUCKET.fetch_add(1, Ordering::Relaxed);
+    format!("nessa-storage-test-{}-{sequence}", process::id())
 }
 
 fn isolated_endpoint() -> String {
@@ -310,9 +317,119 @@ fn project_discovers_latest_beyond_one_listing_page() {
     });
 }
 
+#[test]
+#[ignore = "run with scripts/floci.sh test"]
+fn project_uploads_one_changed_chunk_and_keeps_historical_contents() {
+    project_fixture(|runtime, sdk, bucket, settings| {
+        let location = format!("s3://{bucket}/nested/project").parse().unwrap();
+        let writer = S3Project::open(&location, settings).unwrap();
+        let reader = S3Project::open(&location, settings).unwrap();
+        let pieces = 32;
+        let original = (0..pieces)
+            .flat_map(|piece| std::iter::repeat_n(piece as u8, CHUNK_BYTES))
+            .collect::<Vec<_>>();
+        let blob = chunks_blob(
+            original
+                .as_chunks::<CHUNK_BYTES>()
+                .0
+                .iter()
+                .map(|piece| local_blob(piece.to_vec()))
+                .collect(),
+        )
+        .unwrap();
+        let initial = Snapshot {
+            revision: 1,
+            author: "alice".into(),
+            tree: Tree::from([("data.bin".into(), file_blob(blob))]),
+        };
+        let Publish::Created(_) = writer.publish(&initial).unwrap() else {
+            panic!("expected first publication");
+        };
+
+        let previous = writer.revision(1).unwrap().unwrap();
+        let old_file = revision_file(&previous);
+        let mut parts = old_file.parts().to_vec();
+        let changed = 9;
+        let start = changed * CHUNK_BYTES;
+        let mut piece = read_range(&writer, old_file, start as u64, CHUNK_BYTES).unwrap();
+        piece[4096..8192].fill(249);
+        parts[changed] = local_blob(piece.clone());
+        let candidate = Snapshot {
+            revision: 2,
+            author: "bob".into(),
+            tree: Tree::from([("data.bin".into(), file_blob(chunks_blob(parts).unwrap()))]),
+        };
+        let Publish::Created(_) = writer.publish(&candidate).unwrap() else {
+            panic!("expected second publication");
+        };
+
+        let key = project_key(2);
+        let (length, record) = runtime.block_on(async {
+            let head = sdk
+                .head_object()
+                .bucket(bucket)
+                .key(&key)
+                .send()
+                .await
+                .unwrap();
+            let get = sdk
+                .get_object()
+                .bucket(bucket)
+                .key(&key)
+                .send()
+                .await
+                .unwrap();
+            let body = get.body.collect().await.unwrap().into_bytes();
+            (head.content_length().unwrap() as usize, body)
+        });
+        assert_eq!(length, record.len());
+        assert_eq!(length - index_size(&record).unwrap(), CHUNK_BYTES);
+        assert_eq!(&record[..CHUNK_BYTES], piece);
+        let current = reader.latest().unwrap();
+        assert_eq!(current, decode(&record, length as u64, 2).unwrap());
+        let new_file = revision_file(&current);
+        assert_eq!(new_file.parts().len(), pieces);
+        for (index, (before, after)) in old_file.parts().iter().zip(new_file.parts()).enumerate() {
+            let (Blob::Stored(before), Blob::Stored(after)) = (before, after) else {
+                panic!("expected immutable spans");
+            };
+            if index == changed {
+                assert_eq!(after.revision, 2);
+                assert_eq!(after.offset, 0);
+                assert_eq!(after.size, CHUNK_BYTES as u64);
+            } else {
+                assert_eq!(after, before);
+            }
+        }
+
+        let historical = reader.revision(1).unwrap().unwrap();
+        assert_eq!(
+            read_range(&reader, revision_file(&historical), 0, original.len()).unwrap(),
+            original
+        );
+        let mut expected = original;
+        expected[start..start + CHUNK_BYTES].copy_from_slice(&piece);
+        assert_eq!(
+            read_range(&reader, new_file, 0, expected.len()).unwrap(),
+            expected
+        );
+    });
+}
+
+fn revision_file(snapshot: &Snapshot) -> &Blob {
+    let Entry::File { blob, .. } = &snapshot.tree["data.bin"] else {
+        panic!("expected file");
+    };
+    blob
+}
+
 fn file(bytes: Vec<u8>) -> Entry {
+    file_blob(local_blob(bytes))
+}
+
+fn file_blob(blob: Blob) -> Entry {
     Entry::File {
-        blob: local_blob(bytes),
+        blob,
         executable: false,
     }
 }
@@ -352,11 +469,7 @@ fn project_fixture(run: impl FnOnce(&Runtime, &Client, &str, &S3Settings)) {
         .enable_all()
         .build()
         .unwrap();
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let bucket = format!("nessa-project-test-{}-{now}", process::id());
+    let bucket = fixture_bucket();
     runtime
         .block_on(sdk.create_bucket().bucket(&bucket).send())
         .unwrap();

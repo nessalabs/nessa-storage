@@ -48,7 +48,9 @@ If both writers open the same version of `src/main.rs` and save different bytes,
 
 Add `--revision N` to `project cat` to read a file from a revision shown by the log. A revision can batch several saves. A file must exist at the selected revision.
 
-Projects support directories and regular files up to **16 MiB per file**, **32 MiB of pending file payload** and **16,384 entries**. Use them for small trees. File reads can fetch an entire project file. Keep large originals on the streaming mount below. See [project semantics and measurements](docs/design.md#shared-workspaces) for failure cases and limits.
+Files larger than 64 KiB use **64 KiB chunks**. After conversion, an isolated edit within one chunk publishes that chunk and the project index. The local journal appends changes between checkpoints. Earlier single-span projects remain readable. The first partial edit of a large legacy file can read and republish the entire file. Upgrade all clients together. Older versions cannot read chunked revisions or the new recovery log.
+
+The limits are **256 MiB per file**, **32 MiB of pending payload per tree**, **65,536 pieces across chunked files** and **16,384 entries**. To write more than 32 MiB, publish smaller batches with `fsync` before continuing. An ordinary copy that writes more than the pending budget before syncing can fail. Keep large media originals on the streaming mount below. See [project semantics and measurements](docs/design.md#shared-workspaces) for recovery and performance details.
 
 ## Stream a single object
 
@@ -103,6 +105,7 @@ just test unit
 | `just test plan` | Inspect the feature rules |
 | `just test spec` | Run Nextest and verify fresh evidence at a clean Git revision, including a missing-scenario negative control |
 | `just test ci` | Check architecture, formatting, Clippy, spec evidence and doctests |
+| `just bench projects` | Compare release-mode FUSE with native disk using the same 8 MiB file and 4 KiB edits on Linux with Floci |
 | `just test projects` | Run the two-writer FUSE test with isolated Floci |
 | `just test integration` | Run kernel, S3, media and project tests |
 | `just test all` | Combine the Rust CI and Linux integration checks |
@@ -111,4 +114,4 @@ just test unit
 
 Use `just up` for interactive experiments with Docker Engine 28 or newer. Earlier versions have a [localhost publishing limitation](https://docs.docker.com/engine/network/port-publishing/). Its storage is temporary and `just down` discards its contents. For that emulator only, use a dedicated shell with `AWS_ENDPOINT_URL=http://127.0.0.1:4566`, `AWS_ACCESS_KEY_ID=test`, `AWS_SECRET_ACCESS_KEY=test` and `AWS_REGION=us-east-1`. The integration suite starts separate instances on ephemeral ports and supplies its own credentials. It does not require `just up`.
 
-The Swift suite runs separately on Linux and macOS. The desktop executable requires macOS. See [contributor guidance](AGENTS.md), [the module map](docs/ARCHITECTURE.md) and the [read](design/features/storage/reads.md) and [project](design/features/storage/projects.md) specifications before changing behavior.
+The Swift suite runs separately on Linux and macOS. The desktop executable requires macOS. See [contributor guidance](AGENTS.md), [the module map](docs/ARCHITECTURE.md) and the [read](design/features/storage/reads.md), [project](design/features/storage/projects.md) and [chunk](design/features/storage/chunks.md) specifications before changing behavior.

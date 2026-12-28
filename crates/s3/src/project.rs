@@ -8,8 +8,8 @@ use aws_sdk_s3::primitives::ByteStream;
 use lru::LruCache;
 use nessa_storage_core::ObjectLocation;
 use nessa_storage_project::{
-    Blob, Entry, MAX_ENTRIES, MAX_FILE_BYTES, MAX_PENDING_BYTES, Publish, Snapshot, Span, Store,
-    digest,
+    Blob, CHUNK_BYTES, Entry, MAX_ENTRIES, MAX_PENDING_BYTES, MAX_WHOLE_BYTES, Publish, Snapshot,
+    Span, Store, verify_span,
 };
 use nessa_storage_records::{MAX_INDEX_BYTES, decode, encode, index_size};
 
@@ -26,6 +26,7 @@ const CACHE_BYTES: usize = 32 * 1024 * 1024;
 const CACHED_ORIGINS: usize = 1024;
 const SMALL_FILE_BYTES: u64 = 16 * 1024;
 const BATCH_BYTES: u64 = 256 * 1024;
+const CHUNK_BATCH_BYTES: u64 = 1024 * 1024;
 
 pub fn validate_project_location(location: &ObjectLocation) -> io::Result<()> {
     let key = location.key();
@@ -187,36 +188,46 @@ impl S3Project {
             .filter(|size| *size <= MAX_PENDING_BYTES as u64)
             .ok_or_else(|| invalid_data("S3 project index exceeds object size"))?;
         if metadata_size > tail.len() {
-            tail =
-                self.transport
-                    .read_range(&self.bucket, &key, &etag, payload_size..size, size)?;
-            if index_size(&tail)? != metadata_size {
-                return Err(invalid_data("S3 project index length changed"));
-            }
+            let tail_start = size - tail.len() as u64;
+            let mut prefix = self.transport.read_range(
+                &self.bucket,
+                &key,
+                &etag,
+                payload_size..tail_start,
+                size,
+            )?;
+            prefix
+                .try_reserve_exact(tail.len())
+                .map_err(io::Error::other)?;
+            prefix.extend_from_slice(&tail);
+            tail = prefix;
         }
         let snapshot = decode(&tail, size, revision)?;
         let tail_start = size - tail.len() as u64;
         let mut observed = Vec::new();
         let mut remaining = SUFFIX_BYTES;
         for entry in snapshot.tree.values() {
-            let Entry::File {
-                blob: Blob::Stored(span),
-                ..
-            } = entry
-            else {
+            let Entry::File { blob, .. } = entry else {
                 continue;
             };
-            if span.revision != revision || span.offset < tail_start || span.size > remaining as u64
-            {
-                continue;
+            for part in blob.parts() {
+                let Blob::Stored(span) = part else {
+                    continue;
+                };
+                if span.revision != revision
+                    || span.offset < tail_start
+                    || span.size > remaining as u64
+                {
+                    continue;
+                }
+                let start = (span.offset - tail_start) as usize;
+                let bytes = tail
+                    .get(start..start + span.size as usize)
+                    .ok_or_else(|| invalid_data("S3 project span exceeds the suffix"))?;
+                verify_span(*span, bytes)?;
+                observed.push((*span, Arc::from(bytes)));
+                remaining -= bytes.len();
             }
-            let start = (span.offset - tail_start) as usize;
-            let bytes = tail
-                .get(start..start + span.size as usize)
-                .ok_or_else(|| invalid_data("S3 project span exceeds the suffix"))?;
-            verify_digest(*span, bytes)?;
-            observed.push((*span, Arc::from(bytes)));
-            remaining -= bytes.len();
         }
         let mut cache = self.cache.lock().expect("project cache");
         let origin = Origin {
@@ -231,13 +242,12 @@ impl S3Project {
         Ok(Some((snapshot, origin)))
     }
 
-    fn cached_span(&self, span: Span) -> io::Result<Option<Arc<[u8]>>> {
-        let cached = self.cache.lock().expect("project cache").get(span);
-        let file: Arc<[u8]> = match cached {
+    fn cached_span(&self, span: Span, hit: Option<CacheHit>) -> io::Result<Option<Arc<[u8]>>> {
+        let file: Arc<[u8]> = match hit {
             Some(CacheHit::Verified(bytes)) => return Ok(Some(bytes)),
             Some(CacheHit::Batch { bytes, range }) => {
                 let file = &bytes[range];
-                verify_digest(span, file)?;
+                verify_span(span, file)?;
                 Arc::from(file)
             }
             None => return Ok(None),
@@ -296,16 +306,15 @@ impl Store for S3Project {
 
         let mut cache = self.cache.lock().expect("project cache");
         for (path, entry) in &candidate.tree {
-            if let Entry::File {
-                blob: Blob::Local { data, .. },
-                ..
-            } = entry
-                && let Some(Entry::File {
-                    blob: Blob::Stored(span),
-                    ..
-                }) = stored.tree.get(path)
-            {
-                cache.insert(*span, data.clone());
+            let (Entry::File { blob: local, .. }, Some(Entry::File { blob: stored, .. })) =
+                (entry, stored.tree.get(path))
+            else {
+                continue;
+            };
+            for (part, published) in local.parts().iter().zip(stored.parts()) {
+                if let (Blob::Local { data, .. }, Blob::Stored(span)) = (part, published) {
+                    cache.insert(*span, data.clone());
+                }
             }
         }
         Ok(Publish::Created(stored))
@@ -317,11 +326,15 @@ impl Store for S3Project {
             .checked_add(span.size)
             .filter(|end| {
                 span.revision != 0
-                    && span.size <= MAX_FILE_BYTES as u64
+                    && span.size <= MAX_WHOLE_BYTES as u64
                     && *end <= MAX_PENDING_BYTES as u64
             })
             .ok_or_else(|| invalid_data("invalid S3 project span"))?;
-        if let Some(bytes) = self.cached_span(span)? {
+        let (hit, read_ahead) = {
+            let mut cache = self.cache.lock().expect("project cache");
+            (cache.get(span), cache.observe_read(span))
+        };
+        if let Some(bytes) = self.cached_span(span, hit)? {
             return Ok(bytes);
         }
         let origin = self
@@ -338,7 +351,8 @@ impl Store for S3Project {
                 let (_, origin) = self
                     .load_revision(span.revision)?
                     .ok_or_else(missing_revision)?;
-                if let Some(bytes) = self.cached_span(span)? {
+                let hit = self.cache.lock().expect("project cache").get(span);
+                if let Some(bytes) = self.cached_span(span, hit)? {
                     return Ok(bytes);
                 }
                 origin
@@ -348,11 +362,14 @@ impl Store for S3Project {
             return Err(invalid_data("S3 project span extends into the index"));
         }
 
-        let fetch_end = if (1..=SMALL_FILE_BYTES).contains(&span.size) {
-            (span.offset + BATCH_BYTES).min(origin.payload_size)
+        let (fetch_size, max_span_size) = if read_ahead {
+            (CHUNK_BATCH_BYTES, CHUNK_BYTES as u64)
+        } else if (1..=SMALL_FILE_BYTES).contains(&span.size) {
+            (BATCH_BYTES, SMALL_FILE_BYTES)
         } else {
-            end
+            (span.size, span.size)
         };
+        let fetch_end = (span.offset + fetch_size).min(origin.payload_size);
         let bytes = if span.offset == fetch_end {
             Vec::new()
         } else {
@@ -366,7 +383,7 @@ impl Store for S3Project {
         };
 
         let file = &bytes[..span.size as usize];
-        verify_digest(span, file)?;
+        verify_span(span, file)?;
         let (file, batch): (Arc<[u8]>, _) = if file.len() == bytes.len() {
             (bytes.into(), None)
         } else {
@@ -375,6 +392,7 @@ impl Store for S3Project {
                 Some(ReadBatch {
                     revision: span.revision,
                     offset: span.offset,
+                    max_span_size,
                     bytes: bytes.into(),
                 }),
             )
@@ -386,13 +404,10 @@ impl Store for S3Project {
         cache.insert(span, file.clone());
         Ok(file)
     }
-}
 
-fn verify_digest(span: Span, bytes: &[u8]) -> io::Result<()> {
-    if digest(bytes) != span.digest {
-        return Err(invalid_data("S3 project span digest mismatch"));
+    fn read_verified(&self, span: Span) -> io::Result<Arc<[u8]>> {
+        self.read(span)
     }
-    Ok(())
 }
 
 fn missing_revision() -> io::Error {
@@ -415,12 +430,13 @@ struct Origin {
 struct ReadBatch {
     revision: u64,
     offset: u64,
+    max_span_size: u64,
     bytes: Arc<[u8]>,
 }
 
 impl ReadBatch {
     fn range(&self, span: Span) -> Option<Range<usize>> {
-        if span.revision != self.revision || span.size > SMALL_FILE_BYTES {
+        if span.revision != self.revision || span.size > self.max_span_size {
             return None;
         }
         let start = span.offset.checked_sub(self.offset)?;
@@ -437,10 +453,16 @@ enum CacheHit {
     },
 }
 
+struct ChunkScan {
+    last: Span,
+    adjacent: bool,
+}
+
 struct ProjectCache {
     origins: LruCache<u64, Origin>,
     spans: LruCache<Span, Arc<[u8]>>,
     batch: Option<ReadBatch>,
+    chunk_scan: Option<ChunkScan>,
     span_bytes: usize,
 }
 
@@ -450,8 +472,32 @@ impl ProjectCache {
             origins: LruCache::new(CACHED_ORIGINS.try_into().expect("positive cache capacity")),
             spans: LruCache::unbounded(),
             batch: None,
+            chunk_scan: None,
             span_bytes: 0,
         }
+    }
+
+    fn observe_read(&mut self, span: Span) -> bool {
+        if span.size != CHUNK_BYTES as u64 {
+            self.chunk_scan = None;
+            return false;
+        }
+        if self
+            .chunk_scan
+            .as_ref()
+            .is_some_and(|scan| scan.last == span)
+        {
+            return false;
+        }
+        let adjacent = self.chunk_scan.as_ref().is_some_and(|scan| {
+            scan.last.revision == span.revision && scan.last.offset + scan.last.size == span.offset
+        });
+        let read_ahead = adjacent && self.chunk_scan.as_ref().is_some_and(|scan| scan.adjacent);
+        self.chunk_scan = Some(ChunkScan {
+            last: span,
+            adjacent,
+        });
+        read_ahead
     }
 
     fn get(&mut self, span: Span) -> Option<CacheHit> {

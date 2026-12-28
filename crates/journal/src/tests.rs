@@ -1,12 +1,16 @@
+use std::cell::Cell;
 use std::fs;
-use std::io;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, symlink};
+use std::io::{self, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt, symlink};
 use std::sync::Arc;
 
 use nessa_storage_project::local_blob;
 use nessa_storage_project::{Entry, Journal, Pending, Publish, Snapshot, Span, Store, Workspace};
 
+use nessa_storage_records::encode_pending;
+
 use super::FileJournal;
+use super::log::{HEADER_BYTES, MAGIC, MAX_DELTA_BYTES, MAX_DELTAS};
 
 const PROJECT: &str = "s3://projects/first";
 const AUTHOR: &str = "alice";
@@ -243,21 +247,63 @@ fn a_save_with_uncertain_durability_requires_reopening() -> io::Result<()> {
     let dir = private_dir()?;
     let path = dir.path().join("work.pending");
     let journal = FileJournal::open(&path, PROJECT)?;
-    let prior = pending();
-    journal.save(&prior)?;
-
-    let mut updated = prior.clone();
-    updated.local.insert("second.txt".to_owned(), entry());
+    let updated = pending();
     let error = journal
-        .save_with_sync(&updated, |_| Err(io::Error::from(io::ErrorKind::TimedOut)))
+        .save_with_sync(
+            &updated,
+            |_| panic!("initial save must not append"),
+            |_| Err(io::Error::from(io::ErrorKind::TimedOut)),
+        )
         .expect_err("save must surface the directory sync failure");
     assert_eq!(error.kind(), io::ErrorKind::TimedOut);
-    assert!(journal.save(&prior).is_err());
+    assert!(journal.save(&updated).is_err());
     assert!(journal.clear().is_err());
     drop(journal);
 
+    let checkpoint = fs::metadata(&path)?;
+    let error = FileJournal::open_with_sync(
+        &path,
+        PROJECT,
+        None,
+        |_| Err(io::Error::from(io::ErrorKind::TimedOut)),
+        |_| panic!("the parent sync must follow a successful file sync"),
+    )
+    .err()
+    .expect("reopening must surface the file sync failure");
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+
+    let file_synced = Cell::new(false);
+    let error = FileJournal::open_with_sync(
+        &path,
+        PROJECT,
+        None,
+        |file| {
+            assert_eq!(file.metadata()?.ino(), checkpoint.ino());
+            file.sync_all()?;
+            file_synced.set(true);
+            Ok(())
+        },
+        |parent| {
+            assert!(file_synced.get());
+            assert_eq!(parent.metadata()?.ino(), fs::metadata(dir.path())?.ino());
+            Err(io::Error::from(io::ErrorKind::TimedOut))
+        },
+    )
+    .err()
+    .expect("reopening must surface the parent sync failure");
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+
     let reopened = FileJournal::open(&path, PROJECT)?;
-    assert_eq!(reopened.load()?, Some(updated));
+    assert_eq!(reopened.load()?, Some(updated.clone()));
+    let mut appended = updated;
+    appended
+        .local
+        .insert("appended".to_owned(), Entry::Directory);
+    reopened.save(&appended)?;
+    assert_eq!(fs::metadata(&path)?.ino(), checkpoint.ino());
+    drop(reopened);
+    let reopened = FileJournal::open(&path, PROJECT)?;
+    assert_eq!(reopened.load()?, Some(appended));
     reopened.clear()?;
     Ok(())
 }
@@ -278,8 +324,284 @@ fn a_clear_with_uncertain_durability_requires_reopening() -> io::Result<()> {
     assert!(!path.exists());
     drop(journal);
 
+    let error = FileJournal::open_with_sync(
+        &path,
+        PROJECT,
+        None,
+        |_| panic!("there is no journal file to sync"),
+        |_| Err(io::Error::from(io::ErrorKind::TimedOut)),
+    )
+    .err()
+    .expect("reopening after clear must surface the parent sync failure");
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+
     let reopened = FileJournal::open(&path, PROJECT)?;
     assert_eq!(reopened.load()?, None);
     reopened.save(&pending())?;
+    Ok(())
+}
+
+#[test]
+fn spec_chunk_006_restart() -> io::Result<()> {
+    let dir = private_dir()?;
+    let path = dir.path().join("work.pending");
+    let initial = pending();
+    let legacy = encode_pending(PROJECT, &initial)?;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true).mode(0o600);
+    options.open(&path)?.write_all(&legacy)?;
+
+    let journal = FileJournal::open(&path, PROJECT)?;
+    assert_eq!(journal.load()?, Some(initial.clone()));
+    assert_eq!(fs::read(&path)?, legacy);
+
+    let mut updated = initial.clone();
+    updated.local.insert("added.txt".to_owned(), entry());
+    journal.save(&updated)?;
+    let checkpoint = fs::read(&path)?;
+    let metadata = fs::metadata(&path)?;
+    assert!(checkpoint.starts_with(MAGIC));
+
+    updated.local.remove("file.txt");
+    journal.save(&updated)?;
+    let appended = fs::read(&path)?;
+    assert!(appended.starts_with(&checkpoint));
+    assert!(appended.len() > checkpoint.len());
+    assert_eq!(fs::metadata(&path)?.ino(), metadata.ino());
+    assert_eq!(fs::metadata(&path)?.mode() & 0o777, 0o600);
+    drop(journal);
+
+    let journal = FileJournal::open(&path, PROJECT)?;
+    assert_eq!(journal.load()?, Some(updated));
+    journal.clear()?;
+    assert_eq!(fs::read_dir(dir.path())?.count(), 1);
+    Ok(())
+}
+
+#[test]
+fn reads_legacy_payload_starting_with_log_magic() -> io::Result<()> {
+    let dir = private_dir()?;
+    let path = dir.path().join("work.pending");
+    let mut prior = pending();
+    prior.local.insert(
+        "file.txt".to_owned(),
+        Entry::File {
+            blob: local_blob([MAGIC.as_slice(), b"legacy content"].concat()),
+            executable: false,
+        },
+    );
+    let bytes = encode_pending(PROJECT, &prior)?;
+    assert!(bytes.starts_with(MAGIC));
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)?
+        .write_all(&bytes)?;
+    assert_eq!(FileJournal::open(&path, PROJECT)?.load()?, Some(prior));
+    assert_eq!(fs::read(&path)?, bytes);
+    Ok(())
+}
+
+#[test]
+fn spec_chunk_006_torn_tail() -> io::Result<()> {
+    let dir = private_dir()?;
+    let path = dir.path().join("work.pending");
+    let journal = FileJournal::open(&path, PROJECT)?;
+    let initial = pending();
+    let mut accepted = initial.clone();
+    accepted
+        .local
+        .insert("accepted".to_owned(), Entry::Directory);
+    let mut updated = accepted.clone();
+    updated
+        .local
+        .insert("unacknowledged".to_owned(), Entry::Directory);
+    journal.save(&initial)?;
+    journal.save(&accepted)?;
+    let prefix = fs::read(&path)?;
+    journal.save(&updated)?;
+    let complete = fs::read(&path)?;
+    drop(journal);
+
+    for end in prefix.len() + 1..complete.len() {
+        fs::write(&path, &complete[..end])?;
+        let journal = FileJournal::open(&path, PROJECT)?;
+        assert_eq!(journal.load()?, Some(accepted.clone()), "cut at byte {end}");
+        assert_eq!(fs::read(&path)?, prefix);
+        journal.save(&updated)?;
+        assert_eq!(fs::read(&path)?, complete);
+    }
+    assert_eq!(FileJournal::open(&path, PROJECT)?.load()?, Some(updated));
+    Ok(())
+}
+
+#[test]
+fn spec_chunk_006_corrupt() -> io::Result<()> {
+    let dir = private_dir()?;
+    let path = dir.path().join("work.pending");
+    let journal = FileJournal::open(&path, PROJECT)?;
+    let mut pending = pending();
+    journal.save(&pending)?;
+    let checkpoint_end = fs::metadata(&path)?.len() as usize;
+    pending.local.insert("second".to_owned(), Entry::Directory);
+    journal.save(&pending)?;
+    let second_end = fs::metadata(&path)?.len() as usize;
+    pending.local.insert("third".to_owned(), Entry::Directory);
+    journal.save(&pending)?;
+    let complete = fs::read(&path)?;
+    drop(journal);
+
+    let mut corrupt = Vec::new();
+    for index in [
+        0,
+        MAGIC.len() + HEADER_BYTES,
+        checkpoint_end + 8,
+        second_end + 41,
+        second_end + HEADER_BYTES,
+        complete.len() - 1,
+    ] {
+        let mut bytes = complete.clone();
+        bytes[index] ^= 1;
+        corrupt.push(bytes);
+    }
+
+    let prefix = &complete[..checkpoint_end];
+    let second = &complete[checkpoint_end..second_end];
+    let third = &complete[second_end..];
+    corrupt.push([prefix, second, second].concat());
+    corrupt.push([prefix, third, second].concat());
+    corrupt.push([prefix, third].concat());
+
+    let mut bad_partial_link = complete[..second_end + 4].to_vec();
+    bad_partial_link[second_end] ^= 1;
+    corrupt.push(bad_partial_link);
+    let mut bad_partial_checksum = complete[..complete.len() - 1].to_vec();
+    bad_partial_checksum[complete.len() - 2] ^= 1;
+    corrupt.push(bad_partial_checksum);
+
+    for bytes in corrupt {
+        fs::write(&path, &bytes)?;
+        assert_eq!(
+            FileJournal::open(&path, PROJECT).err().unwrap().kind(),
+            io::ErrorKind::InvalidData,
+        );
+        assert_eq!(fs::read(&path)?, bytes);
+    }
+
+    fs::write(&path, &complete)?;
+    assert_eq!(FileJournal::open(&path, PROJECT)?.load()?, Some(pending));
+    Ok(())
+}
+
+#[test]
+fn spec_chunk_006_compaction() -> io::Result<()> {
+    let dir = private_dir()?;
+    let path = dir.path().join("work.pending");
+    let mut journal = FileJournal::open(&path, PROJECT)?;
+    let initial = pending();
+    let mut edited = initial.clone();
+    edited.local.insert("extra".to_owned(), Entry::Directory);
+
+    journal.save(&initial)?;
+    let checkpoint_inode = fs::metadata(&path)?.ino();
+    for sequence in 1..=MAX_DELTAS {
+        journal.save(if sequence % 2 == 0 { &initial } else { &edited })?;
+    }
+    assert_eq!(fs::metadata(&path)?.ino(), checkpoint_inode);
+    let log_bytes = fs::metadata(&path)?.len();
+    drop(journal);
+    journal = FileJournal::open(&path, PROJECT)?;
+    assert_eq!(journal.load()?, Some(initial));
+
+    let error = journal
+        .save_with_sync(
+            &edited,
+            |_| panic!("compaction must not append"),
+            |_| Err(io::Error::from(io::ErrorKind::TimedOut)),
+        )
+        .expect_err("checkpoint must surface the parent sync failure");
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    assert!(journal.save(&edited).is_err());
+    assert!(journal.clear().is_err());
+    let compact = fs::metadata(&path)?;
+    assert_ne!(compact.ino(), checkpoint_inode);
+    assert!(compact.len() < log_bytes);
+    assert_eq!(compact.mode() & 0o777, 0o600);
+    assert_eq!(fs::read_dir(dir.path())?.count(), 2);
+
+    drop(journal);
+    assert_eq!(FileJournal::open(&path, PROJECT)?.load()?, Some(edited));
+    Ok(())
+}
+
+#[test]
+fn compacts_when_deltas_reach_the_byte_limit() -> io::Result<()> {
+    let dir = private_dir()?;
+    let path = dir.path().join("work.pending");
+    let journal = FileJournal::open(&path, PROJECT)?;
+    let mut pending = pending();
+    journal.save(&pending)?;
+    let checkpoint = fs::metadata(&path)?;
+    for byte in 1..=3 {
+        pending.local.insert(
+            "file.txt".to_owned(),
+            Entry::File {
+                blob: local_blob(vec![byte; MAX_DELTA_BYTES / 3]),
+                executable: false,
+            },
+        );
+        journal.save(&pending)?;
+        let metadata = fs::metadata(&path)?;
+        assert_eq!(metadata.ino() == checkpoint.ino(), byte < 3);
+        assert!(metadata.len() - checkpoint.len() <= MAX_DELTA_BYTES as u64);
+    }
+    drop(journal);
+    assert_eq!(FileJournal::open(&path, PROJECT)?.load()?, Some(pending));
+    Ok(())
+}
+
+#[test]
+fn spec_chunk_006_refusal() -> io::Result<()> {
+    let dir = private_dir()?;
+    let path = dir.path().join("work.pending");
+    let journal = FileJournal::open(&path, PROJECT)?;
+    let initial = pending();
+    journal.save(&initial)?;
+    let prefix = fs::read(&path)?;
+    let mut updated = initial.clone();
+    updated.local.insert("new".to_owned(), Entry::Directory);
+    let error = journal
+        .save_with_sync(
+            &updated,
+            |file| {
+                assert!(file.metadata()?.len() > prefix.len() as u64);
+                Err(io::Error::from(io::ErrorKind::TimedOut))
+            },
+            |_| panic!("append must not replace the checkpoint"),
+        )
+        .expect_err("append must surface the data sync failure");
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    let complete = fs::read(&path)?;
+    assert!(complete.starts_with(&prefix));
+    assert!(journal.load().is_err());
+    assert!(journal.save(&initial).is_err());
+    assert!(journal.clear().is_err());
+    assert_eq!(fs::read(&path)?, complete);
+    drop(journal);
+
+    assert_eq!(FileJournal::open(&path, PROJECT)?.load()?, Some(updated));
+    let torn = &complete[..complete.len() - 1];
+    fs::write(&path, torn)?;
+    assert_eq!(
+        FileJournal::open(&path, "s3://projects/second")
+            .err()
+            .unwrap()
+            .kind(),
+        io::ErrorKind::InvalidData,
+    );
+    assert_eq!(fs::read(&path)?, torn);
+    assert_eq!(FileJournal::open(&path, PROJECT)?.load()?, Some(initial));
+    assert_eq!(fs::read(&path)?, prefix);
     Ok(())
 }

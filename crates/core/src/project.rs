@@ -4,7 +4,10 @@ use std::sync::Arc;
 
 use crate::{MAX_FILENAME_BYTES, validate_filename};
 
-pub const MAX_FILE_BYTES: usize = 16 * 1024 * 1024;
+pub const CHUNK_BYTES: usize = 64 * 1024;
+pub const MAX_CHUNKS: usize = 65_536;
+pub const MAX_FILE_BYTES: usize = 256 * 1024 * 1024;
+pub const MAX_WHOLE_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_PENDING_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_ENTRIES: usize = 16_384;
 pub const MAX_PATH_BYTES: usize = 1024;
@@ -22,8 +25,16 @@ pub struct Span {
 
 #[derive(Clone, Debug)]
 pub enum Blob {
-    Local { data: Arc<[u8]>, digest: [u8; 32] },
+    Local {
+        data: Arc<[u8]>,
+        digest: [u8; 32],
+    },
     Stored(Span),
+    Chunks {
+        parts: Arc<[Blob]>,
+        size: u64,
+        digest: [u8; 32],
+    },
 }
 
 impl Blob {
@@ -31,6 +42,7 @@ impl Blob {
         match self {
             Self::Local { data, .. } => data.len() as u64,
             Self::Stored(span) => span.size,
+            Self::Chunks { size, .. } => *size,
         }
     }
 
@@ -38,13 +50,37 @@ impl Blob {
         match self {
             Self::Local { digest, .. } => *digest,
             Self::Stored(span) => span.digest,
+            Self::Chunks { digest, .. } => *digest,
+        }
+    }
+
+    /// Returns the ordered pieces of a chunked file, or the whole blob as one piece.
+    pub fn parts(&self) -> &[Blob] {
+        match self {
+            Self::Chunks { parts, .. } => parts,
+            whole => std::slice::from_ref(whole),
         }
     }
 }
 
 impl PartialEq for Blob {
     fn eq(&self, other: &Self) -> bool {
-        self.size() == other.size() && self.digest() == other.digest()
+        match (self, other) {
+            (
+                Self::Chunks {
+                    parts: left,
+                    size: left_size,
+                    ..
+                },
+                Self::Chunks {
+                    parts: right,
+                    size: right_size,
+                    ..
+                },
+            ) => left_size == right_size && left == right,
+            (Self::Chunks { .. }, _) | (_, Self::Chunks { .. }) => false,
+            _ => self.size() == other.size() && self.digest() == other.digest(),
+        }
     }
 }
 
@@ -79,7 +115,9 @@ pub enum ProjectError {
     InvalidAuthor,
     MissingDirectory(String),
     InvalidSpan(String),
+    InvalidLayout(String),
     FileTooLarge(String),
+    TooManyChunks,
     TooManyEntries,
     PendingTooLarge,
     StructuralConflict(String),
@@ -98,12 +136,11 @@ impl fmt::Display for ProjectError {
                 )
             }
             Self::InvalidSpan(path) => write!(formatter, "invalid blob span for {path:?}"),
+            Self::InvalidLayout(path) => write!(formatter, "invalid chunk layout for {path:?}"),
             Self::FileTooLarge(path) => {
-                write!(
-                    formatter,
-                    "project file {path:?} exceeds {MAX_FILE_BYTES} bytes"
-                )
+                write!(formatter, "project file {path:?} exceeds its size limit")
             }
+            Self::TooManyChunks => write!(formatter, "project exceeds {MAX_CHUNKS} chunks"),
             Self::TooManyEntries => write!(formatter, "project exceeds {MAX_ENTRIES} entries"),
             Self::PendingTooLarge => {
                 write!(
@@ -147,11 +184,71 @@ pub fn validate_author(author: &str) -> Result<(), ProjectError> {
     Ok(())
 }
 
+/// Validates the layout, spans, and size of a blob.
+pub fn validate_blob(blob: &Blob) -> Result<(), ProjectError> {
+    if validate_blob_layout(blob, "")? > MAX_PENDING_BYTES {
+        return Err(ProjectError::PendingTooLarge);
+    }
+    Ok(())
+}
+
+fn validate_blob_layout(blob: &Blob, path: &str) -> Result<usize, ProjectError> {
+    let Blob::Chunks { parts, size, .. } = blob else {
+        if blob.size() > MAX_WHOLE_BYTES as u64 {
+            return Err(ProjectError::FileTooLarge(path.to_owned()));
+        }
+        return validate_leaf(blob, path);
+    };
+    if *size > MAX_FILE_BYTES as u64 || parts.len() > MAX_FILE_BYTES / CHUNK_BYTES {
+        return Err(ProjectError::FileTooLarge(path.to_owned()));
+    }
+    if parts.len() < 2 {
+        return Err(ProjectError::InvalidLayout(path.to_owned()));
+    }
+
+    let mut actual_size = 0;
+    let mut pending = 0;
+    for (index, part) in parts.iter().enumerate() {
+        let part_size = part.size();
+        if part_size == 0
+            || part_size > CHUNK_BYTES as u64
+            || (index + 1 < parts.len() && part_size != CHUNK_BYTES as u64)
+        {
+            return Err(ProjectError::InvalidLayout(path.to_owned()));
+        }
+        pending += validate_leaf(part, path)?;
+        actual_size += part_size;
+    }
+    if actual_size != *size {
+        return Err(ProjectError::InvalidLayout(path.to_owned()));
+    }
+    Ok(pending)
+}
+
+fn validate_leaf(blob: &Blob, path: &str) -> Result<usize, ProjectError> {
+    match blob {
+        Blob::Local { data, .. } => Ok(data.len()),
+        Blob::Stored(span) => {
+            if span.revision == 0
+                || !span
+                    .offset
+                    .checked_add(span.size)
+                    .is_some_and(|end| end <= MAX_PENDING_BYTES as u64)
+            {
+                return Err(ProjectError::InvalidSpan(path.to_owned()));
+            }
+            Ok(0)
+        }
+        Blob::Chunks { .. } => Err(ProjectError::InvalidLayout(path.to_owned())),
+    }
+}
+
 pub fn validate_tree(tree: &Tree) -> Result<(), ProjectError> {
     if tree.len() > MAX_ENTRIES {
         return Err(ProjectError::TooManyEntries);
     }
     let mut pending = 0;
+    let mut chunks = 0;
     for (path, entry) in tree {
         validate_path(path)?;
         if let Some((parent, _)) = path.rsplit_once('/')
@@ -162,25 +259,14 @@ pub fn validate_tree(tree: &Tree) -> Result<(), ProjectError> {
         let Entry::File { blob, .. } = entry else {
             continue;
         };
-        if blob.size() > MAX_FILE_BYTES as u64 {
-            return Err(ProjectError::FileTooLarge(path.clone()));
+        pending += validate_blob_layout(blob, path)?;
+        if pending > MAX_PENDING_BYTES {
+            return Err(ProjectError::PendingTooLarge);
         }
-        match blob {
-            Blob::Local { data, .. } => {
-                pending += data.len();
-                if pending > MAX_PENDING_BYTES {
-                    return Err(ProjectError::PendingTooLarge);
-                }
-            }
-            Blob::Stored(span) => {
-                if span.revision == 0
-                    || !span
-                        .offset
-                        .checked_add(span.size)
-                        .is_some_and(|end| end <= MAX_PENDING_BYTES as u64)
-                {
-                    return Err(ProjectError::InvalidSpan(path.clone()));
-                }
+        if let Blob::Chunks { parts, .. } = blob {
+            chunks += parts.len();
+            if chunks > MAX_CHUNKS {
+                return Err(ProjectError::TooManyChunks);
             }
         }
     }

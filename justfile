@@ -9,6 +9,13 @@ test suite="unit":
         *) printf '%s\n' 'Usage: just test [plan|unit|spec|ci|swift|integration|projects|all]' >&2; exit 2 ;;
     esac
 
+[script]
+bench suite="projects":
+    case "$1" in
+        projects) ./scripts/project-bench.sh ;;
+        *) printf '%s\n' 'Usage: just bench [projects]' >&2; exit 2 ;;
+    esac
+
 up:
     ./scripts/floci.sh up
 
