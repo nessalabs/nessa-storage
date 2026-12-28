@@ -165,6 +165,7 @@ pub enum Request {
     },
     Stat,
     YieldRead,
+    Browse(Box<Request>),
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -199,37 +200,97 @@ pub enum Response {
         entries: u64,
         capacity: u64,
     },
+    Browsed {
+        epoch: u64,
+        delegated: bool,
+        reply: Box<Response>,
+    },
+}
+
+impl Response {
+    pub fn delegated(&self) -> bool {
+        matches!(
+            self,
+            Self::Data {
+                delegated: true,
+                ..
+            } | Self::Browsed {
+                delegated: true,
+                ..
+            }
+        )
+    }
+
+    fn attributes(&self) -> Option<&Attr> {
+        match self {
+            Self::Attr(attr) | Self::Opened { attr, .. } | Self::Directory { attr, .. } => {
+                Some(attr)
+            }
+            _ => None,
+        }
+    }
 }
 
 impl Request {
-    pub fn accepts(&self, response: &Response) -> bool {
-        use Request::*;
-        match (self, response) {
-            (
-                _,
-                Response::Attr(self::Attr { ino: 0, .. })
-                | Response::Opened {
-                    attr: self::Attr { ino: 0, .. },
+    pub fn browsable(&self) -> bool {
+        matches!(
+            self,
+            Self::Lookup { .. }
+                | Self::Attr { handle: None, .. }
+                | Self::OpenDir { .. }
+                | Self::ReadDir { .. }
+                | Self::Close { .. }
+                | Self::Open {
+                    access: Access {
+                        read: true,
+                        write: false,
+                        truncate: false,
+                    },
                     ..
                 }
-                | Response::Opened { handle: 0, .. },
-            ) => false,
+        )
+    }
+
+    pub fn accepts(&self, response: &Response) -> bool {
+        use Request::*;
+        if response.attributes().is_some_and(|attr| !valid_attr(attr)) {
+            return false;
+        }
+        match (self, response) {
+            (Browse(request), Response::Browsed { epoch, reply, .. }) => {
+                request.browsable()
+                    && reply
+                        .attributes()
+                        .is_none_or(|attr| attr.generation <= *epoch)
+                    && request.accepts(reply)
+            }
+            (_, Response::Opened { handle: 0, .. } | Response::Directory { handle: 0, .. }) => {
+                false
+            }
             (
                 Forget { .. }
                 | Remove { .. }
                 | Rename { .. }
                 | Lock { .. }
                 | Sync { .. }
-                | Close { .. }
                 | YieldRead,
                 Response::Done,
             ) => true,
+            (Close { ino, handle }, Response::Done) => real_ino(*ino) && *handle != 0,
             (Lookup { parent, name }, Response::Attr(attr)) => {
-                attr.linked
+                real_ino(*parent)
+                    && attr.linked
                     && match name.as_str() {
                         "." => attr.ino == *parent && attr.kind == Kind::Directory,
-                        ".." => attr.kind == Kind::Directory,
-                        _ => true,
+                        ".." => {
+                            attr.kind == Kind::Directory
+                                && ((*parent == ROOT) == (attr.ino == *parent))
+                        }
+                        _ => {
+                            attr.ino != ROOT
+                                && attr.ino != *parent
+                                && validate_filename(name).is_ok()
+                        }
                     }
             }
             (Mkdir { .. }, Response::Attr(attr)) => attr.linked && attr.kind == Kind::Directory,
@@ -252,16 +313,12 @@ impl Request {
                 attr.linked && attr.kind == Kind::File
             }
             (Open { ino, .. }, Response::Opened { attr, .. }) => {
-                *ino == attr.ino && attr.kind == Kind::File
+                *ino == attr.ino && attr.linked && attr.kind == Kind::File
             }
-            (OpenDir { ino }, Response::Directory { attr, handle, rows }) => {
-                (ROOT..INODE_HINT_BIT).contains(ino)
-                    && *ino == attr.ino
+            (OpenDir { ino }, Response::Directory { attr, rows, .. }) => {
+                *ino == attr.ino
                     && attr.kind == Kind::Directory
-                    && attr.size == 0
-                    && attr.executable
                     && attr.linked
-                    && *handle != 0
                     && rows.as_deref().is_none_or(|rows| valid_rows(*ino, 0, rows))
             }
             (
@@ -291,15 +348,35 @@ impl Request {
                     }
             }
             (Write { data, .. }, Response::Written(written)) => *written as usize == data.len(),
-            (ReadDir { ino, offset, .. }, Response::Rows(rows)) => valid_rows(*ino, *offset, rows),
+            (
+                ReadDir {
+                    ino,
+                    handle,
+                    offset,
+                },
+                Response::Rows(rows),
+            ) => *handle != 0 && valid_rows(*ino, *offset, rows),
             (Stat, Response::Stat { entries, capacity }) => entries <= capacity,
             _ => false,
         }
     }
 }
 
+fn real_ino(ino: u64) -> bool {
+    (ROOT..INODE_HINT_BIT).contains(&ino)
+}
+
+fn valid_attr(attr: &Attr) -> bool {
+    real_ino(attr.ino)
+        && (attr.ino != ROOT || (attr.linked && attr.kind == Kind::Directory))
+        && match attr.kind {
+            Kind::File => attr.size <= MAX_FILE_BYTES as u64,
+            Kind::Directory => attr.size == 0 && attr.executable,
+        }
+}
+
 fn valid_rows(ino: u64, offset: u64, rows: &[Row]) -> bool {
-    if !(ROOT..INODE_HINT_BIT).contains(&ino)
+    if !real_ino(ino)
         || rows.len() > WINDOW
         || offset.checked_add(rows.len() as u64).is_none()
         || (offset < 2 && rows.len() < (2 - offset) as usize)
@@ -312,7 +389,7 @@ fn valid_rows(ino: u64, offset: u64, rows: &[Row]) -> bool {
         1 => {
             row.name == ".."
                 && row.kind == Kind::Directory
-                && (ROOT..INODE_HINT_BIT).contains(&row.ino)
+                && real_ino(row.ino)
                 && ((ino == ROOT) == (row.ino == ino))
         }
         _ => {
@@ -324,4 +401,213 @@ fn valid_rows(ino: u64, offset: u64, rows: &[Row]) -> bool {
                 && validate_filename(name).is_ok()
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FILE: Attr = Attr {
+        ino: ROOT + 1,
+        kind: Kind::File,
+        size: 6,
+        executable: false,
+        linked: true,
+        generation: 3,
+    };
+    const DIRECTORY: Attr = Attr {
+        ino: ROOT,
+        kind: Kind::Directory,
+        size: 0,
+        executable: true,
+        linked: true,
+        generation: 4,
+    };
+
+    fn browsed(epoch: u64, delegated: bool, reply: Response) -> Response {
+        Response::Browsed {
+            epoch,
+            delegated,
+            reply: Box::new(reply),
+        }
+    }
+
+    fn open(access: Access) -> Request {
+        Request::Open {
+            ino: FILE.ino,
+            access,
+        }
+    }
+
+    #[test]
+    fn accepts_one_browsable_operation_and_reply() {
+        let attr = Request::Attr {
+            ino: FILE.ino,
+            handle: None,
+        };
+        for (request, reply) in [
+            (
+                Request::Lookup {
+                    parent: ROOT,
+                    name: "file".into(),
+                },
+                Response::Attr(FILE),
+            ),
+            (
+                attr,
+                Response::Attr(Attr {
+                    linked: false,
+                    ..FILE
+                }),
+            ),
+            (
+                open(Access {
+                    read: true,
+                    write: false,
+                    truncate: false,
+                }),
+                Response::Opened {
+                    attr: FILE,
+                    handle: 1,
+                },
+            ),
+            (
+                Request::OpenDir { ino: ROOT },
+                Response::Directory {
+                    attr: DIRECTORY,
+                    handle: 2,
+                    rows: None,
+                },
+            ),
+            (
+                Request::ReadDir {
+                    ino: ROOT,
+                    handle: 2,
+                    offset: 2,
+                },
+                Response::Rows(Vec::new()),
+            ),
+            (
+                Request::Close {
+                    ino: FILE.ino,
+                    handle: 1,
+                },
+                Response::Done,
+            ),
+        ] {
+            assert!(request.browsable(), "{request:?}");
+            for delegated in [false, true] {
+                let wrapped = browsed(4, delegated, reply.clone());
+                assert_eq!(wrapped.delegated(), delegated);
+                assert!(!request.accepts(&wrapped));
+                assert!(Request::Browse(Box::new(request.clone())).accepts(&wrapped));
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_ineligible_operations_and_nested_envelopes() {
+        for read in [false, true] {
+            for write in [false, true] {
+                for truncate in [false, true] {
+                    let request = open(Access {
+                        read,
+                        write,
+                        truncate,
+                    });
+                    assert_eq!(request.browsable(), read && !write && !truncate);
+                }
+            }
+        }
+        let close = Request::Close {
+            ino: ROOT,
+            handle: 2,
+        };
+        let browse = Request::Browse(Box::new(close));
+        let reply = browsed(0, false, Response::Done);
+        assert!(!browse.accepts(&Response::Done));
+        assert!(!browse.accepts(&browsed(0, true, reply.clone())));
+        for request in [
+            Request::Stat,
+            Request::YieldRead,
+            Request::Attr {
+                ino: FILE.ino,
+                handle: Some(1),
+            },
+            browse,
+        ] {
+            assert!(!request.browsable(), "{request:?}");
+            assert!(!Request::Browse(Box::new(request)).accepts(&reply));
+        }
+    }
+
+    #[test]
+    fn rejects_unsupported_attributes_and_epochs() {
+        for (attr, epoch) in [
+            (FILE, FILE.generation - 1),
+            (Attr { ino: 0, ..FILE }, 4),
+            (
+                Attr {
+                    ino: INODE_HINT_BIT,
+                    ..FILE
+                },
+                4,
+            ),
+            (
+                Attr {
+                    ino: u64::MAX,
+                    ..FILE
+                },
+                4,
+            ),
+            (Attr { ino: ROOT, ..FILE }, 4),
+            (
+                Attr {
+                    size: MAX_FILE_BYTES as u64 + 1,
+                    ..FILE
+                },
+                4,
+            ),
+            (
+                Attr {
+                    size: 1,
+                    ..DIRECTORY
+                },
+                4,
+            ),
+            (
+                Attr {
+                    executable: false,
+                    ..DIRECTORY
+                },
+                4,
+            ),
+            (
+                Attr {
+                    linked: false,
+                    ..DIRECTORY
+                },
+                4,
+            ),
+        ] {
+            let request = Request::Browse(Box::new(Request::Attr {
+                ino: attr.ino,
+                handle: None,
+            }));
+            assert!(
+                !request.accepts(&browsed(epoch, true, Response::Attr(attr))),
+                "{attr:?}"
+            );
+        }
+        assert!(
+            Response::Data {
+                generation: 0,
+                file_size: 0,
+                bytes: None,
+                delegated: true,
+            }
+            .delegated()
+        );
+        assert!(!Response::Done.delegated());
+    }
 }

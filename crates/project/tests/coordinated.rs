@@ -1,3 +1,5 @@
+#[path = "coordinated/browse.rs"]
+mod browse;
 #[path = "coordinated/directory.rs"]
 mod directory;
 #[path = "coordinated/durability.rs"]

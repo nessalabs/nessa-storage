@@ -212,14 +212,10 @@ pub(super) fn serve_peer(
             break;
         }
         expected = next;
-        recall_deadline = matches!(
-            response,
-            Ok(Response::Data {
-                delegated: true,
-                ..
-            })
-        )
-        .then(|| Instant::now() + SERVER_WINDOW);
+        recall_deadline = response
+            .as_ref()
+            .is_ok_and(Response::delegated)
+            .then(|| Instant::now() + SERVER_WINDOW);
     }
     Ok(())
 }

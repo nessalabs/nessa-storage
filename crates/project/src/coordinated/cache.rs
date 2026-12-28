@@ -1,3 +1,4 @@
+mod browse;
 mod listing;
 mod stream;
 
@@ -12,9 +13,10 @@ use super::{CLIENT_WINDOW, Fault, LeaseClock, Request, Response};
 /// The retained read and directory windows on a serialized coordinator connection.
 pub struct ReadCache {
     entry: Option<Entry>,
+    browse: browse::Browse,
     listing: listing::Listing,
     stream: Stream,
-    deadline: Option<Duration>,
+    grant: Option<Grant>,
     clock: Option<Arc<dyn LeaseClock>>,
     last: Duration,
 }
@@ -23,9 +25,10 @@ impl ReadCache {
     pub fn new(clock: Option<Arc<dyn LeaseClock>>) -> Self {
         Self {
             entry: None,
+            browse: browse::Browse::default(),
             listing: listing::Listing::default(),
             stream: Stream::default(),
-            deadline: None,
+            grant: None,
             clock,
             last: Duration::ZERO,
         }
@@ -33,12 +36,13 @@ impl ReadCache {
 
     pub fn clear(&mut self) {
         self.clear_read();
+        self.browse.clear();
         self.listing.clear();
     }
 
     /// Reports whether a local permission deadline is installed.
     pub fn has_grant(&self) -> bool {
-        self.deadline.is_some()
+        self.grant.is_some()
     }
 
     /// Serve an unconditional caller request or send a wire request.
@@ -48,6 +52,9 @@ impl ReadCache {
         request: &Request,
         exchange: impl FnOnce(&Request) -> Result<Response, Fault>,
     ) -> Result<Response, Fault> {
+        if matches!(request, Request::Browse(_)) {
+            return Err(Fault::Invalid);
+        }
         if let Some(rows) = self.listing.hit(request) {
             return Ok(rows);
         }
@@ -59,19 +66,7 @@ impl ReadCache {
             ..
         } = *request
         else {
-            self.deadline = None;
-            if let Request::Close { ino, handle } = *request
-                && self
-                    .entry
-                    .as_ref()
-                    .is_some_and(|entry| entry.window.ino == ino && entry.window.handle == handle)
-            {
-                self.clear_read();
-            }
-            self.listing.before_exchange(request);
-            let mut response = exchange(request)?;
-            self.listing.observe(request, &mut response);
-            return Ok(response);
+            return self.metadata(request, exchange);
         };
 
         let Some(demand) = Window::new(ino, handle, offset, size) else {
@@ -92,6 +87,69 @@ impl ReadCache {
         result
     }
 
+    fn metadata(
+        &mut self,
+        request: &Request,
+        exchange: impl FnOnce(&Request) -> Result<Response, Fault>,
+    ) -> Result<Response, Fault> {
+        if let Some(Grant::Browse(end)) = self.grant
+            && matches!(
+                request,
+                Request::Lookup { .. } | Request::Attr { handle: None, .. }
+            )
+            && self.now().is_some_and(|now| now < end)
+            && let Some(response) = self.browse.hit(request)
+        {
+            return Ok(response);
+        }
+        if let Request::Forget { ino, count } = *request {
+            let count = self.browse.forget(ino, count);
+            if count == 0 {
+                return Ok(Response::Done);
+            }
+            self.grant = None;
+            return exchange(&Request::Forget { ino, count });
+        }
+
+        self.grant = None;
+        if let Request::Close { ino, handle } = *request
+            && self
+                .entry
+                .as_ref()
+                .is_some_and(|entry| entry.window.ino == ino && entry.window.handle == handle)
+        {
+            self.clear_read();
+        }
+
+        self.listing.before_exchange(request);
+        let until = if request.browsable() {
+            self.now().and_then(|now| now.checked_add(CLIENT_WINDOW))
+        } else {
+            None
+        };
+        let mut response = if let Some(end) = until {
+            let Response::Browsed {
+                epoch,
+                delegated,
+                reply,
+            } = exchange(&Request::Browse(Box::new(request.clone())))?
+            else {
+                return Err(Fault::Disconnected);
+            };
+            if delegated && self.now().is_some_and(|now| now < end) {
+                self.grant = Some(Grant::Browse(end));
+            }
+            if self.clock.is_some() {
+                self.browse.observe(epoch, request, &reply);
+            }
+            *reply
+        } else {
+            exchange(request)?
+        };
+        self.listing.observe(request, &mut response);
+        Ok(response)
+    }
+
     fn read(
         &mut self,
         demand: Window,
@@ -103,13 +161,14 @@ impl ReadCache {
             .as_ref()
             .and_then(|entry| entry.slice(demand).map(|slice| (entry, slice)));
         let now = cached.as_ref().and_then(|_| self.now());
-        let deadline = self.deadline.take();
+        let grant = self.grant.take();
         if let Some((entry, slice)) = &cached
-            && now.zip(deadline).is_some_and(|(now, end)| now < end)
+            && let Some(Grant::File(end)) = grant
+            && now.is_some_and(|now| now < end)
         {
             let response = entry.response(slice.clone());
             self.entry = previous;
-            self.deadline = deadline;
+            self.grant = grant;
             return Ok(response);
         }
 
@@ -165,7 +224,7 @@ impl ReadCache {
             && let Some(end) = until
             && self.now().is_some_and(|now| now < end)
         {
-            self.deadline = Some(end);
+            self.grant = Some(Grant::File(end));
         }
         let response = entry.response(slice);
         self.entry = previous;
@@ -175,7 +234,7 @@ impl ReadCache {
     fn clear_read(&mut self) {
         self.entry = None;
         self.stream = Stream::default();
-        self.deadline = None;
+        self.grant = None;
     }
 
     fn now(&mut self) -> Option<Duration> {
@@ -186,11 +245,17 @@ impl ReadCache {
             }
             _ => {
                 self.clock = None;
-                self.deadline = None;
+                self.grant = None;
+                self.browse.clear();
                 None
             }
         }
     }
+}
+
+enum Grant {
+    File(Duration),
+    Browse(Duration),
 }
 
 struct Entry {

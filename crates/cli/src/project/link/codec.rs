@@ -15,10 +15,13 @@ const MAX_DATA_FRAME: usize = HEADER_BYTES + 2 * ID_BYTES + 2 + LENGTH_BYTES + M
 const MAX_ROWS_FRAME: usize =
     HEADER_BYTES + LENGTH_BYTES + WINDOW * (ID_BYTES + 1 + LENGTH_BYTES + MAX_FILENAME_BYTES);
 const MAX_DIRECTORY_FRAME: usize = MAX_ROWS_FRAME + ATTR_BYTES + ID_BYTES + 1;
-pub(super) const MAX_FRAME: usize = if MAX_WRITE_FRAME > MAX_DIRECTORY_FRAME {
+const MAX_BROWSE_REQUEST: usize = 1 + ID_BYTES + LENGTH_BYTES + MAX_FILENAME_BYTES;
+const MAX_BROWSE_REPLY: usize = MAX_DIRECTORY_FRAME - ID_BYTES;
+const MAX_BROWSED_FRAME: usize = HEADER_BYTES + ID_BYTES + 1 + LENGTH_BYTES + MAX_BROWSE_REPLY;
+pub(super) const MAX_FRAME: usize = if MAX_WRITE_FRAME > MAX_BROWSED_FRAME {
     MAX_WRITE_FRAME
 } else {
-    MAX_DIRECTORY_FRAME
+    MAX_BROWSED_FRAME
 };
 const _: () = assert!(MAX_DATA_FRAME <= MAX_FRAME);
 
@@ -41,6 +44,7 @@ mod request_tag {
     pub(super) const STAT: u8 = 17;
     pub(super) const READ: u8 = 18;
     pub(super) const YIELD_READ: u8 = 19;
+    pub(super) const BROWSE: u8 = 20;
 }
 
 mod response_tag {
@@ -53,11 +57,25 @@ mod response_tag {
     pub(super) const STAT: u8 = 135;
     pub(super) const DATA: u8 = 136;
     pub(super) const DIRECTORY: u8 = 137;
+    pub(super) const BROWSED: u8 = 138;
 }
 
 pub(super) fn encode_request(sequence: u64, value: &Request) -> io::Result<Vec<u8>> {
-    use Request::*;
     let mut writer = Writer::new(sequence)?;
+    if let Request::Browse(request) = value {
+        if !request.browsable() {
+            return Err(invalid_message());
+        }
+        writer.byte(request_tag::BROWSE);
+        writer.payload(MAX_BROWSE_REQUEST, |writer| write_request(writer, request))?;
+    } else {
+        write_request(&mut writer, value)?;
+    }
+    Ok(writer.0)
+}
+
+fn write_request(writer: &mut Writer, value: &Request) -> io::Result<()> {
+    use Request::*;
     match value {
         Lookup { parent, name } => {
             writer.byte(request_tag::LOOKUP);
@@ -214,14 +232,32 @@ pub(super) fn encode_request(sequence: u64, value: &Request) -> io::Result<Vec<u
         }
         Stat => writer.byte(request_tag::STAT),
         YieldRead => writer.byte(request_tag::YIELD_READ),
+        Browse(_) => return Err(invalid_message()),
     }
-    Ok(writer.0)
+    Ok(())
 }
 
 pub(super) fn decode_request(body: &[u8]) -> io::Result<(u64, Request)> {
-    use Request::*;
     let (mut reader, sequence, tag) = Reader::new(body)?;
-    let value = match tag {
+    let request = if tag == request_tag::BROWSE {
+        let mut payload = Reader(reader.bytes(MAX_BROWSE_REQUEST)?);
+        let tag = payload.byte()?;
+        let request = read_request(&mut payload, tag)?;
+        payload.finish()?;
+        if !request.browsable() {
+            return Err(invalid_frame());
+        }
+        Request::Browse(Box::new(request))
+    } else {
+        read_request(&mut reader, tag)?
+    };
+    reader.finish()?;
+    Ok((sequence, request))
+}
+
+fn read_request(reader: &mut Reader<'_>, tag: u8) -> io::Result<Request> {
+    use Request::*;
+    Ok(match tag {
         request_tag::LOOKUP => Lookup {
             parent: reader.id()?,
             name: reader.name(true)?,
@@ -328,43 +364,62 @@ pub(super) fn decode_request(body: &[u8]) -> io::Result<(u64, Request)> {
         request_tag::STAT => Stat,
         request_tag::YIELD_READ => YieldRead,
         _ => return Err(invalid_frame()),
-    };
-    reader.finish(sequence, value)
+    })
 }
 
 pub(super) fn encode_response(
     sequence: u64,
     value: &Result<Response, Fault>,
 ) -> io::Result<Vec<u8>> {
-    use Response::*;
     let mut writer = Writer::new(sequence)?;
     match value {
         Err(fault) => {
             writer.byte(response_tag::FAULT);
             writer.byte(fault_tag(*fault));
         }
-        Ok(Done) => writer.byte(response_tag::DONE),
-        Ok(Attr(attr)) => {
+        Ok(Response::Browsed {
+            epoch,
+            delegated,
+            reply,
+        }) => {
+            if !browse_reply(reply) {
+                return Err(invalid_message());
+            }
+            writer.byte(response_tag::BROWSED);
+            writer.u64(*epoch);
+            writer.flag(*delegated);
+            writer.payload(MAX_BROWSE_REPLY, |writer| write_response(writer, reply))?;
+        }
+        Ok(response) => write_response(&mut writer, response)?,
+    }
+    Ok(writer.0)
+}
+
+fn write_response(writer: &mut Writer, value: &Response) -> io::Result<()> {
+    use Response::*;
+    match value {
+        Done => writer.byte(response_tag::DONE),
+        Attr(attr) => {
             writer.byte(response_tag::ATTR);
             writer.attr(attr)?;
         }
-        Ok(Opened { attr, handle }) => {
+        Opened { attr, handle } => {
             writer.byte(response_tag::OPENED);
             writer.attr(attr)?;
             writer.id(*handle)?;
         }
-        Ok(Directory { attr, handle, rows }) => {
+        Directory { attr, handle, rows } => {
             writer.byte(response_tag::DIRECTORY);
             writer.attr(attr)?;
             writer.id(*handle)?;
             writer.option(rows.as_deref(), Writer::rows)?;
         }
-        Ok(Data {
+        Data {
             generation,
             file_size,
             bytes,
             delegated,
-        }) => {
+        } => {
             if *delegated && bytes.is_some() {
                 return Err(invalid_message());
             }
@@ -376,39 +431,75 @@ pub(super) fn encode_response(
                 writer.bytes(bytes, MAX_IO)
             })?;
         }
-        Ok(Written(count)) => {
+        Written(count) => {
             writer.byte(response_tag::WRITTEN);
             writer.length(*count as usize, MAX_IO)?;
         }
-        Ok(Rows(rows)) => {
+        Rows(rows) => {
             writer.byte(response_tag::ROWS);
             writer.rows(rows)?;
         }
-        Ok(Stat { entries, capacity }) => {
+        Stat { entries, capacity } => {
             writer.byte(response_tag::STAT);
             writer.u64(*entries);
             writer.u64(*capacity);
         }
+        Browsed { .. } => return Err(invalid_message()),
     }
-    Ok(writer.0)
+    Ok(())
 }
 
 pub(super) fn decode_response(body: &[u8]) -> io::Result<(u64, Result<Response, Fault>)> {
-    use Response::*;
     let (mut reader, sequence, tag) = Reader::new(body)?;
-    let value = match tag {
+    let response = match tag {
         response_tag::FAULT => Err(decode_fault(reader.byte()?)?),
-        response_tag::DONE => Ok(Done),
-        response_tag::ATTR => Ok(Attr(reader.attr()?)),
-        response_tag::OPENED => Ok(Opened {
+        response_tag::BROWSED => {
+            let epoch = reader.u64()?;
+            let delegated = reader.flag()?;
+            let mut payload = Reader(reader.bytes(MAX_BROWSE_REPLY)?);
+            let tag = payload.byte()?;
+            let reply = read_response(&mut payload, tag)?;
+            payload.finish()?;
+            if !browse_reply(&reply) {
+                return Err(invalid_frame());
+            }
+            Ok(Response::Browsed {
+                epoch,
+                delegated,
+                reply: Box::new(reply),
+            })
+        }
+        _ => Ok(read_response(&mut reader, tag)?),
+    };
+    reader.finish()?;
+    Ok((sequence, response))
+}
+
+fn browse_reply(reply: &Response) -> bool {
+    matches!(
+        reply,
+        Response::Done
+            | Response::Attr(_)
+            | Response::Opened { .. }
+            | Response::Directory { .. }
+            | Response::Rows(_)
+    )
+}
+
+fn read_response(reader: &mut Reader<'_>, tag: u8) -> io::Result<Response> {
+    use Response::*;
+    Ok(match tag {
+        response_tag::DONE => Done,
+        response_tag::ATTR => Attr(reader.attr()?),
+        response_tag::OPENED => Opened {
             attr: reader.attr()?,
             handle: reader.id()?,
-        }),
-        response_tag::DIRECTORY => Ok(Directory {
+        },
+        response_tag::DIRECTORY => Directory {
             attr: reader.attr()?,
             handle: reader.id()?,
             rows: reader.option(Reader::rows)?,
-        }),
+        },
         response_tag::DATA => {
             let generation = reader.u64()?;
             let file_size = reader.u64()?;
@@ -417,22 +508,21 @@ pub(super) fn decode_response(body: &[u8]) -> io::Result<(u64, Result<Response, 
             if delegated && bytes.is_some() {
                 return Err(invalid_frame());
             }
-            Ok(Data {
+            Data {
                 generation,
                 file_size,
                 bytes: bytes.map(<[u8]>::to_vec),
                 delegated,
-            })
+            }
         }
-        response_tag::WRITTEN => Ok(Written(reader.length(MAX_IO)? as u32)),
-        response_tag::ROWS => Ok(Rows(reader.rows()?)),
-        response_tag::STAT => Ok(Stat {
+        response_tag::WRITTEN => Written(reader.length(MAX_IO)? as u32),
+        response_tag::ROWS => Rows(reader.rows()?),
+        response_tag::STAT => Stat {
             entries: reader.u64()?,
             capacity: reader.u64()?,
-        }),
+        },
         _ => return Err(invalid_frame()),
-    };
-    reader.finish(sequence, value)
+    })
 }
 
 fn dot_entry(name: &str) -> bool {
@@ -449,6 +539,15 @@ fn invalid_message() -> io::Error {
 
 fn invalid_frame() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "invalid coordination frame")
+}
+
+fn encode_length(length: usize, limit: usize) -> io::Result<[u8; LENGTH_BYTES]> {
+    if length > limit {
+        return Err(invalid_message());
+    }
+    Ok(u32::try_from(length)
+        .map_err(|_| invalid_message())?
+        .to_be_bytes())
 }
 
 struct Writer(Vec<u8>);
@@ -477,11 +576,21 @@ impl Writer {
     }
 
     fn length(&mut self, length: usize, limit: usize) -> io::Result<()> {
-        if length > limit {
-            return Err(invalid_message());
-        }
-        let length = u32::try_from(length).map_err(|_| invalid_message())?;
-        self.0.extend_from_slice(&length.to_be_bytes());
+        self.0.extend_from_slice(&encode_length(length, limit)?);
+        Ok(())
+    }
+
+    fn payload(
+        &mut self,
+        limit: usize,
+        encode: impl FnOnce(&mut Self) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let length_at = self.0.len();
+        self.0.extend_from_slice(&[0; LENGTH_BYTES]);
+        let payload_at = self.0.len();
+        encode(self)?;
+        let length = encode_length(self.0.len() - payload_at, limit)?;
+        self.0[length_at..payload_at].copy_from_slice(&length);
         Ok(())
     }
 
@@ -561,11 +670,11 @@ impl<'a> Reader<'a> {
         Ok((reader, sequence, tag))
     }
 
-    fn finish<T>(self, sequence: u64, value: T) -> io::Result<(u64, T)> {
+    fn finish(self) -> io::Result<()> {
         if !self.0.is_empty() {
             return Err(invalid_frame());
         }
-        Ok((sequence, value))
+        Ok(())
     }
 
     fn fixed<const N: usize>(&mut self) -> io::Result<[u8; N]> {

@@ -10,8 +10,8 @@ use aws_sdk_s3::primitives::ByteStream;
 use lru::LruCache;
 use nessa_storage_core::ObjectLocation;
 use nessa_storage_project::{
-    Blob, CHUNK_BYTES, Entry, IndexPublish, MAX_PENDING_BYTES, MAX_WHOLE_BYTES, ProjectRoot,
-    Publish, Snapshot, Span, Store, verify_span,
+    Blob, CHUNK_BYTES, Entry, IndexPublish, MAX_PENDING_BYTES, ProjectRoot, Publish, Snapshot,
+    Span, Store, verify_span,
 };
 use nessa_storage_records::{
     DecodedPage, MAX_PAGE_BYTES, MAX_RECORD_BYTES, PageDescriptor, PageRoot, RevisionIndex,
@@ -24,7 +24,11 @@ use crate::aws::{
 };
 
 mod claim;
+mod fetch;
 mod index;
+
+#[cfg(test)]
+mod tests;
 
 use claim::{CLAIM_BYTES, CLAIM_SUFFIX};
 
@@ -37,7 +41,8 @@ const PAGE_CACHE_BYTES: usize = 16 * 1024 * 1024;
 const CACHED_PAGES: usize = 1024;
 const CACHED_ORIGINS: usize = 1024;
 const SMALL_FILE_BYTES: u64 = 16 * 1024;
-const BATCH_BYTES: u64 = 256 * 1024;
+const SMALL_WINDOW_BYTES: u64 = 256 * 1024;
+const SMALL_WINDOWS: usize = 8;
 const CHUNK_BATCH_BYTES: u64 = 1024 * 1024;
 
 pub fn validate_project_location(location: &ObjectLocation) -> io::Result<()> {
@@ -69,6 +74,7 @@ pub struct S3Project {
     claim_key: String,
     admitted: OnceLock<[u8; CLAIM_BYTES]>,
     cache: Mutex<ProjectCache>,
+    demand_fetch: Mutex<()>,
 }
 
 impl S3Project {
@@ -88,6 +94,7 @@ impl S3Project {
             claim_key: format!("{}{CLAIM_SUFFIX}", location.key()),
             admitted: OnceLock::new(),
             cache: Mutex::new(ProjectCache::new()),
+            demand_fetch: Mutex::new(()),
         }
     }
 
@@ -421,25 +428,36 @@ impl S3Project {
         Ok(PageBatch { start, bytes })
     }
 
-    fn payload_origin(&self, span: Span, end: u64) -> io::Result<Arc<Origin>> {
-        let record = self
-            .load_index(span.revision)?
-            .ok_or_else(missing_revision)?;
+    fn payload_origin(
+        &self,
+        revision: u64,
+        demands: impl IntoIterator<Item = (Span, u64)>,
+    ) -> io::Result<Arc<Origin>> {
+        let record = self.load_index(revision)?.ok_or_else(missing_revision)?;
         let body = record.body;
         let spans = match &record.index {
             RevisionIndex::Flat(snapshot) => body.observe_spans(snapshot)?,
-            RevisionIndex::Paged(_)
-                if span.offset >= body.tail_start() && end <= body.origin.payload_size =>
-            {
-                let bytes = body.tail_range(span.offset..end)?;
-                verify_span(span, bytes)?;
-                vec![(span, Arc::from(bytes))]
+            RevisionIndex::Paged(_) => {
+                let mut spans = Vec::new();
+                let mut remaining = SUFFIX_BYTES;
+                for (span, end) in demands {
+                    if span.offset < body.tail_start()
+                        || end > body.origin.payload_size
+                        || span.size > remaining as u64
+                    {
+                        continue;
+                    }
+                    let bytes = body.tail_range(span.offset..end)?;
+                    verify_span(span, bytes)?;
+                    spans.push((span, Arc::from(bytes)));
+                    remaining -= bytes.len();
+                }
+                spans
             }
-            RevisionIndex::Paged(_) => Vec::new(),
         };
         let mut cache = self.cache.lock().expect("project cache");
-        cache.check_origin(span.revision, &body.origin)?;
-        cache.origins.put(span.revision, body.origin.clone());
+        cache.check_origin(revision, &body.origin)?;
+        cache.origins.put(revision, body.origin.clone());
         for (span, bytes) in spans {
             cache.insert(span, bytes);
         }
@@ -639,15 +657,7 @@ impl Store for S3Project {
     }
 
     fn read(&self, span: Span) -> io::Result<Arc<[u8]>> {
-        let end = span
-            .offset
-            .checked_add(span.size)
-            .filter(|end| {
-                span.revision != 0
-                    && span.size <= MAX_WHOLE_BYTES as u64
-                    && *end <= MAX_PENDING_BYTES as u64
-            })
-            .ok_or_else(|| invalid_data("invalid S3 project span"))?;
+        let end = fetch::span_end(span)?;
         let (hit, read_ahead) = {
             let mut cache = self.cache.lock().expect("project cache");
             (cache.get(span), cache.observe_read(span))
@@ -655,19 +665,11 @@ impl Store for S3Project {
         if let Some(bytes) = self.cached_span(span, hit)? {
             return Ok(bytes);
         }
-        let origin = {
-            let mut cache = self.cache.lock().expect("project cache");
-            cache
-                .origins
-                .get(&span.revision)
-                .cloned()
-                .or_else(|| cache.known_origin(span.revision))
-        };
-
+        let origin = self.cached_origin(span.revision);
         let origin = match origin {
             Some(origin) => origin,
             None => {
-                let origin = self.payload_origin(span, end)?;
+                let origin = self.payload_origin(span.revision, [(span, end)])?;
                 let hit = self.cache.lock().expect("project cache").get(span);
                 if let Some(bytes) = self.cached_span(span, hit)? {
                     return Ok(bytes);
@@ -679,27 +681,35 @@ impl Store for S3Project {
             return Err(invalid_data("S3 project span extends into the index"));
         }
 
-        let (fetch_size, max_span_size) = if read_ahead {
-            (CHUNK_BATCH_BYTES, CHUNK_BYTES as u64)
-        } else if (1..=SMALL_FILE_BYTES).contains(&span.size) {
-            (BATCH_BYTES, SMALL_FILE_BYTES)
+        let (range, max_span_size) = if read_ahead {
+            (
+                span.offset..(span.offset + CHUNK_BATCH_BYTES).min(origin.payload_size),
+                CHUNK_BYTES as u64,
+            )
+        } else if let Some(offset) =
+            small_window_start(span, end).filter(|_| span.size <= SMALL_FILE_BYTES)
+        {
+            (
+                offset..(offset + SMALL_WINDOW_BYTES).min(origin.payload_size),
+                SMALL_WINDOW_BYTES,
+            )
         } else {
-            (span.size, span.size)
+            (span.offset..end, span.size)
         };
-        let fetch_end = (span.offset + fetch_size).min(origin.payload_size);
-        let bytes = if span.offset == fetch_end {
+        let fetch_start = range.start;
+        let bytes = if range.is_empty() {
             Vec::new()
         } else {
             self.transport.read_range(
                 &self.bucket,
                 &self.key(span.revision),
                 &origin.etag,
-                span.offset..fetch_end,
+                range,
                 origin.size,
             )?
         };
 
-        let file = &bytes[..span.size as usize];
+        let file = &bytes[(span.offset - fetch_start) as usize..(end - fetch_start) as usize];
         verify_span(span, file)?;
         let (file, batch): (Arc<[u8]>, _) = if file.len() == bytes.len() {
             (bytes.into(), None)
@@ -708,7 +718,7 @@ impl Store for S3Project {
                 Arc::from(file),
                 Some(ReadBatch {
                     revision: span.revision,
-                    offset: span.offset,
+                    offset: fetch_start,
                     max_span_size,
                     bytes: bytes.into(),
                 }),
@@ -716,7 +726,11 @@ impl Store for S3Project {
         };
         let mut cache = self.cache.lock().expect("project cache");
         if let Some(batch) = batch {
-            cache.set_batch(batch);
+            if read_ahead {
+                cache.set_chunk_batch(batch);
+            } else {
+                cache.set_small_window(batch, origin)?;
+            }
         }
         cache.insert(span, file.clone());
         Ok(file)
@@ -724,6 +738,14 @@ impl Store for S3Project {
 
     fn read_verified(&self, span: Span) -> io::Result<Arc<[u8]>> {
         self.read(span)
+    }
+
+    fn read_verified_batch(&self, spans: &[Span]) -> io::Result<Vec<Arc<[u8]>>> {
+        match spans {
+            [] => Ok(Vec::new()),
+            [span] => self.read_verified(*span).map(|bytes| vec![bytes]),
+            _ => self.read_demanded(spans),
+        }
     }
 }
 
@@ -831,6 +853,11 @@ impl PageBatch<'_> {
     }
 }
 
+fn small_window_start(span: Span, end: u64) -> Option<u64> {
+    let start = span.offset / SMALL_WINDOW_BYTES * SMALL_WINDOW_BYTES;
+    (span.size != 0 && end <= start + SMALL_WINDOW_BYTES).then_some(start)
+}
+
 struct ReadBatch {
     revision: u64,
     offset: u64,
@@ -839,14 +866,22 @@ struct ReadBatch {
 }
 
 impl ReadBatch {
-    fn range(&self, span: Span) -> Option<Range<usize>> {
+    fn hit(&self, span: Span) -> Option<CacheHit> {
         if span.revision != self.revision || span.size > self.max_span_size {
             return None;
         }
         let start = span.offset.checked_sub(self.offset)?;
         let end = start + span.size;
-        (end <= self.bytes.len() as u64).then_some(start as usize..end as usize)
+        (end <= self.bytes.len() as u64).then(|| CacheHit::Batch {
+            bytes: self.bytes.clone(),
+            range: start as usize..end as usize,
+        })
     }
+}
+
+struct SmallWindow {
+    batch: ReadBatch,
+    origin: Arc<Origin>,
 }
 
 enum CacheHit {
@@ -872,8 +907,10 @@ struct ProjectCache {
     pins: HashMap<u64, Weak<Origin>>,
     indices: HashMap<u64, Weak<index::S3Index>>,
     spans: LruCache<Span, Arc<[u8]>>,
-    batch: Option<ReadBatch>,
+    chunk_batch: Option<ReadBatch>,
     chunk_scan: Option<ChunkScan>,
+    small_windows: LruCache<(u64, u64), SmallWindow>,
+    window_bytes: usize,
     span_bytes: usize,
     accepted_root: Option<Arc<PageRoot>>,
     pages: LruCache<PageDescriptor, DecodedPage>,
@@ -888,8 +925,12 @@ impl ProjectCache {
             pins: HashMap::new(),
             indices: HashMap::new(),
             spans: LruCache::unbounded(),
-            batch: None,
+            chunk_batch: None,
             chunk_scan: None,
+            small_windows: LruCache::new(
+                SMALL_WINDOWS.try_into().expect("positive window capacity"),
+            ),
+            window_bytes: 0,
             span_bytes: 0,
             accepted_root: None,
             pages: LruCache::unbounded(),
@@ -918,6 +959,12 @@ impl ProjectCache {
                     .map(|source| source.origin.clone())
             })
             .or_else(|| self.origins.peek(&revision).cloned())
+            .or_else(|| {
+                self.small_windows
+                    .iter()
+                    .find(|((source, _), _)| *source == revision)
+                    .map(|(_, window)| window.origin.clone())
+            })
     }
 
     fn pin_origin(&mut self, revision: u64, origin: &Arc<Origin>) -> io::Result<Arc<Origin>> {
@@ -1007,16 +1054,30 @@ impl ProjectCache {
         if let Some(bytes) = self.spans.get(&span) {
             return Some(CacheHit::Verified(bytes.clone()));
         }
-        let batch = self.batch.as_ref()?;
-        Some(CacheHit::Batch {
-            range: batch.range(span)?,
-            bytes: batch.bytes.clone(),
-        })
+        if let Some(hit) = self.chunk_batch.as_ref().and_then(|batch| batch.hit(span)) {
+            return Some(hit);
+        }
+        let start = small_window_start(span, span.offset + span.size)?;
+        self.small_windows
+            .get(&(span.revision, start))?
+            .batch
+            .hit(span)
     }
 
-    fn set_batch(&mut self, batch: ReadBatch) {
-        self.batch = Some(batch);
+    fn set_chunk_batch(&mut self, batch: ReadBatch) {
+        self.chunk_batch = Some(batch);
         self.reserve(0);
+    }
+
+    fn set_small_window(&mut self, batch: ReadBatch, origin: Arc<Origin>) -> io::Result<()> {
+        self.check_origin(batch.revision, &origin)?;
+        let key = (batch.revision, batch.offset);
+        self.window_bytes += batch.bytes.len();
+        if let Some((_, evicted)) = self.small_windows.push(key, SmallWindow { batch, origin }) {
+            self.window_bytes -= evicted.batch.bytes.len();
+        }
+        self.reserve(0);
+        Ok(())
     }
 
     fn insert(&mut self, span: Span, bytes: Arc<[u8]>) {
@@ -1029,8 +1090,12 @@ impl ProjectCache {
     }
 
     fn reserve(&mut self, bytes: usize) {
-        let batch_size = self.batch.as_ref().map_or(0, |batch| batch.bytes.len());
-        while self.span_bytes + batch_size + bytes > CACHE_BYTES || self.spans.len() >= CACHED_SPANS
+        let chunk_bytes = self
+            .chunk_batch
+            .as_ref()
+            .map_or(0, |batch| batch.bytes.len());
+        while self.span_bytes + chunk_bytes + self.window_bytes + bytes > CACHE_BYTES
+            || self.spans.len() >= CACHED_SPANS
         {
             let (_, evicted) = self
                 .spans

@@ -45,7 +45,7 @@ fn attr(ino: u64, kind: Kind) -> Attr {
         ino,
         kind,
         size: 0,
-        executable: false,
+        executable: kind == Kind::Directory,
         linked: true,
         generation: 0,
     }
@@ -328,10 +328,7 @@ fn spec_coord_007_directory() {
         (
             Request::OpenDir { ino: dir.0 },
             Ok(Response::Directory {
-                attr: Attr {
-                    executable: true,
-                    ..attr(dir.0, Kind::Directory)
-                },
+                attr: attr(dir.0, Kind::Directory),
                 handle: ID.0,
                 rows: Some(initial.clone()),
             }),

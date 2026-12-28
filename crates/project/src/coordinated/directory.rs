@@ -6,7 +6,8 @@ use nessa_storage_core::identity::INODE_HINT_BIT;
 
 use crate::{Entry, ProjectView, Workspace};
 
-use super::engine::{Handle, State, kind};
+use super::engine::{Handle, State};
+use super::metadata::{Facts, Metadata};
 use super::names::parent_name;
 use super::{Fault, Kind, Response, Row, WINDOW};
 
@@ -24,8 +25,9 @@ pub(super) struct Directory {
 #[derive(Clone)]
 pub(super) struct Cursor {
     start: u64,
-    entries: Arc<[(String, Kind)]>,
+    entries: Arc<[(String, Facts)]>,
     exhausted: bool,
+    seeded: bool,
 }
 
 impl State {
@@ -41,17 +43,21 @@ impl State {
         let attr = self.attr(ino, &Entry::Directory)?;
         let parent = parent_name(&path).to_owned();
         let cursor = self.metadata.first_cursor(&view, &path);
-        let warm = cursor.is_some();
+        let metadata = &mut self.metadata;
         let mut rows = None;
         let handle = self.registry.open_dir(session, ino, &parent, |parent| {
-            let directory = Directory {
+            let warm = cursor.is_some();
+            let mut directory = Directory {
                 view,
                 path,
                 parent,
                 cursor: cursor.unwrap_or_else(Cursor::new),
                 hints: RandomState::new(),
             };
-            rows = warm.then(|| directory.rows(ino, 0, &directory.cursor.entries));
+            rows = warm.then(|| {
+                directory.seed_page(metadata);
+                directory.rows(ino, 0, &directory.cursor.entries)
+            });
             Handle::Directory(directory)
         })?;
         Ok(Response::Directory { attr, handle, rows })
@@ -88,15 +94,26 @@ impl State {
             return Err(Fault::NotDirectory);
         };
         let rows = dir.read(ino, offset)?;
-        if offset == 0 && dir.view.same_snapshot(&workspace.view()) {
-            self.metadata
-                .remember_first_cursor(&dir.view, &dir.path, &dir.cursor);
+        let seed_page = !rows.is_empty() && !dir.cursor.seeded;
+        if (seed_page || offset == 0) && dir.view.same_snapshot(&workspace.view()) {
+            if seed_page {
+                dir.seed_page(&mut self.metadata);
+            }
+            if offset == 0 {
+                self.metadata
+                    .remember_first_cursor(&dir.view, &dir.path, &dir.cursor);
+            }
         }
         Ok(Response::Rows(rows))
     }
 }
 
 impl Directory {
+    fn seed_page(&mut self, metadata: &mut Metadata) {
+        metadata.remember_page(&self.view, &self.path, &self.cursor.entries);
+        self.cursor.seeded = true;
+    }
+
     fn read(&mut self, ino: u64, offset: u64) -> Result<Vec<Row>, Fault> {
         if offset >= self.view.len() as u64 + FIRST_CHILD {
             return Ok(Vec::new());
@@ -113,7 +130,7 @@ impl Directory {
         Ok(rows)
     }
 
-    fn rows(&self, ino: u64, offset: u64, entries: &[(String, Kind)]) -> Vec<Row> {
+    fn rows(&self, ino: u64, offset: u64, entries: &[(String, Facts)]) -> Vec<Row> {
         let mut rows = Vec::new();
         for (name, ino) in [(".", ino), ("..", self.parent)]
             .into_iter()
@@ -125,10 +142,10 @@ impl Directory {
                 kind: Kind::Directory,
             });
         }
-        rows.extend(entries.iter().map(|(name, kind)| Row {
+        rows.extend(entries.iter().map(|(name, facts)| Row {
             ino: INODE_HINT_BIT | (self.hints.hash_one(name) & (INODE_HINT_BIT - 1)),
             name: name.clone(),
-            kind: *kind,
+            kind: facts.kind,
         }));
         rows
     }
@@ -140,6 +157,7 @@ impl Cursor {
             start: FIRST_CHILD,
             entries: Arc::default(),
             exhausted: false,
+            seeded: false,
         }
     }
 
@@ -148,7 +166,7 @@ impl Cursor {
         view: &ProjectView,
         path: &str,
         offset: u64,
-    ) -> Result<&[(String, Kind)], Fault> {
+    ) -> Result<&[(String, Facts)], Fault> {
         while offset >= self.start + self.entries.len() as u64 {
             if self.exhausted {
                 return Ok(&[]);
@@ -165,9 +183,10 @@ impl Cursor {
                 return Ok(&[]);
             }
             self.start += self.entries.len() as u64;
+            self.seeded = false;
             self.entries = next
                 .into_iter()
-                .map(|(name, entry)| (name, kind(&entry)))
+                .map(|(name, entry)| (name, Facts::from(&entry)))
                 .collect();
         }
         Ok(&self.entries[(offset - self.start) as usize..])

@@ -860,8 +860,19 @@ fn ordinary_requests_surrender_read_permission_and_close_discards_bytes() {
             expect_read(&server, 4, &read, Some(1), true);
             send_read(&server, 4, read_match(1, 7, true));
             let body = frame::read_frame(&server, test_deadline()).unwrap();
-            assert_eq!(codec::decode_request(&body).unwrap(), (5, close.clone()));
-            send_result(&server, 5, Ok(Response::Done));
+            assert_eq!(
+                codec::decode_request(&body).unwrap(),
+                (5, Request::Browse(Box::new(close.clone())))
+            );
+            send_result(
+                &server,
+                5,
+                Ok(Response::Browsed {
+                    epoch: 1,
+                    delegated: true,
+                    reply: Box::new(Response::Done),
+                }),
+            );
             expect_read(&server, 6, &read, None, false);
             send_result(&server, 6, Err(Fault::BadHandle));
         });
@@ -875,7 +886,7 @@ fn ordinary_requests_surrender_read_permission_and_close_discards_bytes() {
 
 #[test]
 fn mixed_protocols_refuse_attach_and_never_admit_requests() {
-    for incompatible in [b"".as_slice(), b"nessa-storage-coordinator/2".as_slice()] {
+    for incompatible in [b"".as_slice(), b"nessa-storage-coordinator/3".as_slice()] {
         let fixture = Fixture::private();
         let path = fixture.0.join("rpc");
         let bound = BoundSocket::bind(&path).unwrap();
@@ -953,4 +964,119 @@ fn inconsistent_conditional_file_size_fences_connection() {
         assert_eq!(remote.call(&read), Err(Fault::Disconnected));
         assert_eq!(remote.call(&read), Err(Fault::Disconnected));
     });
+}
+
+#[test]
+fn unexpected_browse_replies_fence_the_connection() {
+    let attr = Request::Attr {
+        ino: ROOT,
+        handle: None,
+    };
+    let response = Response::Browsed {
+        epoch: 1,
+        delegated: true,
+        reply: Box::new(Response::Done),
+    };
+    let (client, server) = UnixStream::pair().unwrap();
+    let remote = Remote::from_stream(
+        client,
+        NO_HEARTBEAT,
+        TEST_TIMEOUT,
+        TEST_TIMEOUT,
+        Some(Arc::new(FakeClock::default())),
+    )
+    .unwrap();
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            let body = frame::read_frame(&server, test_deadline()).unwrap();
+            assert_eq!(
+                codec::decode_request(&body).unwrap(),
+                (1, Request::Browse(Box::new(attr.clone())))
+            );
+            send_result(&server, 1, Ok(response));
+            assert_closed(&server);
+        });
+        assert_eq!(remote.call(&attr), Err(Fault::Disconnected));
+        assert_eq!(remote.call(&attr), Err(Fault::Disconnected));
+    });
+}
+
+#[test]
+fn spec_browse_003_lost() {
+    let fixture = Fixture::private();
+    let path = fixture.0.join("rpc");
+    let bound = BoundSocket::bind(&path).unwrap();
+    bound.listener.set_nonblocking(false).unwrap();
+    let workspace = Workspace::open(
+        Arc::new(EmptyStorage),
+        Arc::new(EmptyStorage),
+        "test".into(),
+    )
+    .unwrap();
+    let server_clock = Arc::new(FakeClock::default());
+    let coordinator = Arc::new(Coordinator::new(workspace, server_clock.clone()).unwrap());
+    assert!(matches!(
+        coordinator.connect().unwrap().call(&Request::Mkdir {
+            parent: ROOT,
+            name: "folder".into(),
+        }),
+        Ok(Response::Attr(_))
+    ));
+
+    let lookup = Request::Lookup {
+        parent: ROOT,
+        name: "folder".into(),
+    };
+    let observer = coordinator.connect().unwrap();
+    let lost_ino = thread::scope(|scope| {
+        let worker = scope.spawn(|| {
+            let (stream, _) = bound.listener.accept().unwrap();
+            let session = coordinator.connect().unwrap();
+            reply_to_handshake(&stream);
+            let body = frame::read_frame(&stream, test_deadline()).unwrap();
+            let (sequence, request) = codec::decode_request(&body).unwrap();
+            assert_eq!(sequence, 1);
+            assert_eq!(request, Request::Browse(Box::new(lookup.clone())));
+            let response = session.call(&request).unwrap();
+            assert!(request.accepts(&response));
+            assert!(response.delegated());
+            let Response::Browsed { reply, .. } = response else {
+                panic!("expected a Browse reply");
+            };
+            let Response::Attr(attr) = *reply else {
+                panic!("lookup did not acquire a reference");
+            };
+            let acquired = Request::Attr {
+                ino: attr.ino,
+                handle: None,
+            };
+            assert_eq!(observer.call(&acquired), Ok(Response::Attr(attr)));
+            stream.shutdown(Shutdown::Write).unwrap();
+            assert_closed(&stream);
+            drop(session);
+            attr.ino
+        });
+        let remote = Remote::connect(&path, Some(Arc::new(FakeClock::default()))).unwrap();
+        assert_eq!(remote.call(&lookup), Err(Fault::Disconnected));
+        assert_eq!(remote.call(&lookup), Err(Fault::Disconnected));
+        worker.join().unwrap()
+    });
+
+    bound.listener.set_nonblocking(true).unwrap();
+    assert_eq!(
+        bound.listener.accept().unwrap_err().kind(),
+        ErrorKind::WouldBlock
+    );
+    server_clock.set(Some(server_clock.now().unwrap() + SERVER_WINDOW));
+    assert_eq!(
+        observer.call(&Request::Attr {
+            ino: lost_ino,
+            handle: None,
+        }),
+        Err(Fault::Stale)
+    );
+    let Ok(Response::Attr(rebound)) = observer.call(&lookup) else {
+        panic!("expected the linked directory to remain reachable");
+    };
+    assert_ne!(rebound.ino, lost_ino);
 }

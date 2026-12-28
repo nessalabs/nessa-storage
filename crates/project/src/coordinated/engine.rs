@@ -35,8 +35,14 @@ pub(super) struct State {
     fenced: bool,
 }
 
+#[derive(Clone, Copy)]
+enum GrantScope {
+    File(u64),
+    Directory,
+}
+
 struct Grant {
-    ino: u64,
+    scope: GrantScope,
     until: Duration,
     recall: bool,
 }
@@ -45,7 +51,8 @@ struct Leases {
     clock: Arc<dyn LeaseClock>,
     observed: Duration,
     active: BTreeMap<u64, Grant>,
-    orphaned_until: Option<Duration>,
+    orphaned_file_until: Option<Duration>,
+    orphaned_directory_until: Option<Duration>,
     draining: usize,
 }
 
@@ -99,7 +106,7 @@ impl Client for Session {
         state.ready(workspace)?;
         state.registry.check_session(self.id)?;
         state.leases.active.remove(&self.id);
-        while let Some((delay, recallable)) = state.content_barrier(workspace, request)? {
+        while let Some((delay, recallable)) = state.request_barrier(workspace, request)? {
             draining.enter(&self.coordinator, &mut state)?;
             let before_wait = state.leases.observed;
             let clock = Arc::clone(&state.leases.clock);
@@ -170,7 +177,8 @@ impl Leases {
             clock,
             observed: Duration::ZERO,
             active: BTreeMap::new(),
-            orphaned_until: None,
+            orphaned_file_until: None,
+            orphaned_directory_until: None,
             draining: 0,
         };
         let deadline = leases.deadline()?;
@@ -191,10 +199,27 @@ impl Leases {
         self.now()?.checked_add(SERVER_WINDOW).ok_or(Fault::Io)
     }
 
+    fn grant(&mut self, session: u64, scope: GrantScope) -> Result<bool, Fault> {
+        if self.draining > 0 {
+            return Ok(false);
+        }
+        let until = self.deadline()?;
+        self.active.insert(
+            session,
+            Grant {
+                scope,
+                until,
+                recall: false,
+            },
+        );
+        Ok(true)
+    }
+
     fn delay(&mut self, until: Duration) -> Result<Option<Duration>, Fault> {
         let now = self.now()?;
         self.active.retain(|_, grant| grant.until > now);
-        self.orphaned_until = self.orphaned_until.filter(|until| *until > now);
+        self.orphaned_file_until = self.orphaned_file_until.filter(|until| *until > now);
+        self.orphaned_directory_until = self.orphaned_directory_until.filter(|until| *until > now);
         Ok(until.checked_sub(now).filter(|delay| !delay.is_zero()))
     }
 
@@ -217,41 +242,45 @@ impl State {
         if let Some(grant) = self.leases.active.remove(&session)
             && grant.until > self.leases.observed
         {
-            self.leases.orphaned_until = self.leases.orphaned_until.max(Some(grant.until));
+            let orphaned = match grant.scope {
+                GrantScope::File(_) => &mut self.leases.orphaned_file_until,
+                GrantScope::Directory => &mut self.leases.orphaned_directory_until,
+            };
+            *orphaned = (*orphaned).max(Some(grant.until));
         }
         self.registry.disconnect(session);
     }
 
     pub(super) fn grant(&mut self, session: u64, ino: u64) -> Result<bool, Fault> {
-        if self.leases.draining > 0 {
-            return Ok(false);
-        }
-        let until = self.leases.deadline()?;
-        self.leases.active.insert(
-            session,
-            Grant {
-                ino,
-                until,
-                recall: false,
-            },
-        );
-        Ok(true)
+        self.leases.grant(session, GrantScope::File(ino))
     }
 
-    fn content_barrier(
+    fn request_barrier(
         &mut self,
         workspace: &Workspace,
         request: &Request,
     ) -> Result<Option<(Duration, bool)>, Fault> {
-        if self.leases.active.is_empty() && self.leases.orphaned_until.is_none() {
+        if self.leases.active.is_empty()
+            && self.leases.orphaned_file_until.is_none()
+            && self.leases.orphaned_directory_until.is_none()
+        {
             return Ok(None);
         }
-        let ino = match request {
-            Request::Write { ino, data, .. } if !data.is_empty() => Some(*ino),
+        if let Some(until) = self.leases.orphaned_directory_until {
+            let operation = match request {
+                Request::Browse(inner) => inner.as_ref(),
+                _ => request,
+            };
+            if matches!(operation, Request::Lookup { .. } | Request::OpenDir { .. }) {
+                return Ok(self.leases.delay(until)?.map(|delay| (delay, false)));
+            }
+        }
+        let (content, ino) = match request {
+            Request::Write { ino, data, .. } if !data.is_empty() => (true, Some(*ino)),
             Request::SetAttr {
                 ino, size: Some(_), ..
-            } => Some(*ino),
-            Request::Open { ino, access } if access.truncate && access.write => Some(*ino),
+            } => (true, Some(*ino)),
+            Request::Open { ino, access } if access.truncate && access.write => (true, Some(*ino)),
             Request::Create {
                 parent,
                 name,
@@ -260,17 +289,44 @@ impl State {
                 ..
             } if access.truncate && access.write => {
                 let path = self.create_path(&workspace.view(), *parent, name)?;
-                self.registry.ino(&path)
+                (true, self.registry.ino(&path))
             }
-            _ => return Ok(None),
+            Request::SetAttr {
+                executable: Some(_),
+                ..
+            }
+            | Request::Create { .. }
+            | Request::Mkdir { .. }
+            | Request::Remove { .. }
+            | Request::Rename { .. } => (false, None),
+            Request::Browse(_)
+            | Request::Lookup { .. }
+            | Request::Forget { .. }
+            | Request::Attr { .. }
+            | Request::Open { .. }
+            | Request::Read { .. }
+            | Request::Write { .. }
+            | Request::SetAttr { .. }
+            | Request::Lock { .. }
+            | Request::Sync { .. }
+            | Request::Close { .. }
+            | Request::OpenDir { .. }
+            | Request::ReadDir { .. }
+            | Request::YieldRead
+            | Request::Stat => return Ok(None),
+        };
+        let conflicts = |grant: &Grant| match grant.scope {
+            GrantScope::File(target) => Some(target) == ino,
+            GrantScope::Directory => true,
         };
         let until = self
             .leases
             .active
             .values()
-            .filter(|grant| Some(grant.ino) == ino)
+            .filter(|grant| conflicts(grant))
             .map(|grant| grant.until)
-            .chain(self.leases.orphaned_until)
+            .chain(self.leases.orphaned_file_until.filter(|_| content))
+            .chain(self.leases.orphaned_directory_until)
             .max();
         let Some(until) = until else {
             return Ok(None);
@@ -283,7 +339,7 @@ impl State {
             .leases
             .active
             .values_mut()
-            .filter(|grant| Some(grant.ino) == ino)
+            .filter(|grant| conflicts(grant))
         {
             grant.recall = true;
             recallable = true;
@@ -318,6 +374,21 @@ impl State {
         request: &Request,
     ) -> Result<Response, Fault> {
         match *request {
+            Request::Browse(ref inner) => {
+                if !inner.browsable() {
+                    return Err(Fault::Invalid);
+                }
+                let reply = self.call(workspace, session, inner)?;
+                let delegated = self
+                    .leases
+                    .grant(session, GrantScope::Directory)
+                    .unwrap_or(false);
+                Ok(Response::Browsed {
+                    epoch: self.generation,
+                    delegated,
+                    reply: Box::new(reply),
+                })
+            }
             Request::Lookup { parent, ref name } => self.lookup(workspace, session, parent, name),
             Request::Forget { ino, count } => {
                 self.registry.forget(session, ino, count)?;

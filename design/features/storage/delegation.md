@@ -19,7 +19,7 @@ Read hot byte ranges on an open project file without downloading the same data a
 
 A client TTL alone can return old data after a peer write. A generation check on every read needs no clock agreement and saves bandwidth, so use it by default. An opt-in short read delegation also eliminates a round trip on repeated hits. Grant only on a confirmed repeat to spare one-pass reads and alternating edits. A callback channel and a second persistent grant log would add failure modes. Bound the grant lifetime instead. [NFSv4.1 delegations](https://www.rfc-editor.org/rfc/rfc8881.html#section-10.4), [restart grace](https://www.rfc-editor.org/rfc/rfc8881.html#section-8.4.2.1) and [Chubby §2.8](https://storage.googleapis.com/gweb-research2023-media/pubtools/4444.pdf) motivate the protection interval.
 
-Keep one range per connection. Retained bytes are at most one maximum read per attached client. Selection is O(1) and copying B bytes is O(B). Check at most one grant per live session, O(S) time and space for S sessions, plus one deadline for orphaned grants. Keep direct I/O and zero metadata timeouts. No additional on-disk client cache.
+Keep one range per connection. Retained bytes are at most one maximum read per attached client. Selection is O(1) and copying B bytes is O(B). Check at most one grant per live session, O(S) time and space for S sessions, plus one orphan deadline per grant type shared across sessions. A [directory grant](browse.md) uses the same slot. Keep direct I/O and zero metadata timeouts. No additional on-disk client cache.
 
 ## Ordering
 

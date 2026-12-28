@@ -521,7 +521,6 @@ fn project_rejects_corrupt_adjacent_bytes_and_reads_large_files_exactly() {
             first.offset as usize,
             &batch[first.offset as usize..],
         ),
-        record_get(record.len(), third.offset as usize, &large),
     ]);
 
     assert_eq!(project.revision(1).unwrap(), Some(stored.clone()));
@@ -531,7 +530,14 @@ fn project_rejects_corrupt_adjacent_bytes_and_reads_large_files_exactly() {
     assert_eq!(error.to_string(), "invalid project file span digest");
     assert_eq!(calls.load(Ordering::Relaxed), 2);
     assert_eq!(&*project.read(third).unwrap(), &large);
-    assert_eq!(calls.load(Ordering::Relaxed), 3);
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+
+    let (cold_project, cold_calls) = project_requests([
+        suffix_get(&record),
+        record_get(record.len(), third.offset as usize, &large),
+    ]);
+    assert_eq!(&*cold_project.read(third).unwrap(), &large);
+    assert_eq!(cold_calls.load(Ordering::Relaxed), 2);
 }
 
 fn chunked_record(count: usize, final_size: usize) -> (Vec<u8>, Snapshot) {
@@ -571,16 +577,20 @@ fn chunked_file(snapshot: &Snapshot) -> &Blob {
 fn project_reads_isolated_chunk_ranges_exactly_and_caches_suffix_parts() {
     let (record, stored) = chunked_record(128, 4096);
     let blob = chunked_file(&stored);
-    let mut requests = vec![suffix_get(&record)];
-    for index in [105, 1, 2] {
-        let start = index * CHUNK_BYTES;
-        requests.push(record_get(
+    let isolated = 105 * CHUNK_BYTES;
+    let (project, calls) = project_requests([
+        suffix_get(&record),
+        record_get(
             record.len(),
-            start,
-            &record[start..start + CHUNK_BYTES],
-        ));
-    }
-    let (project, calls) = project_requests(requests);
+            isolated,
+            &record[isolated..isolated + CHUNK_BYTES],
+        ),
+        record_get(
+            record.len(),
+            CHUNK_BYTES,
+            &record[CHUNK_BYTES..3 * CHUNK_BYTES],
+        ),
+    ]);
     assert_eq!(project.revision(1).unwrap(), Some(stored.clone()));
     assert_eq!(
         read_range(&project, blob, (105 * CHUNK_BYTES + 1024) as u64, 4096).unwrap(),
@@ -591,7 +601,7 @@ fn project_reads_isolated_chunk_ranges_exactly_and_caches_suffix_parts() {
         read_range(&project, blob, (2 * CHUNK_BYTES - 2048) as u64, 4096).unwrap(),
         [vec![1; 2048], vec![2; 2048]].concat()
     );
-    assert_eq!(calls.load(Ordering::Relaxed), 4);
+    assert_eq!(calls.load(Ordering::Relaxed), 3);
     assert_eq!(
         read_range(&project, blob, (105 * CHUNK_BYTES + 2048) as u64, 4096).unwrap(),
         vec![105; 4096]
@@ -600,7 +610,7 @@ fn project_reads_isolated_chunk_ranges_exactly_and_caches_suffix_parts() {
         read_range(&project, blob, (127 * CHUNK_BYTES) as u64, 4096).unwrap(),
         vec![127; 4096]
     );
-    assert_eq!(calls.load(Ordering::Relaxed), 4);
+    assert_eq!(calls.load(Ordering::Relaxed), 3);
 }
 
 #[test]
@@ -1050,6 +1060,8 @@ fn project_checks_cached_siblings_when_a_historical_page_misses() {
 }
 
 mod claim;
+mod fetch;
 mod lazy;
 #[path = "../tests/support/mod.rs"]
 mod support;
+mod windows;

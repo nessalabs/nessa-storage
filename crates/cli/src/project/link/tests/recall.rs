@@ -10,7 +10,7 @@ use std::{
     time::Duration,
 };
 
-use nessa_storage_project::coordinated::{Client, Fault, Request, Response};
+use nessa_storage_project::coordinated::{Attr, Client, Fault, Kind, ROOT, Request, Response};
 
 use super::super::{RECALL, Remote, codec, frame, handshake, server::serve_peer};
 use super::{
@@ -234,4 +234,97 @@ fn expect_request(stream: &UnixStream, sequence: u64, request: &Request) {
 
 fn send_recall(stream: &UnixStream) {
     frame::write_frame(stream, RECALL, test_deadline()).unwrap();
+}
+
+#[test]
+fn spec_browse_003_recall() {
+    struct BrowsePeer {
+        pending: AtomicBool,
+        generation: AtomicU64,
+        observations: AtomicU64,
+        surrendered: mpsc::Sender<()>,
+    }
+
+    impl Client for BrowsePeer {
+        fn call(&self, request: &Request) -> Result<Response, Fault> {
+            match request {
+                Request::Browse(inner)
+                    if **inner
+                        == (Request::Attr {
+                            ino: ROOT,
+                            handle: None,
+                        }) =>
+                {
+                    assert!(!self.pending.load(Ordering::Acquire));
+                    self.observations.fetch_add(1, Ordering::AcqRel);
+                    let generation = self.generation.load(Ordering::Acquire);
+                    Ok(Response::Browsed {
+                        epoch: generation,
+                        delegated: true,
+                        reply: Box::new(root_attr(generation)),
+                    })
+                }
+                Request::YieldRead => {
+                    assert!(self.pending.swap(false, Ordering::AcqRel));
+                    self.generation.store(2, Ordering::Release);
+                    self.surrendered.send(()).unwrap();
+                    Ok(Response::Done)
+                }
+                _ => panic!("unexpected request: {request:?}"),
+            }
+        }
+
+        fn recall_pending(&self) -> bool {
+            self.pending.load(Ordering::Acquire)
+        }
+    }
+
+    fn root_attr(generation: u64) -> Response {
+        Response::Attr(Attr {
+            ino: ROOT,
+            kind: Kind::Directory,
+            size: 0,
+            executable: true,
+            linked: true,
+            generation,
+        })
+    }
+
+    let (client, server) = UnixStream::pair().unwrap();
+    let (surrendered, received) = mpsc::channel();
+    let peer = BrowsePeer {
+        pending: AtomicBool::new(false),
+        generation: AtomicU64::new(1),
+        observations: AtomicU64::new(0),
+        surrendered,
+    };
+    let attr = Request::Attr {
+        ino: ROOT,
+        handle: None,
+    };
+    thread::scope(|scope| {
+        let worker =
+            scope.spawn(|| serve_peer(&server, &peer, &AtomicBool::new(false), TEST_TIMEOUT));
+        handshake(&client, test_deadline()).unwrap();
+        let remote = Remote::from_stream(
+            client,
+            NO_HEARTBEAT,
+            TEST_TIMEOUT,
+            TEST_TIMEOUT,
+            Some(Arc::new(FakeClock::default())),
+        )
+        .unwrap();
+        assert_eq!(remote.call(&attr), Ok(root_attr(1)));
+        assert_eq!(remote.call(&attr), Ok(root_attr(1)));
+        assert_eq!(peer.observations.load(Ordering::Acquire), 1);
+        peer.pending.store(true, Ordering::Release);
+        received.recv_timeout(TEST_TIMEOUT).unwrap();
+        assert_eq!(remote.call(&attr), Ok(root_attr(2)));
+        assert_eq!(peer.observations.load(Ordering::Acquire), 2);
+        drop(remote);
+        assert_eq!(
+            worker.join().unwrap().unwrap_err().kind(),
+            ErrorKind::UnexpectedEof
+        );
+    });
 }

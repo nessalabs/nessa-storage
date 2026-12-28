@@ -1,19 +1,22 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 
 use crate::view::WeakProjectView;
 use crate::{Entry, ProjectView, Workspace};
 
 use super::directory::Cursor;
 use super::engine::{State, kind};
-use super::{Attr, Fault, Kind};
+use super::names::parent_name;
+use super::{Attr, Fault, Kind, WINDOW};
 
-const MAX_CACHED_PATHS: usize = 256;
+const MAX_CACHED_PATHS: usize = WINDOW + 2;
 const MAX_CACHED_CURSORS: usize = 32;
 
 #[derive(Default)]
 pub(super) struct Metadata {
     view: Option<WeakProjectView>,
-    paths: HashMap<String, Option<Facts>>,
+    paths: HashMap<Arc<str>, Option<Facts>>,
+    path_order: VecDeque<Arc<str>>,
     cursors: HashMap<String, Cursor>,
 }
 
@@ -45,11 +48,49 @@ impl Metadata {
             return Ok(*facts);
         }
         let facts = view.get(path)?.as_ref().map(Facts::from);
-        if self.paths.len() == MAX_CACHED_PATHS {
-            self.paths.clear();
-        }
-        self.paths.insert(path.to_owned(), facts);
+        self.insert_path(Arc::from(path), facts);
         Ok(facts)
+    }
+
+    pub(super) fn remember_page(
+        &mut self,
+        view: &ProjectView,
+        path: &str,
+        entries: &[(String, Facts)],
+    ) {
+        self.reset_for_view(view);
+        let directory = Facts::from(&Entry::Directory);
+        let mut page: Vec<(Arc<str>, Facts)> = Vec::with_capacity(entries.len() + 2);
+        if !path.is_empty() {
+            page.push((Arc::from(parent_name(path)), directory));
+        }
+        page.push((Arc::from(path), directory));
+        let prefix = if path.is_empty() {
+            String::new()
+        } else {
+            format!("{path}/")
+        };
+        page.extend(
+            entries
+                .iter()
+                .map(|(name, facts)| (Arc::from(format!("{prefix}{name}")), *facts)),
+        );
+        for (path, _) in &page {
+            self.paths.remove(path);
+        }
+        self.path_order.retain(|path| self.paths.contains_key(path));
+        for (path, facts) in page {
+            self.insert_path(path, Some(facts));
+        }
+    }
+
+    fn insert_path(&mut self, path: Arc<str>, facts: Option<Facts>) {
+        if self.paths.len() == MAX_CACHED_PATHS {
+            let oldest = self.path_order.pop_front().expect("full path cache");
+            self.paths.remove(&oldest);
+        }
+        self.path_order.push_back(path.clone());
+        self.paths.insert(path, facts);
     }
 
     pub(super) fn first_cursor(&mut self, view: &ProjectView, path: &str) -> Option<Cursor> {
@@ -80,6 +121,7 @@ impl Metadata {
             .is_some_and(|cached| cached.matches(view))
         {
             self.paths.clear();
+            self.path_order.clear();
             self.cursors.clear();
             self.view = Some(view.downgrade());
         }

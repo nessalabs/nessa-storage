@@ -110,10 +110,36 @@ fn read_checked_range(
     };
     let first = start / CHUNK_BYTES;
     let last = (end - 1) / CHUNK_BYTES;
+    let parts = &parts[first..=last];
+    let mut spans = parts.iter().filter_map(|part| match part {
+        Blob::Stored(span) => Some(*span),
+        _ => None,
+    });
+    let mut fetched = match (spans.next(), spans.next()) {
+        (Some(a), Some(b)) => {
+            let spans: Vec<_> = [a, b].into_iter().chain(spans).collect();
+            let data = store.read_verified_batch(&spans)?;
+            if data.len() != spans.len() {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidData,
+                    "invalid project file batch size",
+                ));
+            }
+            Some(data.into_iter())
+        }
+        _ => None,
+    };
     let mut bytes = Vec::with_capacity(end - start);
-    for (index, part) in parts[first..=last].iter().enumerate() {
+    for (index, part) in parts.iter().enumerate() {
         let chunk_start = (first + index) * CHUNK_BYTES;
-        let data = read_leaf(store, part)?;
+        let data = match (part, fetched.as_mut()) {
+            (Blob::Stored(span), Some(fetched)) => {
+                let data = fetched.next().expect("one result for each stored span");
+                verify_size(span.size, data.len())?;
+                data
+            }
+            _ => read_leaf(store, part)?,
+        };
         bytes.extend_from_slice(
             &data[start.saturating_sub(chunk_start)..(end - chunk_start).min(data.len())],
         );

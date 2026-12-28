@@ -128,10 +128,29 @@ mod tests {
         request: Request,
         reply: Result<Response, Fault>,
     ) -> Result<Response, Fault> {
+        let wrapped = cache.clock.is_some() && request.browsable();
+        let expected = if wrapped {
+            Request::Browse(Box::new(request.clone()))
+        } else {
+            request.clone()
+        };
         let mut reply = Some(reply);
         let result = cache.call(&request, |wire| {
-            assert_eq!(*wire, request);
-            let response = reply.take().expect("one exchange per request");
+            assert_eq!(*wire, expected);
+            let response = reply
+                .take()
+                .expect("one exchange per request")
+                .map(|response| {
+                    if wrapped {
+                        Response::Browsed {
+                            epoch: 0,
+                            delegated: true,
+                            reply: Box::new(response),
+                        }
+                    } else {
+                        response
+                    }
+                });
             if let Ok(response) = &response {
                 assert!(wire.accepts(response), "invalid fixture reply for {wire:?}");
             }
@@ -307,6 +326,31 @@ mod tests {
                 "local directory hit surrendered the grant"
             )),
             Ok(data)
+        );
+    }
+
+    #[test]
+    fn caller_envelope_cannot_close_a_cached_listing() {
+        let mut cache = ReadCache::new(Some(Arc::new(FixedClock)));
+        let handle = 1;
+        open(&mut cache, ROOT, handle, 3);
+        let close = Request::Close { ino: ROOT, handle };
+        let envelope = Request::Browse(Box::new(close.clone()));
+        assert_eq!(
+            cache.call(&envelope, |_| panic!(
+                "caller envelope reached the connection"
+            )),
+            Err(Fault::Invalid),
+        );
+        local(&mut cache, ROOT, handle, 2, 1);
+
+        assert_eq!(
+            exchange(&mut cache, close, Ok(Response::Done)),
+            Ok(Response::Done)
+        );
+        assert_eq!(
+            exchange(&mut cache, read(ROOT, handle, 2), Err(Fault::BadHandle)),
+            Err(Fault::BadHandle),
         );
     }
 

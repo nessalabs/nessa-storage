@@ -23,7 +23,7 @@ mod tests;
 pub(super) use server::serve;
 pub(super) use socket::BoundSocket;
 
-const PROTOCOL_VERSION: &[u8] = b"nessa-storage-coordinator/3";
+const PROTOCOL_VERSION: &[u8] = b"nessa-storage-coordinator/4";
 pub(super) const RECALL: &[u8] = b"recall";
 const HEARTBEAT: Duration = Duration::from_secs(3);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(12);
@@ -130,14 +130,10 @@ impl Connection {
             let response = Self::exchange(stream, wire_request, &body, sequence, deadline)
                 .map_err(|_| Fault::Disconnected)?;
             next = sequence.checked_add(1);
-            watch_until = matches!(
-                response,
-                Ok(Response::Data {
-                    delegated: true,
-                    ..
-                })
-            )
-            .then(|| Instant::now() + SERVER_WINDOW);
+            watch_until = response
+                .as_ref()
+                .is_ok_and(Response::delegated)
+                .then(|| Instant::now() + SERVER_WINDOW);
             response
         });
         match next {

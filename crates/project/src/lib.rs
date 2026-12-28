@@ -53,6 +53,11 @@ pub trait Store: Send + Sync {
         verify_span(span, &data)?;
         Ok(data)
     }
+
+    /// Returns verified leaves in the same order as the requested spans.
+    fn read_verified_batch(&self, spans: &[Span]) -> io::Result<Vec<Arc<[u8]>>> {
+        spans.iter().map(|span| self.read_verified(*span)).collect()
+    }
 }
 
 pub enum Publish {

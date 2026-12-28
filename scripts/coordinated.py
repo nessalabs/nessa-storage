@@ -11,7 +11,9 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
+from http.client import HTTPConnection
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 SEED = b"0000000000000000"
@@ -234,6 +236,11 @@ def check_attributes(path, size, executable):
     assert bool(attributes.st_mode & stat.S_IXUSR) == executable, (path, attributes.st_mode)
 
 
+def warm_attributes(path, size, executable):
+    for _ in range(3):
+        check_attributes(path, size, executable)
+
+
 def metadata_edits(alice, bob):
     view, peer = (root / DIRECTORY for root in (alice, bob))
     peer.mkdir()
@@ -259,17 +266,28 @@ def metadata_edits(alice, bob):
         check_attributes(view / created, 0, False)
         check_listing(listing(view), original | {created})
 
+        warm_attributes(view / source, len(SEED), False)
         (peer / source).chmod(0o700)
-        check_attributes(view / source, len(SEED), True)
         with descriptor(peer / source, os.O_WRONLY) as writer:
+            warm_attributes(view / source, len(SEED), True)
             os.ftruncate(writer, 7)
-        check_attributes(view / source, 7, True)
 
+        warm_attributes(view / source, 7, True)
         (peer / source).rename(peer / target)
         expect_error({errno.ENOENT}, (view / source).stat)
         check_attributes(view / target, 7, True)
         check_listing(listing(view), final | {removed})
 
+        replacement = peer / source
+        replacement.write_bytes(REPLACEMENT)
+        warm_attributes(view / source, len(REPLACEMENT), False)
+        warm_attributes(view / target, 7, True)
+        replacement.replace(peer / target)
+        expect_error({errno.ENOENT}, (view / source).stat)
+        check_attributes(view / target, len(REPLACEMENT), False)
+        check_listing(listing(view), final | {removed})
+
+        warm_attributes(view / removed, 0, False)
         (peer / removed).unlink()
         expect_error({errno.ENOENT}, (view / removed).stat)
         check_listing(listing(view), final)
@@ -277,7 +295,7 @@ def metadata_edits(alice, bob):
             check_listing([first, *(entry.name for entry in held)], original)
     with descriptor(peer / target, os.O_RDONLY) as fd:
         os.fsync(fd)
-    assert (view / target).read_bytes() == SEED[:7]
+    assert (view / target).read_bytes() == REPLACEMENT
     return final
 
 
@@ -426,6 +444,70 @@ def conflict_write_timings(reader_path, writer_path, label, data):
     report(label, "4 KiB peer pwrite after repeated pread", samples)
 
 
+def content_matches(root, marker):
+    matches = {}
+    for directory, _, filenames in os.walk(root):
+        for filename in filenames:
+            path = Path(directory) / filename
+            data = path.read_bytes()
+            matches[path.relative_to(root)] = (
+                () if b"\x00" in data else
+                tuple(line for line, text in enumerate(data.splitlines(), 1) if marker in text)
+            )
+    return matches
+
+
+def browse_timings(alice, bob, label):
+    marker = b"coordinated browse sample"
+    background = b"Repeated synthetic filesystem search input.\n"
+    fixture = bob / "browse"
+    payloads = (
+        (background * 80 + marker + b"\n" + background * 79 + marker + b"\n", (81, 161)),
+        (background * 160, ()),
+        (bytes(range(256)) * 24 + marker, ()),
+        (bytes(range(255, -1, -1)) * 24, ()),
+    )
+    expected = {}
+    for shelf in range(4):
+        for group in range(3):
+            branch = Path(f"shelf-{shelf}") / f"group-{group}" / "items"
+            (fixture / branch).mkdir(parents=True)
+            for number, (payload, lines) in enumerate(payloads):
+                name = branch / f"entry-{number}.dat"
+                (fixture / name).write_bytes(payload)
+                expected[name] = lines
+    with descriptor(fixture, os.O_RDONLY | os.O_DIRECTORY) as fd:
+        os.fsync(fd)
+
+    stat_target = next(iter(expected))
+    expected_size = len(payloads[0][0])
+    match_count = sum(len(lines) for lines in expected.values())
+    roots = [(bob, label)]
+    if alice != bob:
+        roots = [(bob, f"{label} (validating)"), (alice, f"{label} (delegated)")]
+    for root, name in roots:
+        path = root / fixture.name / stat_target
+        warm_attributes(path, expected_size, False)
+        samples = []
+        for _ in range(128):
+            start = time.perf_counter_ns()
+            attributes = path.stat()
+            samples.append(time.perf_counter_ns() - start)
+            assert stat.S_ISREG(attributes.st_mode) and attributes.st_size == expected_size, path
+            assert not attributes.st_mode & stat.S_IXUSR, path
+        report(name, "repeated stat of one nested file", samples)
+
+        search_root = root / fixture.name
+        assert content_matches(search_root, marker) == expected
+        samples = []
+        for _ in range(12):
+            start = time.perf_counter_ns()
+            observed = content_matches(search_root, marker)
+            samples.append(time.perf_counter_ns() - start)
+            assert observed == expected
+        report(name, f"recursive content search of {len(expected)} files, {match_count} matches", samples)
+
+
 def discovery_timings(alice, bob, label, names):
     path = bob / DIRECTORY
     check_listing(listing(path), names)
@@ -507,6 +589,7 @@ def exercise(alice, bob, label=None, project=None):
     sequential_changes(alice, bob)
     if label:
         discovery_timings(alice, bob, label, names)
+        browse_timings(alice, bob, label)
         timings(alice, bob, label, append_samples)
     return revision
 
@@ -523,7 +606,54 @@ def initialize(bucket):
     s3.create_bucket(Bucket=bucket)
 
 
-def restart_checkpoint(alice, bob, coordinator, container):
+def publication_relay(upstream_port, work):
+    upstream_url = f"http://127.0.0.1:{upstream_port}"
+
+    class Relay(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        timeout = 5
+
+        def log_message(self, *_):
+            pass
+
+        def forward(self):
+            if not self.path.startswith(f"{upstream_url}/"):
+                self.send_error(400, "Unexpected publication relay destination")
+                return
+            path = self.path.removeprefix(upstream_url)
+            body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            if self.command == "PUT" and (work / "refuse-publications").exists():
+                self.send_error(403, "Publication refused")
+                (work / "publication-refused").touch()
+                return
+
+            headers = {
+                key: value for key, value in self.headers.items()
+                if key.lower() not in {"connection", "expect"}
+            }
+            with closing(HTTPConnection("127.0.0.1", upstream_port, timeout=5)) as upstream:
+                upstream.request(self.command, path, body=body or None, headers=headers)
+                with upstream.getresponse() as response:
+                    data = response.read()
+                    self.send_response_only(response.status)
+                    for key, value in response.getheaders():
+                        if key.lower() not in {"connection", "content-length", "transfer-encoding"}:
+                            self.send_header(key, value)
+                    size = response.getheader("Content-Length", "0") if self.command == "HEAD" else len(data)
+                    self.send_header("Content-Length", str(size))
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.write(data)
+                    self.close_connection = True
+
+        do_GET = do_HEAD = do_PUT = forward
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Relay) as server:
+        print(f"http://127.0.0.1:{server.server_port}", flush=True)
+        server.serve_forever()
+
+
+def restart_checkpoint(alice, bob, coordinator, work):
     directory = bob / METADATA_CHECKPOINT
     directory.mkdir()
     before, after = (directory / name for name in (METADATA_BEFORE, METADATA_AFTER))
@@ -538,14 +668,24 @@ def restart_checkpoint(alice, bob, coordinator, container):
         write_at(writer, RECOVERY_BASE, 0)
         os.fsync(writer)
         assert (bob / "recovered.bin").read_bytes() == RECOVERY_BASE
-        subprocess.run(["docker", "pause", container], check=True, stdout=subprocess.DEVNULL, timeout=10)
+        (work / "refuse-publications").touch()
         write_at(writer, RECOVERED, 0)
+        warm_attributes(peer / before.name, len(METADATA_BASE), False)
         before.rename(after)
+        expect_error({errno.ENOENT}, (peer / before.name).stat)
+        warm_attributes(peer / after.name, len(METADATA_BASE), False)
         after.chmod(0o700)
         with descriptor(after, os.O_WRONLY) as fd:
+            warm_attributes(peer / after.name, len(METADATA_BASE), True)
             os.ftruncate(fd, 0)
             write_at(fd, METADATA_RECOVERED, 0)
         check_checkpoint_metadata(alice)
+    deadline = time.monotonic() + 10
+    while not (work / "publication-refused").exists():
+        if time.monotonic() >= deadline:
+            raise AssertionError("Coordinator never attempted publication after the checkpoint")
+        time.sleep(0.01)
+    print("Observed a refused publication before coordinator SIGKILL.", flush=True)
     os.kill(coordinator, signal.SIGKILL)
 
 
@@ -619,6 +759,8 @@ if __name__ == "__main__":
     phase, *args = sys.argv[1:]
     if phase == "init":
         initialize(*args)
+    elif phase == "publication-relay":
+        publication_relay(int(args[0]), Path(args[1]))
     elif phase == "native":
         root = Path(args[0])
         exercise(root, root, "Native ext4")
@@ -631,7 +773,7 @@ if __name__ == "__main__":
                 revision = exercise(alice, bob, label, (binary, uri))
                 Path(checkpoint).write_text(str(revision), encoding="ascii")
             case "checkpoint":
-                restart_checkpoint(alice, bob, int(args[2]), args[3])
+                restart_checkpoint(alice, bob, int(args[2]), Path(args[3]))
             case "published":
                 verify_publication(*args[2:])
             case "fenced":

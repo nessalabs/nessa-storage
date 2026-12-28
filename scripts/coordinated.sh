@@ -44,6 +44,7 @@ bucket=nessa-storage-coordinated
 uri="s3://$bucket/workload"
 declare -A mounts=()
 coordinator=
+relay=
 directories=(alice bob ordinary)
 
 is_mounted() {
@@ -60,6 +61,29 @@ is_mounted() {
     return 1
 }
 
+start_publication_relay() {
+    local attempt
+    python3 -E "$scripts/coordinated.py" publication-relay "${endpoint##*:}" "$work" \
+        > "$work/relay-endpoint" 2> "$work/relay.log" &
+    relay=$!
+    for ((attempt = 0; attempt < 50; attempt++)); do
+        kill -0 "$relay" 2>/dev/null || fail 'Publication relay exited before startup.'
+        if [[ -s $work/relay-endpoint ]]; then
+            return
+        fi
+        sleep 0.1
+    done
+    fail 'Publication relay did not become ready.'
+}
+
+stop_publication_relay() {
+    if [[ $relay ]]; then
+        kill -TERM "$relay" 2>/dev/null || true
+        wait "$relay" 2>/dev/null || true
+        relay=
+    fi
+}
+
 cleanup() {
     local status=$? name pid log
     trap - EXIT
@@ -67,9 +91,7 @@ cleanup() {
         kill -KILL "$coordinator" 2>/dev/null || true
         wait "$coordinator" 2>/dev/null || true
     fi
-    if [[ -s $cidfile ]]; then
-        timeout 5s docker unpause "$(< "$cidfile")" >/dev/null 2>&1 || true
-    fi
+    stop_publication_relay
     for name in "${directories[@]}"; do
         if is_mounted "$work/$name"; then
             timeout 5s fusermount3 -u -- "$work/$name" ||
@@ -111,8 +133,12 @@ trap 'exit 143' TERM
 
 start_coordinator() {
     local attempt
-    "$NESSA_BIN" project serve "$uri" "$socket" --journal "$journal" --agent coordinator \
-        >> "$work/coordinator.log" 2>&1 &
+    (
+        if [[ ${1:-} ]]; then
+            export HTTP_PROXY="$1" http_proxy="$1" NO_PROXY= no_proxy=
+        fi
+        exec "$NESSA_BIN" project serve "$uri" "$socket" --journal "$journal" --agent coordinator
+    ) >> "$work/coordinator.log" 2>&1 &
     coordinator=$!
     for ((attempt = 0; attempt < 200; attempt++)); do
         kill -0 "$coordinator" 2>/dev/null || fail 'Coordinator exited before startup.'
@@ -231,9 +257,16 @@ if is_mounted "$work/ordinary"; then
     fail 'The ordinary client mounted a coordinated project.'
 fi
 
-workload checkpoint "$coordinator" "$(< "$cidfile")"
+stop_mount alice
+stop_mount bob
+stop_coordinator
+start_publication_relay
+start_coordinator "$(< "$work/relay-endpoint")"
+start_mount alice
+start_mount bob
+workload checkpoint "$coordinator" "$work"
 wait_for_crash
-timeout 10s docker unpause "$(< "$cidfile")" >/dev/null
+stop_publication_relay
 workload published "$NESSA_BIN" "$uri"
 workload fenced
 stop_mount alice 1
@@ -259,4 +292,4 @@ workload verify-delegation-restart
 stop_mount alice
 stop_mount bob
 stop_coordinator
-printf 'Coordinated mounts passed directory, metadata, streaming, lock, restart, history and read delegation checks.\n'
+printf 'Coordinated mounts passed directory, metadata, streaming, lock, restart, history and delegation checks.\n'

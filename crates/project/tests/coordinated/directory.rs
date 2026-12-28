@@ -1,7 +1,7 @@
 use std::io;
 use std::ops::Bound::{Included, Unbounded};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use nessa_storage_project::coordinated::{
     Client, Coordinator, Fault, Kind, ROOT, Request, Response, Row, WINDOW,
@@ -16,6 +16,7 @@ use super::fixture::{File, Fixture, MemoryJournal, TestClock, attr, lookup, rena
 struct DirectoryIndex {
     tree: Tree,
     fail_next_scan: AtomicBool,
+    gets: AtomicUsize,
 }
 
 impl DirectoryIndex {
@@ -23,6 +24,7 @@ impl DirectoryIndex {
         let index = Arc::new(Self {
             tree,
             fail_next_scan: AtomicBool::new(false),
+            gets: AtomicUsize::new(0),
         });
         let workspace = Workspace::open(
             index.clone(),
@@ -54,6 +56,7 @@ impl ProjectIndex for DirectoryIndex {
     }
 
     fn get(&self, path: &str) -> io::Result<Option<Entry>> {
+        self.gets.fetch_add(1, Ordering::SeqCst);
         Ok(self.tree.get(path).cloned())
     }
 
@@ -329,4 +332,196 @@ fn spec_meta_001_snapshot() {
     new_dir.close(&right);
     opened.close(&left);
     assert_eq!(left.call(&parent_attr), Err(Fault::Stale));
+}
+
+#[test]
+fn spec_pack_001_fields() {
+    let mut tree = Tree::from([
+        ("listing".into(), Entry::Directory),
+        ("listing/dir".into(), Entry::Directory),
+        (
+            "listing/readme".into(),
+            Entry::File {
+                blob: local_blob(b"note".to_vec()),
+                executable: false,
+            },
+        ),
+        (
+            "listing/tool".into(),
+            Entry::File {
+                blob: local_blob(b"payload".to_vec()),
+                executable: true,
+            },
+        ),
+    ]);
+    let filler_names: Vec<_> = (0..WINDOW + 3).map(|n| format!("filler-{n:04}")).collect();
+    tree.extend(
+        filler_names
+            .iter()
+            .cloned()
+            .map(|name| (name, Entry::Directory)),
+    );
+    let (index, coordinator) = DirectoryIndex::start(tree);
+    let client = coordinator.connect().unwrap();
+    let listing = attr(&client, &lookup(ROOT, "listing"));
+    let (directory, prefetched) = open_directory(&client, listing.ino);
+    assert!(prefetched.is_none());
+    let cold = rows(&client, directory, 0);
+
+    for name in filler_names {
+        attr(&client, &lookup(ROOT, &name));
+    }
+    index.fail_next_scan.store(true, Ordering::SeqCst);
+    let before_open = index.gets.load(Ordering::SeqCst);
+    let (warm_directory, prefetched) = open_directory(&client, listing.ino);
+    let warm = prefetched.unwrap();
+    assert_eq!(index.gets.load(Ordering::SeqCst), before_open + 1);
+    assert!(index.fail_next_scan.load(Ordering::SeqCst));
+    assert_eq!(
+        cold.iter()
+            .map(|row| (&row.name, row.kind))
+            .collect::<Vec<_>>(),
+        warm.iter()
+            .map(|row| (&row.name, row.kind))
+            .collect::<Vec<_>>(),
+    );
+    let expected = [
+        ("dir", Kind::Directory, 0, true),
+        ("readme", Kind::File, 4, false),
+        ("tool", Kind::File, 7, true),
+    ];
+    assert_eq!(warm.len(), expected.len() + 2);
+    let before_lookup = index.gets.load(Ordering::SeqCst);
+    for (row, (name, kind, size, executable)) in warm[2..].iter().zip(expected) {
+        assert_eq!((row.name.as_str(), row.kind), (name, kind));
+        assert_eq!(
+            client.call(&Request::Attr {
+                ino: row.ino,
+                handle: None
+            }),
+            Err(Fault::Stale)
+        );
+        let actual = attr(&client, &lookup(listing.ino, &row.name));
+        assert_ne!(actual.ino, row.ino);
+        assert_eq!(
+            (actual.kind, actual.size, actual.executable),
+            (kind, size, executable)
+        );
+    }
+    assert_eq!(index.gets.load(Ordering::SeqCst), before_lookup);
+    warm_directory.close(&client);
+    directory.close(&client);
+}
+
+#[test]
+fn spec_pack_001_stale() {
+    let entry = Entry::File {
+        blob: local_blob(b"old".to_vec()),
+        executable: false,
+    };
+    let (_, coordinator) = DirectoryIndex::start(Tree::from([
+        ("listing".into(), Entry::Directory),
+        ("listing/edited".into(), entry.clone()),
+        ("listing/replaced".into(), entry),
+    ]));
+    let reader = coordinator.connect().unwrap();
+    let writer = coordinator.connect().unwrap();
+    let listing = attr(&reader, &lookup(ROOT, "listing"));
+    let edited = attr(&writer, &lookup(listing.ino, "edited"));
+    let replaced = attr(&writer, &lookup(listing.ino, "replaced"));
+    let (old, prefetched) = open_directory(&reader, listing.ino);
+    assert!(prefetched.is_none());
+
+    let changed = attr(
+        &writer,
+        &Request::SetAttr {
+            ino: edited.ino,
+            handle: None,
+            size: Some(6),
+            executable: Some(true),
+        },
+    );
+    assert_eq!((changed.size, changed.executable), (6, true));
+    assert_eq!(
+        writer.call(&unlink(listing.ino, "replaced")),
+        Ok(Response::Done)
+    );
+    let replacement = attr(
+        &writer,
+        &Request::Mkdir {
+            parent: listing.ino,
+            name: "replaced".into(),
+        },
+    );
+    assert_ne!(replacement.ino, replaced.ino);
+
+    let (current, prefetched) = open_directory(&reader, listing.ino);
+    assert!(prefetched.is_none());
+    assert_eq!(rows(&reader, current, 0)[3].kind, Kind::Directory);
+    let stale = rows(&reader, old, 0);
+    assert_eq!(
+        (stale[2].name.as_str(), stale[2].kind),
+        ("edited", Kind::File)
+    );
+    assert_eq!(
+        (stale[3].name.as_str(), stale[3].kind),
+        ("replaced", Kind::File)
+    );
+    assert_eq!(attr(&reader, &lookup(listing.ino, "edited")), changed);
+    assert_eq!(attr(&reader, &lookup(listing.ino, "replaced")), replacement);
+    let (warm, prefetched) = open_directory(&reader, listing.ino);
+    assert_eq!(prefetched.unwrap()[3].kind, Kind::Directory);
+    warm.close(&reader);
+    current.close(&reader);
+    old.close(&reader);
+}
+
+#[test]
+fn spec_pack_001_bounds() {
+    let mut tree = Tree::from([
+        ("parent".into(), Entry::Directory),
+        ("parent/listing".into(), Entry::Directory),
+    ]);
+    tree.extend(
+        (0..2 * WINDOW - 2).map(|n| (format!("parent/listing/entry-{n:04}"), Entry::Directory)),
+    );
+    let (index, coordinator) = DirectoryIndex::start(tree);
+    let client = coordinator.connect().unwrap();
+    let parent = attr(&client, &lookup(ROOT, "parent"));
+    let listing = attr(&client, &lookup(parent.ino, "listing"));
+    let (directory, prefetched) = open_directory(&client, listing.ino);
+    assert!(prefetched.is_none());
+    assert_eq!(rows(&client, directory, 0).len(), WINDOW);
+    let before_page = index.gets.load(Ordering::SeqCst);
+    let tail = rows(&client, directory, WINDOW);
+    assert_eq!(tail.len(), WINDOW);
+
+    let before_lookup = index.gets.load(Ordering::SeqCst);
+    assert_eq!(before_lookup, before_page + 2);
+    for ino in [parent.ino, listing.ino] {
+        assert_eq!(
+            attr(&client, &Request::Attr { ino, handle: None }).kind,
+            Kind::Directory
+        );
+    }
+    for row in &tail {
+        assert_eq!(
+            attr(&client, &lookup(listing.ino, &row.name)).kind,
+            Kind::Directory
+        );
+    }
+    assert_eq!(index.gets.load(Ordering::SeqCst), before_lookup);
+
+    let (other, first) = open_directory(&client, listing.ino);
+    assert_eq!(first.unwrap().len(), WINDOW);
+    let before_suffix = index.gets.load(Ordering::SeqCst);
+    assert_eq!(rows(&client, directory, 2 * WINDOW - 1), tail[WINDOW - 1..]);
+    assert_eq!(index.gets.load(Ordering::SeqCst), before_suffix);
+    assert_eq!(
+        attr(&client, &lookup(listing.ino, &tail[0].name)).kind,
+        Kind::Directory
+    );
+    assert_eq!(index.gets.load(Ordering::SeqCst), before_suffix + 3);
+    other.close(&client);
+    directory.close(&client);
 }
