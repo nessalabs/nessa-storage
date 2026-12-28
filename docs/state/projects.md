@@ -5,7 +5,7 @@ kind: statechart
 status: implemented
 summary: A coordinator orders live file operations. Independent mounts exchange revisions. Both recover pending changes from private journals.
 parent: storage
-sourceRevision: "f95d5f875281a106be6cd4995d6b56dd88d6b86a"
+sourceRevision: "ab19d9747532aa2ac4b2eb591d664b0d65d6fd21"
 sources:
   - crates/cli/src/project/clock.rs
   - crates/cli/src/project/link.rs
@@ -18,6 +18,12 @@ sources:
   - crates/cli/src/project/link/tests/recall.rs
   - crates/project/src/coordinated/cache/tests.rs
   - design/features/storage/metadata.md
+  - design/features/storage/browse.md
+  - crates/project/src/coordinated/cache/browse/tests.rs
+  - crates/project/tests/coordinated/browse.rs
+  - crates/s3/src/project/tests.rs
+  - crates/s3/src/tests/windows.rs
+  - crates/s3/src/tests/fetch.rs
   - crates/core/src/identity.rs
   - crates/core/tests/identity.rs
   - crates/journal/src/coordinator_identity.rs
@@ -27,6 +33,7 @@ sources:
   - crates/project/src/coordinated.rs
   - crates/project/src/coordinated/directory.rs
   - crates/project/src/coordinated/cache.rs
+  - crates/project/src/coordinated/cache/browse.rs
   - crates/project/src/coordinated/cache/listing.rs
   - crates/project/src/coordinated/cache/stream.rs
   - crates/project/src/coordinated/metadata.rs
@@ -70,6 +77,7 @@ sources:
   - crates/records/src/pages/tests.rs
   - crates/records/src/tests.rs
   - crates/s3/src/project.rs
+  - crates/s3/src/project/fetch.rs
   - crates/s3/src/project/index.rs
   - crates/s3/src/tests.rs
   - crates/s3/src/tests/lazy.rs
@@ -145,7 +153,7 @@ The [scenarios](../../design/features/storage/coordination.md) cover admission, 
 
 ### Live directory handles
 
-A new lookup checks the current [workspace view](../../crates/project/src/view.rs). The [metadata cache](../../crates/project/src/coordinated/metadata.rs) can reuse a name, its absence, or a file's size and executable bit within that view. The registry still owns live bindings and generations. A change in any part of the view invalidates the cached facts and first pages together.
+A lookup reaching the coordinator checks the current [workspace view](../../crates/project/src/view.rs). The [metadata cache](../../crates/project/src/coordinated/metadata.rs) can reuse a name, its absence, or a file's size and executable bit within that view. The cursor packs the same facts with each name and populates the server cache from current pages. The registry owns live bindings and generations. A change in any part of the view invalidates the cached facts and first pages together.
 
 ```mermaid card=lifecycle title="Directory window"
 stateDiagram-v2
@@ -172,6 +180,38 @@ stateDiagram-v2
 ```
 
 An old handle can still list a name after a peer removes it. A fresh open sees the changed view. The first demand can populate the server's first page only if the handle still refers to the current snapshot. The client checks [page boundaries](../../crates/project/src/coordinated/cache/listing.rs) before treating a short reply as the end. See the [directory scenarios](../../crates/project/tests/coordinated/directory.rs) and [feature plan](../../design/features/storage/metadata.md).
+
+### Directory permission
+
+A lookup can reuse an existing binding when the parent and child have live support in this session. Root is permanent. A hit adds a local reference. Forget pays off those references before releasing the server's count. The [client cache](../../crates/project/src/coordinated/cache/browse.rs) keeps that accounting even when it evicts the name.
+
+```mermaid card=lifecycle title="Directory permission"
+stateDiagram-v2
+    [*] --> Online
+    Online --> Checking: send an eligible operation
+    Checking --> Protected: verified reply and grant before local deadline
+    Checking --> Online: no grant or ordinary refusal
+    Protected --> Protected: supported name or linked attribute hit
+    Protected --> Checking: surrender and send another eligible operation
+    Protected --> Online: expiry or another wire operation
+    Protected --> Returning: idle recall
+    Returning --> Online: surrender acknowledged
+    Returning --> Fenced: uncertain return
+    Checking --> Fenced: lost or invalid response
+    Protected --> Fenced: connection failure detected
+    Fenced --> [*]: remount
+    class Online start
+    class Checking working
+    class Protected done
+    class Returning working
+    class Fenced uncertain
+```
+
+Every logical mutation conflicts with directory permission. A new epoch drops saved observations. A file grant and a directory grant share one slot. Neither authorizes the other. The [session tests](../../crates/project/tests/coordinated/browse.rs) exercise orphaned identities and writer admission. The [feature plan](../../design/features/storage/browse.md) links the remaining cases.
+
+### Reading stored ranges
+
+The [S3 adapter](../../crates/s3/src/project/fetch.rs) groups missing immutable spans by revision and offset and joins adjacent ranges. It checks the response validator and range, verifies each demanded leaf and restores caller order. Up to four batch workers may read in parallel per store. A failure drains started work and returns an error. Bytes from neighboring files can serve a later read only after that span passes its own checks. The [measured transfers](../design.md#directory-delegations-and-storage-traffic) include ordinary directory search and a fragmented binary.
 
 ### Read permission
 
@@ -227,7 +267,7 @@ stateDiagram-v2
 
 A [recall message](../../crates/cli/src/project/link/recall.rs) asks the holder to surrender permission. Only an ordered request after client surrender, or expiry, releases the writer. A notice can cross an ordinary request that has already surrendered the permission. A heartbeat alone never surrenders it. If a notice arrives during a heartbeat the client explicitly returns permission with its own request deadline. The [socket tests](../../crates/cli/src/project/link/tests/recall.rs) cover delayed and malformed replies.
 
-While a writer waits, the [coordinator](../../crates/project/src/coordinated/engine.rs) releases the operation lock and suppresses new grants. Validation continues. On a disconnect, it preserves the latest outstanding deadline across disconnected sessions before releasing any handles. Until then even a new inode binding is protected. The [ordering tests](../../crates/project/tests/coordinated/leases.rs) exercise wait and recovery paths from the [delegation plan](../../design/features/storage/delegation.md). The [two-mount test](../../scripts/coordinated.py) verifies bytes through open descriptors and after restart.
+While a writer waits, the [coordinator](../../crates/project/src/coordinated/engine.rs) releases the operation lock and suppresses new grants. Validation continues. On a disconnect, it keeps the latest outstanding deadline for each kind of grant across disconnected sessions. A directory grant protects even a replacement inode binding until that deadline. The [ordering tests](../../crates/project/tests/coordinated/leases.rs) exercise wait and recovery paths from the [delegation plan](../../design/features/storage/delegation.md). The [two-mount test](../../scripts/coordinated.py) verifies bytes through open descriptors and after restart.
 
 ## Independent mounts
 

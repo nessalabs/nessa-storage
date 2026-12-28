@@ -40,7 +40,7 @@ mkdir -p "$HOME/live-project"
 ./target/release/nessa-storage project attach "$HOME/.nessa-live/project.sock" "$HOME/live-project"
 ```
 
-The server can return the first directory page when opening a directory it has already listed. A directory handle keeps its original listing. Reopen it to see a peer's changes. New lookups and file attributes still go to the server. Sequential reads can bring back more of the last 64 KiB chunk already needed for the read. These caches use memory only.
+The server can return the first directory page when opening a directory it has already listed. A directory handle keeps its original listing. Reopen it to see a peer's changes. The server packs sizes, types and executable bits with the names it lists. By default every live lookup and attribute check still reaches the server. Sequential reads can bring back more of the last 64 KiB chunk already needed for the read. These caches use memory only.
 
 By default, a repeat read asks the coordinator whether the saved bytes still match the file. This saves bandwidth. On Linux, for bursts of reads on the same open file, you can use this attach command instead.
 
@@ -48,9 +48,11 @@ By default, a repeat read asks the coordinator whether the saved bytes still mat
 ./target/release/nessa-storage project attach --read-delegations "$HOME/.nessa-live/project.sock" "$HOME/live-project"
 ```
 
+This option also lets the mount reuse linked names and attributes it has already looked up, including parent directories. A writer can request those permissions back before changing any name or file. A first lookup, a negative result and an attribute check by open handle still go to the server. The cache works with ordinary directories, including trees without version control.
+
 A second read inside a saved range can grant brief permission for local reads. A waiting writer asks the reader to return that permission early. If the reader is unreachable, the writer still waits for the 160 ms protection interval to expire. Leave this option off for contended files or if the client's elapsed clock could freeze, roll back or advance at less than half the server's rate, including during VM suspension or migration. See [timing assumptions and measurements](docs/design.md#delegated-reads-on-a-live-checkout).
 
-Upgrade both ends together. Attach checks coordinator protocol 3 before mounting. See [metadata, read-ahead and early recall](docs/design.md#directory-opens-sequential-reads-and-early-recall) for measurements and limits. Before any downgrade, unmount every client, stop the coordinator and allow at least 160 ms for outstanding permissions to expire. Never restart an older coordinator while clients could still be using grants.
+Upgrade both ends together. Attach checks coordinator protocol 4 before mounting. See [directory caching, search and transfer measurements](docs/design.md#directory-delegations-and-storage-traffic) for measurements and limits. Before any downgrade, unmount every client, stop the coordinator and allow at least 160 ms for outstanding permissions to expire. Never restart an older coordinator while clients could still be using grants.
 
 On a second host, forward the socket privately with OpenSSH. Replace the SSH destination and absolute server path. Leave the tunnel open, then run the same attach command in a second terminal there.
 
@@ -165,7 +167,7 @@ just test unit
 | `just bench projects` | Compare release-mode FUSE with native disk using the same 8 MiB file and 4 KiB edits on Linux with Floci |
 | `just test projects` | Run the two-writer FUSE test with isolated Floci |
 | `just test coordinated` | Check directory snapshots, metadata, streaming, lock behavior, disconnection and crash recovery with two Linux mounts and isolated Floci |
-| `just bench coordinated` | Compare directory listings, sequential and repeated reads, competing writes and syncs with native ext4 on Linux |
+| `just bench coordinated` | Compare directory listings, nested path checks, recursive content searches, sequential and repeated reads, competing writes and syncs with native ext4 on Linux |
 | `just test integration` | Run kernel, S3, media and project tests |
 | `just test all` | Combine the Rust CI and Linux integration checks |
 | `just test swift` | Check Swift boundaries and run the launcher domain and application scenarios with Swift 6 |
@@ -175,4 +177,4 @@ Use `just up` for interactive experiments with Docker Engine 28 or newer. Earlie
 
 Run `NESSA_SCALE_FILES=1000000 just bench scale` on Linux to test one million eight-byte files in one directory. The native copy alone needs about five GiB of temporary space and one million free inodes. Allow additional room for the build, Docker and Floci. Use a disposable disk with enough space. See [scale measurements and limitations](docs/design.md#lazy-traversal-benchmark-on-linux).
 
-The Swift suite runs separately on Linux and macOS. The desktop executable requires macOS. See [contributor guidance](AGENTS.md), [the module map](docs/ARCHITECTURE.md) and the [read](design/features/storage/reads.md), [project](design/features/storage/projects.md), [chunk](design/features/storage/chunks.md), [page and group commit](design/features/storage/pages.md), [lazy traversal](design/features/storage/lazy.md), [coordination](design/features/storage/coordination.md), [read delegation](design/features/storage/delegation.md) and [metadata, read-ahead and recall](design/features/storage/metadata.md) specifications before changing behavior.
+The Swift suite runs separately on Linux and macOS. The desktop executable requires macOS. See [contributor guidance](AGENTS.md), [the module map](docs/ARCHITECTURE.md) and the [read](design/features/storage/reads.md), [project](design/features/storage/projects.md), [chunk](design/features/storage/chunks.md), [page and group commit](design/features/storage/pages.md), [lazy traversal](design/features/storage/lazy.md), [coordination](design/features/storage/coordination.md), [read delegation](design/features/storage/delegation.md), [metadata, read-ahead and recall](design/features/storage/metadata.md) and [directory delegation and fetch](design/features/storage/browse.md) specifications before changing behavior.

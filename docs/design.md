@@ -99,11 +99,76 @@ The remote reader checked each of 24 acknowledged peer overwrites. Writer latenc
 
 In a three-mount experiment, holding the operation lock during a conflict delayed an unrelated read issued 20 ms later by a median of 142 ms. Releasing it while waiting reduced this to 0.23 ms over 12 trials. The conflicting write still took 161 ms. Run `just bench coordinated` for a separate, synthetic single-host comparison that warms a reader before each peer overwrite and checks the next read. Production S3 latency, host disk loss and arbitrary VM time jumps remain untested.
 
+### Directory delegations and storage traffic
+
+This section describes coordinator protocol 4. Upgrade both ends together. There is no journal or object format change. See the [feature plan and ordering cases](../design/features/storage/browse.md).
+
+A scan of an ordinary directory can repeatedly resolve every parent of each file. On one source tree a Git search opened 8,697 files. The previous build sent 95,639 lookups and 116,284 attribute requests. With Linux read delegations the same search sent 14,157 lookups and 4,044 attribute requests. File opens were unchanged. Both delivered 85,728,463 file bytes in 8,699 reads. The search command has no privileged storage path.
+
+**Metadata.** During listing, keep size and executable status alongside each name and kind in the coordinator cursor. Populate the live lookup cache only from a current page. This avoids another index read while keeping the kernel's listing response small. Handle-specific hints never become lookup references.
+
+The first positive lookup binds a real inode on the server. A mount using `--read-delegations` can reuse session-backed names and attributes within a directory grant. A cache hit requires a valid elapsed clock, a matching epoch and retained lookup references. A local lookup incurs a credit against a later kernel forget. Credits survive observation eviction. At capacity a new credit falls back to the server. Negative lookups and handle-based attribute requests always go to the coordinator.
+
+A client has one grant slot. It surrenders permission before an ordinary wire request. An eligible reply can renew directory permission. Every logical edit conflicts with all directory grants, even in an unrelated subtree. The writer requests return and waits for surrender or expiry. Disconnection preserves protection through the deadline, including before binding a new inode in place of a retired one. Publishing can still hold the operation lock while storage is unavailable. A request can time out and fence its mount during a long stall.
+
+**Storage.** A forward-only read window wasted bytes when two readers alternated between different parts of an object. An initial change to eight aligned windows improved the full scan but increased Git search traffic. The adapter was requesting spans larger than 16 KiB a second time even when the entire span was already present. Now that threshold controls which misses can fill a window. Any fully covered span from the same revision can be checked against its digest and reused.
+
+Independent misses in one multi-chunk read are grouped by revision and physical offset. Adjacent ranges coalesce. Up to four batch workers per store can fetch ranges concurrently. The caller checks every completed body and restores logical order. A slow batch can delay other cold batches. Single-span reads use the original path. The limit applies to batch workers, and the total number of single-span requests depends on the number of callers.
+
+#### Native and mounted searches
+
+We compared `4358469` and `ab19d97` on Linux with native ext4, separate identically seeded S3 prefixes in Floci, and delegated mounts on the coordinator host. Each tree contained 14,387 regular files, 2,167 directories and 182,631,278 file bytes. We excluded Git metadata and three symbolic links. The server, mount and workload ran on separate fixed virtual CPUs. Both search tools ran with two threads on the workload CPU. Each version had a complete tree pass before timing. We ran native, previous, current, current, previous, native. Each cell gives the two wall times in run order. Host load varied.
+
+| Operation | Native | Previous | Current |
+| --- | ---: | ---: | ---: |
+| Git search over two source subtrees | 95 / 59 ms | 17.27 / 16.00 s | 7.09 / 6.82 s |
+| Walk and check all names | 238 / 144 ms | 4.18 / 3.43 s | 2.41 / 2.58 s |
+| Stat every file by path and check executable status | 125 / 74 ms | 11.89 / 10.96 s | 5.50 / 5.91 s |
+| Fixed-string search over every file with ripgrep | 166 / 99 ms | 59.33 / 45.88 s | 16.10 / 14.34 s |
+| Check names, file modes and Git blob IDs | 1.18 / 0.84 s | 55.16 / 38.63 s | 25.54 / 19.90 s |
+
+Git used `grep --no-index -l` and returned the same 40 matching paths. Ripgrep used `--no-config --no-ignore --hidden --no-mmap --text -l -0 -F` and returned the same 6,301 matching paths as an independent byte scan. The tools stop after finding a match in each file. The verification pass checks all file bytes. No repository-specific code runs inside the filesystem.
+
+In the first timed Git run, CPU seconds for the search process, mount, coordinator and emulator respectively went from 2.77, 11.49, 8.34 and 2.50 to 1.81, 4.05, 2.47 and 1.26. CPU time includes system calls and can overlap across processes. The kernel still dispatched roughly 253,000 reads of the FUSE device or other descriptors in the mount process in either run. Local hits save coordinator work while the kernel still crosses into userspace.
+
+#### Object store requests and bytes
+
+We counted range GETs and response body bytes in a separate pass through a loopback HTTP relay. A new mount performed Git search followed by ripgrep. Counts include suffix reads and exclude startup, headers and transport overhead. The second search can reuse state from the first. These are emulator readings. Billing depends on provider, placement and plan.
+
+| Search | Previous GETs | Current GETs | Previous bytes | Current bytes |
+| --- | ---: | ---: | ---: | ---: |
+| Git | 1,401 | 751 | 123,260,280 | 102,503,854 |
+| Ripgrep | 14,553 | 1,571 | 3,396,520,496 | 255,191,571 |
+
+The earlier design could fetch the same neighborhood repeatedly in reverse and interleaved scans. The current design can still waste bytes on an isolated small read, refetch an evicted window or transfer more bytes than the caller consumes. The payload cache remains capped at 32 MiB per store.
+
+We wrote an 8 MiB binary, synced, then made eight separately synced edits to separated chunks. Two cold mounts read the result in 128 KiB calls. The relay delayed each non-suffix range body by 15 ms. One run took 542 ms and 34 GETs before, 344 ms and 32 GETs after. The peak observed overlap rose from one body to two. All 8,388,608 bytes matched the original plus the edits. The [transport tests](../crates/s3/src/tests/fetch.rs) also cover four concurrent bodies, reversed completion order, failed verification and a sequential 8 MiB read in ten GETs including its suffix.
+
+#### Short operations and failure cases
+
+After warm-up, ten alternating rounds on the same checkout gave the following medians. Listings and stat report medians of round medians. Reads report medians of the sum of per-call times. These timings exclude checking the names and bytes. Wider listings and reads did not improve in this run.
+
+| Operation | Native | Previous | Current |
+| --- | ---: | ---: | ---: |
+| Open and list 68 names | 0.010 ms | 0.371 ms | 0.292 ms |
+| Open and list 435 names | 0.072 ms | 0.649 ms | 0.700 ms |
+| Stat a file relative to an open directory | 0.00077 ms | 0.185 ms | 0.067 ms |
+| 128 consecutive 4 KiB reads | 0.092 ms | 5.69 ms | 5.84 ms |
+| 48 disjoint 4 KiB reads | 0.052 ms | 3.51 ms | 3.65 ms |
+
+A single run over a private relay to a second Linux host measured a change from 215 to 81 ms median for opening and listing 68 names. Over 24 repeated relative stats the median fell from 130 ms to 0.031 ms. The slowest new stat took 40.45 ms. A cold lookup or expired permission still incurs network delay.
+
+With both hosts attached to another shared checkout we warmed lookups, suspended the reader, grew a file and changed its mode. The writer took 117 ms for those operations. The resumed client saw the new size and mode. We also checked negative lookups, rename, replacement, detached file handles, pinned listings, name reuse, unlink and twelve replacements with changing sizes and modes.
+
+We paused Floci, obtained acknowledgments for rename, chmod, truncate and 4,476 new bytes, then killed the coordinator. Disconnected probes failed with I/O errors. After resuming the emulator we verified the old published file, restarted with the same journal, checked the restored metadata and bytes on both mounts and independently verified publication after directory sync. This covers a process crash with a surviving disk. It leaves disk loss, real cloud failures and clock rollback untested.
+
+Run `just test coordinated` for kernel checks including a forced publication refusal before the crash. The test relay rejects a PUT immediately, so a stalled publish cannot consume the entire client deadline before the crash. Use `just bench coordinated` for synthetic text and binary search, directory, read, write and sync timings. The source tree, relay counters and two-host tests above were separate experiments.
+
 ### Directory opens, sequential reads and early recall
 
-The [metadata plan](../design/features/storage/metadata.md) covers the constraints and tests. These operations require coordinator protocol 3 on both ends. The journal and object formats are unchanged.
+The [metadata plan](../design/features/storage/metadata.md) covers the constraints and tests. The measurements in this section compare the earlier protocol 3 with its predecessor. See [directory delegations](#directory-delegations-and-storage-traffic) for the current behavior. The journal and object formats are unchanged.
 
-**Directory opens.** A new lookup always asks the coordinator. It caches up to 256 paths, including misses, and 32 first pages keyed by directory path. A weak reference to the immutable view invalidates both tables when the index, projection base or working tree changes. Inode bindings, reference counts and generations always come from the live registry. A cache limit bounds memory and never limits directory length.
+**Directory opens.** In protocol 3 a new lookup always asked the coordinator. That version cached up to 256 paths, including misses, and 32 first pages keyed by directory path. A weak reference to the immutable view invalidates both tables when the index, projection base or working tree changes. Inode bindings, reference counts and generations always come from the live registry. A cache limit bounds memory and never limits directory length.
 
 The coordinator returns a warm page together with the directory handle. Cold opens avoid speculative storage scans. The first listing fills the cache only if that handle's view is still current. Each client retains at most one 256-row window per connection. Old directory handles continue to list their original snapshots. New opens observe peer changes. A short page at a window boundary establishes the end. A nonempty suffix inside a page may still have a successor. Close and connection failure discard the affected client state.
 
@@ -177,7 +242,7 @@ The following sequence describes independent mounts.
 2. The mount keeps edits on the open handle until flush. A newly opened file reserves its name in memory. Flush, another durable mutation or publication capture checkpoints that reservation to the private journal. An immediate create, write and close can persist together. Even an empty close must succeed before relying on local recovery. Creation of names, moves and deletions are separate namespace operations. Polling can expose an empty new file before its first write closes. Use a temporary file and rename for atomic replacement.
 3. A worker or file fsync persists the attempted snapshot, then issues a [conditional PUT](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html) for the next number. This object contains new payload, any new metadata pages, a flat index or page root and a length trailer. Files larger than 64 KiB use ordered 64 KiB pieces with a possibly shorter tail. The chunk index stores an ordered array of `[revision, offset, length, SHA-256]` descriptors. Each digest retains all 32 bytes as hexadecimal digits. Unchanged pieces point to byte ranges in older versions. There is no separate head update. Keep the full revision history.
 4. A clean reader probes the next revision once per tick. A second consecutive hit triggers a check for a newer head. The default 100 ms interval can approach ten requests per second per idle mount. Include polling cost in deployment estimates. Open handles keep their versions. Reopen files to see changes. File timestamps track changes observed by this mount while it holds the inode. They are not shared commit times.
-5. Each index read starts with the last 64 KiB. For a longer flat index or page root, request only the missing prefix and require the same strong ETag. Payloads from the suffix can satisfy small reads immediately. On a miss, files of up to 16 KiB share a rolling window of up to 256 KiB within one revision. An isolated read of a chunked file requests the intersecting pieces. After three consecutive full pieces from one packed revision, the S3 adapter can fetch up to 1 MiB at a time. Each piece must pass a digest check before admission to the verified cache. Cached payloads including the window are capped at 32 MiB per store. Indexes, open files, pending edits and in-flight transfers have separate memory costs.
+5. Each index read starts with the last 64 KiB. For a longer flat index or page root, request only the missing prefix and require the same strong ETag. Payloads from the suffix can satisfy small reads immediately. A miss of up to 16 KiB can load one of eight 256 KiB aligned windows within a revision. A small span crossing a boundary uses an exact fetch. An isolated read of a chunked file requests the intersecting pieces. After three consecutive full pieces from one packed revision, the S3 adapter can fetch up to 1 MiB at a time. Each piece must pass a digest check before admission to the verified cache. Cached payloads including these windows are capped at 32 MiB per store. Indexes, open files, pending edits and in-flight transfers have separate memory costs.
 
 ### Directory index and memory limits
 

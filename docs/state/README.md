@@ -5,12 +5,13 @@ kind: system
 status: implemented
 summary: The CLI streams objects, exchanges revisions between independent mounts and orders live operations through a single project coordinator.
 parent: null
-sourceRevision: "f95d5f875281a106be6cd4995d6b56dd88d6b86a"
+sourceRevision: "ab19d9747532aa2ac4b2eb591d664b0d65d6fd21"
 sources:
   - crates/cli/src/project/clock.rs
   - crates/cli/src/project/link.rs
   - crates/cli/src/project/link/server.rs
   - crates/project/src/coordinated/cache.rs
+  - crates/project/src/coordinated/cache/browse.rs
   - crates/project/src/coordinated/cache/listing.rs
   - crates/project/src/coordinated/cache/stream.rs
   - crates/project/src/coordinated/metadata.rs
@@ -28,6 +29,7 @@ sources:
   - crates/mount/src/fuse/project/flush.rs
   - crates/records/src/pages.rs
   - crates/s3/src/project.rs
+  - crates/s3/src/project/fetch.rs
   - crates/mount/src/fuse/project.rs
   - crates/core/src/lib.rs
   - crates/mount/src/fuse.rs
@@ -57,12 +59,15 @@ flowchart LR
     Range -->|Validate or request permission| Owner[Coordinator]
     Client -->|Read a pinned listing| Page[Directory window]
     Page -->|Missing rows| Owner
-    Client -->|Name, attributes and edits| Owner
+    Client -->|Names and attributes| Names[Directory permission]
+    Names -->|First lookup or expired permission| Owner
+    Client -->|Edits| Owner
     Owner -->|Request early return| Client
     CLI -->|Serve| Owner
     Owner -->|Ordered calls| Projects
     Projects -->|Durable edits| Journal[Private recovery journal]
-    Revisions[Immutable S3 revisions] -->|Root and verified ranges| Projects
+    Revisions[Immutable S3 revisions] -->|Pinned ranges| Batches[Batch and verify]
+    Batches --> Projects
     Projects -->|Changed bytes and index| Revisions
 ```
 
@@ -70,7 +75,7 @@ flowchart LR
 
 The [project workspace](projects.md) opens a paged revision from its root and verifies leaves as requested. An open directory retains its snapshot. For independent mounts the workspace journals changes with their base identity, shares a journal sync across overlapping flushes, publishes changed chunks and index pages, and adopts peer revisions. The CLI can also list history and read a specific version without a mount. The macOS launcher runs the single-object command.
 
-Live mounts share a [coordinator](projects.md#live-projects). The server owns the recovery state, orders changes before other mounts observe them and publishes revisions. A new name lookup always reaches the server. The client retains a page of the directory it opened and can read ahead within a file chunk. It normally validates a cached byte range on each read. Linux clients can opt into [short read permissions](projects.md#read-permission). Writers can request early return of conflicting permissions. A disconnected client must remount. The [Linux workflow](../../scripts/coordinated.sh) checks two mounts, claim refusal and recovery. This review covers the two project modes. The reader and launcher lifecycles are unchanged.
+Live mounts share a [coordinator](projects.md#live-projects). The server owns the recovery state, orders changes before other mounts observe them and publishes revisions. The server binds each new name. A Linux client can reuse a [directory permission](projects.md#directory-permission) for repeated lookups. The client retains a page of the directory it opened and can read ahead within a file chunk. It normally validates a cached byte range on each read. Linux clients can opt into [short read permissions](projects.md#read-permission). Writers can request early return of conflicting permissions. A disconnected client must remount. The [Linux workflow](../../scripts/coordinated.sh) checks two mounts, claim refusal and recovery. This review covers the two project modes. The reader and launcher lifecycles are unchanged.
 
 ## Mount one source
 
