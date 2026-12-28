@@ -3,12 +3,15 @@ id: storage
 title: Nessa Storage
 kind: system
 status: implemented
-summary: A read-only mount serves requested ranges from one S3 object.
+summary: The CLI streams single objects and synchronizes versioned project directories.
 parent: null
-sourceRevision: "ef0ff427ad9dc6985cb8fc9a9b53ac80373a690d"
+sourceRevision: "31cb724bdde224fc58f8a0697d43f385fd6d4951"
 sources:
   - crates/cli/src/main.rs
   - crates/cli/src/commands.rs
+  - crates/cli/src/project.rs
+  - crates/project/src/workspace.rs
+  - crates/mount/src/fuse/project.rs
   - crates/core/src/lib.rs
   - crates/mount/src/fuse.rs
   - crates/mount/src/fuse/native.rs
@@ -17,6 +20,7 @@ sources:
 diagramLinks:
   Launcher: storage-launcher
   Reader: storage-block
+  Projects: storage-projects
 ---
 
 # Nessa Storage
@@ -30,7 +34,14 @@ flowchart LR
     CLI --> Reader[Block reader]
     Mount --> Reader
     Reader --> S3[S3 range source]
+    CLI --> Projects[Project workspace]
+    Projects --> Journal[Private recovery journal]
+    Projects --> Revisions[Immutable S3 revisions]
 ```
+
+## Mount a project
+
+The [project workspace](projects.md) accepts local saves, publishes batches and adopts peer revisions. The CLI can also list history and read a specific version without a mount. The macOS launcher runs the single-object command.
 
 ## Mount one source
 

@@ -5,7 +5,7 @@ kind: statechart
 status: implemented
 summary: Overlapping requests share pending data and a single result.
 parent: storage
-sourceRevision: "ef0ff427ad9dc6985cb8fc9a9b53ac80373a690d"
+sourceRevision: "31cb724bdde224fc58f8a0697d43f385fd6d4951"
 sources:
   - crates/reader/src/lib.rs
   - crates/reader/tests/reader.rs
