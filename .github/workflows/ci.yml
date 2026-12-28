@@ -1,0 +1,99 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux:
+    name: Linux Rust, S3, and FUSE
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Install FUSE and media test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends fuse3 ffmpeg python3-boto3
+          test -c /dev/fuse && test -r /dev/fuse && test -w /dev/fuse
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy --no-self-update
+      - name: Audit dependencies with RustSec
+        run: |
+          audit_dir=$(mktemp -d "$RUNNER_TEMP/cargo-audit.XXXXXXXX")
+          trap 'rm -rf "$audit_dir"' EXIT
+          release=cargo-audit-x86_64-unknown-linux-gnu-v0.23.0
+          curl --fail --silent --show-error --location --retry 3 \
+            "https://github.com/rustsec/rustsec/releases/download/cargo-audit/v0.23.0/$release.tgz" \
+            --output "$audit_dir/$release.tgz"
+          printf '%s  %s\n' b77993532b253fcbf550996d7716465ec3d734d4e74e7f87bfb65a19add0fb59 "$audit_dir/$release.tgz" \
+            | sha256sum --check --strict
+          tar -xzf "$audit_dir/$release.tgz" -C "$audit_dir" "$release/cargo-audit"
+          "$audit_dir/$release/cargo-audit" audit --db "$audit_dir/advisory-db"
+      - name: Check formatting
+        run: cargo +stable fmt --all --check
+      - name: Check lints
+        run: cargo +stable clippy --workspace --all-targets --locked -- -D warnings
+      - name: Run workspace tests
+        run: cargo +stable test --workspace --locked
+      - name: Test Linux kernel mount
+        run: cargo +stable test --locked -p nessa-storage-mount linux_kernel_exposes_seekable_read_only_file -- --ignored
+      - name: Test S3 range reads with Floci
+        env:
+          AWS_ENDPOINT_URL: http://127.0.0.1:4566
+          AWS_ACCESS_KEY_ID: test
+          AWS_SECRET_ACCESS_KEY: test
+          AWS_REGION: us-east-1
+          AWS_EC2_METADATA_DISABLED: "true"
+          AWS_CONFIG_FILE: /dev/null
+          AWS_SHARED_CREDENTIALS_FILE: /dev/null
+        run: |
+          image=floci/floci@sha256:a1e100040c3930a17ac3cf475a26688bd9c11b87ddfed37a3064259312338687
+          container=$(docker run --detach --rm --publish 127.0.0.1:4566:4566 "$image")
+          cleanup() {
+            status=$?
+            if (( status != 0 )); then
+              docker logs --tail 50 "$container" >&2 || true
+            fi
+            docker rm --force "$container" >/dev/null || true
+          }
+          trap cleanup EXIT
+          curl --noproxy '*' --fail --silent --show-error --max-time 2 \
+            --retry 20 --retry-delay 1 --retry-connrefused "$AWS_ENDPOINT_URL/_floci/health" >/dev/null
+          cargo +stable test --locked -p nessa-storage-s3 --test floci -- --ignored
+
+      - name: Test media seeking through the Floci mount
+        run: |
+          cargo +stable build --locked -p nessa-storage
+          PATH="/usr/bin:$PATH" NESSA_BIN=target/debug/nessa-storage ./scripts/floci-media-smoke.sh
+
+  macos:
+    name: macOS app build
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal --no-self-update
+      - name: Install macFUSE build dependencies
+        run: |
+          command -v pkg-config >/dev/null || brew install pkgconf
+          brew install --cask macfuse
+      - name: Build and package the app
+        env:
+          PKG_CONFIG_PATH: /usr/local/lib/pkgconfig
+        run: |
+          pkg-config --modversion fuse
+          cargo +stable build --release --locked -p nessa-storage
+          ./apps/macos/package.sh

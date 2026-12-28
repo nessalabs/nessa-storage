@@ -1,0 +1,11 @@
+/target/
+
+.env
+.env.*
+.DS_Store
+
+/apps/macos/.build/
+/apps/macos/.swiftpm/xcode/
+DerivedData/
+xcuserdata/
+*.xcuserstate
