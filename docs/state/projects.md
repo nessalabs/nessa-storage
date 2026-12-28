@@ -3,10 +3,40 @@ id: storage-projects
 title: Publishing a project
 kind: statechart
 status: implemented
-summary: Project views pin immutable roots, directory streams load pages on demand and the journal retains sparse changes until publication.
+summary: A coordinator orders live file operations. Independent mounts exchange revisions. Both recover pending changes from private journals.
 parent: storage
-sourceRevision: "0277322e9c85441aa640337c48d80c32b248c12c"
+sourceRevision: "caa4b763fcf506c41d1b953719e4676cef9f1e56"
 sources:
+  - crates/cli/src/project/link.rs
+  - crates/cli/src/project/link/codec.rs
+  - crates/cli/src/project/link/codec/tests.rs
+  - crates/cli/src/project/link/frame.rs
+  - crates/cli/src/project/link/server.rs
+  - crates/cli/src/project/link/socket.rs
+  - crates/cli/src/project/link/tests.rs
+  - crates/core/src/identity.rs
+  - crates/core/tests/identity.rs
+  - crates/journal/src/coordinator_identity.rs
+  - crates/mount/src/fuse/coordinated.rs
+  - crates/mount/src/fuse/coordinated/filesystem.rs
+  - crates/mount/src/fuse/coordinated/tests.rs
+  - crates/project/src/coordinated.rs
+  - crates/project/src/coordinated/directory.rs
+  - crates/project/src/coordinated/engine.rs
+  - crates/project/src/coordinated/files.rs
+  - crates/project/src/coordinated/names.rs
+  - crates/project/tests/coordinated.rs
+  - crates/project/tests/coordinated/directory.rs
+  - crates/project/tests/coordinated/durability.rs
+  - crates/project/tests/coordinated/fixture.rs
+  - crates/project/tests/coordinated/locks.rs
+  - crates/project/tests/coordinated/names.rs
+  - crates/project/tests/coordinated/writes.rs
+  - crates/s3/src/project/claim.rs
+  - crates/s3/src/tests/claim.rs
+  - scripts/coordinated.py
+  - scripts/coordinated.sh
+  - design/features/storage/coordination.md
   - crates/cli/src/project.rs
   - crates/cli/src/project/native.rs
   - crates/core/src/project.rs
@@ -45,6 +75,58 @@ diagramLinks: {}
 ---
 
 # From a local save to a shared revision
+
+Choose the write mode on first use. Both commands recover their workspace before attempting a [permanent claim](../../crates/s3/src/project/claim.rs). A read through history needs no claim. Protect the marker and every revision from replacement or deletion. Stop older writers before using these modes.
+
+## Live projects
+
+One server owns the [journal and private identity](../../crates/journal/src/coordinator_identity.rs). It admits sessions only after the claim matches. Each client mount opens one private connection. The server orders operations from all sessions, including the EOF decision for each append request. A successful linked edit has reached the journal. A later background publication or explicit file sync can cover edits from several clients.
+
+```mermaid card=lifecycle title="Coordinator"
+stateDiagram-v2
+    [*] --> Starting
+    Starting --> Refused: recovery or socket bind fails
+    Starting --> Claiming: recovered and socket reserved
+    Claiming --> Refused: mismatched or unconfirmed claim
+    Claiming --> Serving: admitted
+    Serving --> Serving: publish pending changes or retain for retry
+    Serving --> Fenced: uncertain journal or competing revision
+    Serving --> Closing: shutdown requested
+    Closing --> Stopped: clients closed and final publication attempted
+    Fenced --> [*]: stop and inspect recovery state
+    Stopped --> [*]
+    Refused --> [*]
+    class Starting start
+    class Claiming working
+    class Serving working
+    class Refused refused
+    class Fenced uncertain
+    class Stopped ended
+```
+
+A failed claim can have reached storage. Keep the original server state and restart with it. A shutdown error can leave edits awaiting publication. Never clone a server identity or start a second writer outside the protocol.
+
+```mermaid card=lifecycle title="Client session"
+stateDiagram-v2
+    [*] --> Attached: private connection established
+    Attached --> Pending: send one request
+    Pending --> Attached: checked result or ordinary refusal
+    Pending --> Unknown: lost or malformed reply
+    Pending --> Unknown: synchronous write staged but publication failed
+    Attached --> Disconnected: idle timeout or closed socket
+    Unknown --> Disconnected: close without replay
+    Disconnected --> [*]: release handles and advisory locks on server teardown
+    class Attached waiting
+    class Pending working
+    class Unknown uncertain
+    class Disconnected ended
+```
+
+A request already received can finish after a disconnect. Remount and inspect before repeating it. A lock created with exclusive file creation remains until unlinked. A Linux `flock` survives duplicate descriptor closes and ends on unlock, final close or session teardown. An open handle follows a rename. Replacement and unlink detach the previous file while references remain. Detached data lives only in memory.
+
+The [scenarios](../../design/features/storage/coordination.md) cover admission, ordering, identity, locking and failure. The [kernel workflow](../../scripts/coordinated.sh) checks restart while publication is unavailable. See the [two-host measurements and limits](../design.md#measurements-with-two-linux-hosts) for differences from ext4, including POSIX record locks and post-append file positions. This review excludes automatic takeover and native macOS execution.
+
+## Independent mounts
 
 One workspace coordinates a local tree, its last published base and at most one unresolved publication attempt. A handle remembers its starting file. Its immutable read view pins a checked layout. Edits, flush acceptance and changes to stored references invalidate the view for the next read. A read already in progress can finish using its original view. A successful flush stages the edit locally. The mount polls for remote changes and publishes pending saves in the background. An explicit file fsync waits for publication.
 
@@ -90,7 +172,7 @@ stateDiagram-v2
 
 The [directory handle](../../crates/mount/src/fuse/project/directory.rs) keeps a window of up to 256 children. Rewinding beyond it can require scanning earlier windows again. A newly opened stream sees the current view. The [cursor tests](../../crates/mount/src/fuse/project/tests/directory.rs) cover partial replies, errors, changes and rewinds. The [lazy traversal plan](../../design/features/storage/lazy.md) links the checks for lookup, publication and recovery.
 
-## Overlapping flushes
+## Overlapping flushes on independent mounts
 
 ```mermaid
 stateDiagram-v2
@@ -133,9 +215,9 @@ stateDiagram-v2
     Reopen --> Opening: restart under exclusive lock
 ```
 
-The workspace can retain older spans when a later draft has changed other chunks. A conflict still preserves two complete files. The [chunk scenarios](../../design/features/storage/chunks.md) cover delayed publication, interrupted appends and compaction. An unflushed handle can lose its draft on process failure.
+In independent mode the workspace can retain older spans when a later draft has changed other chunks. A conflict still preserves two complete files. The [chunk scenarios](../../design/features/storage/chunks.md) cover delayed publication, interrupted appends and compaction. An unflushed handle can lose its draft on process failure.
 
-## What survives a failure
+## What survives a failure on independent mounts
 
 | Event | Outcome | Evidence |
 | --- | --- | --- |

@@ -3,10 +3,15 @@ id: storage
 title: Nessa Storage
 kind: system
 status: implemented
-summary: The CLI streams single objects and synchronizes versioned project directories with on-demand directory pages and sparse journals.
+summary: The CLI streams objects, exchanges revisions between independent mounts and orders live operations through a single project coordinator.
 parent: null
-sourceRevision: "0277322e9c85441aa640337c48d80c32b248c12c"
+sourceRevision: "caa4b763fcf506c41d1b953719e4676cef9f1e56"
 sources:
+  - crates/cli/src/project/link.rs
+  - crates/cli/src/project/link/server.rs
+  - crates/project/src/coordinated/engine.rs
+  - crates/mount/src/fuse/coordinated.rs
+  - crates/s3/src/project/claim.rs
   - crates/cli/src/main.rs
   - crates/cli/src/commands.rs
   - crates/cli/src/project.rs
@@ -33,22 +38,28 @@ diagramLinks:
 
 The command runner handles a single operation. The macOS launcher starts a mount command and observes it. Other applications use normal file operations.
 
-```mermaid
+```mermaid card=map
 flowchart LR
     Launcher[macOS launcher] --> CLI[Command runner]
     CLI --> Mount[Read-only mount]
     CLI --> Reader[Block reader]
     Mount --> Reader
     Reader --> S3[S3 range source]
-    CLI --> Projects[Project workspace]
-    Projects -->|Grouped saves| Journal[Private recovery journal]
+    CLI -->|Independent mount| Projects[Project workspace]
+    CLI -->|Attach| Client[Live mount]
+    Client -->|Private stream| Owner[Coordinator]
+    CLI -->|Serve| Owner
+    Owner -->|Ordered calls| Projects
+    Projects -->|Durable edits| Journal[Private recovery journal]
     Revisions[Immutable S3 revisions] -->|Root and verified ranges| Projects
     Projects -->|Changed bytes and index| Revisions
 ```
 
 ## Mount a project
 
-The [project workspace](projects.md) opens a paged revision from its root and verifies leaves as requested. An open directory retains its snapshot. The workspace journals changes with their base identity, shares a journal sync across overlapping flushes, publishes changed chunks and index pages, and adopts peer revisions. The CLI can also list history and read a specific version without a mount. The macOS launcher runs the single-object command.
+The [project workspace](projects.md) opens a paged revision from its root and verifies leaves as requested. An open directory retains its snapshot. For independent mounts the workspace journals changes with their base identity, shares a journal sync across overlapping flushes, publishes changed chunks and index pages, and adopts peer revisions. The CLI can also list history and read a specific version without a mount. The macOS launcher runs the single-object command.
+
+Live mounts share a [coordinator](projects.md#live-projects). The server owns the recovery state, orders changes before other mounts observe them and publishes revisions. A disconnected client must remount. The [Linux workflow](../../scripts/coordinated.sh) checks two mounts, claim refusal and recovery. This review covers the two project modes. The reader and launcher lifecycles are unchanged.
 
 ## Mount one source
 
