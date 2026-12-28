@@ -8,12 +8,13 @@ use std::{
 
 use nessa_storage_core::ObjectLocation;
 use nessa_storage_journal::FileJournal;
-use nessa_storage_mount::{mount_project, prepare_mountpoint};
+use nessa_storage_mount::{mount_coordinated, mount_project, prepare_mountpoint};
+use nessa_storage_project::coordinated::Coordinator;
 use nessa_storage_project::{Journal, Store, Workspace, digest};
 use nessa_storage_s3::{S3Project, S3Settings};
 use serde_json::json;
 
-use super::Effects;
+use super::{Effects, Listener, link};
 use crate::S3Opener;
 
 pub(crate) struct Native<'a>(pub(crate) &'a S3Opener);
@@ -31,11 +32,24 @@ impl Effects for Native<'_> {
         journal: &Path,
     ) -> io::Result<(Arc<dyn Journal>, PathBuf)> {
         let mountpoint = prepare_mountpoint(mountpoint)?;
-        let identity = journal_identity(location, agent, self.0.settings()?);
+        let identity = journal_identity(location, Some(agent), self.0.settings()?);
         Ok((
             Arc::new(FileJournal::open_outside(journal, &identity, &mountpoint)?),
             mountpoint,
         ))
+    }
+
+    fn open_coordinator_journal(
+        &self,
+        location: &ObjectLocation,
+        journal: &Path,
+        socket: &Path,
+    ) -> io::Result<(Arc<dyn Journal>, [u8; 32])> {
+        let identity = journal_identity(location, None, self.0.settings()?);
+        let journal = FileJournal::open(journal, &identity)?;
+        journal.verify_socket_path(socket)?;
+        let owner_id = journal.coordinator_id()?;
+        Ok((Arc::new(journal), owner_id))
     }
 
     fn mount(
@@ -46,9 +60,28 @@ impl Effects for Native<'_> {
     ) -> io::Result<()> {
         mount_project(workspace, mountpoint, poll)
     }
+
+    fn bind(&self, socket: &Path) -> io::Result<Box<dyn Listener>> {
+        Ok(Box::new(link::BoundSocket::bind(socket)?))
+    }
+
+    fn attach(&self, socket: &Path, mountpoint: &Path) -> io::Result<()> {
+        let mountpoint = prepare_mountpoint(mountpoint)?;
+        mount_coordinated(Arc::new(link::Remote::connect(socket)?), &mountpoint)
+    }
 }
 
-fn journal_identity(location: &ObjectLocation, agent: &str, settings: &S3Settings) -> String {
+impl Listener for link::BoundSocket {
+    fn serve(self: Box<Self>, coordinator: Arc<Coordinator>) -> io::Result<()> {
+        link::serve(*self, coordinator)
+    }
+}
+
+fn journal_identity(
+    location: &ObjectLocation,
+    agent: Option<&str>,
+    settings: &S3Settings,
+) -> String {
     let identity = json!([
         "nessa-s3-project-v1",
         settings.endpoint(),
@@ -67,7 +100,8 @@ fn journal_identity(location: &ObjectLocation, agent: &str, settings: &S3Setting
 #[cfg(test)]
 mod tests {
     use std::{
-        fs,
+        fs::{self, DirBuilder},
+        os::unix::fs::DirBuilderExt,
         sync::atomic::{AtomicU64, Ordering},
     };
 
@@ -85,7 +119,7 @@ mod tests {
                     std::process::id(),
                     NEXT.fetch_add(1, Ordering::Relaxed),
                 ));
-                match fs::create_dir(&path) {
+                match DirBuilder::new().mode(0o700).create(&path) {
                     Ok(()) => return Self(path),
                     Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
                     Err(error) => panic!("could not create a test directory: {error}"),
@@ -100,6 +134,28 @@ mod tests {
         }
     }
 
+    fn fixture_opener() -> S3Opener {
+        S3Opener(S3Settings::new(
+            "fixture-access-key".into(),
+            "fixture-secret-key".into(),
+            None,
+            None,
+            None,
+        ))
+    }
+
+    #[test]
+    fn native_attach_attempts_socket_connection_with_unavailable_s3_credentials() {
+        let fixture = TestDir::create();
+        let mount = fixture.0.join("mount");
+        fs::create_dir(&mount).unwrap();
+        let opener = S3Opener(Err(io::ErrorKind::PermissionDenied.into()));
+        let error = Native(&opener)
+            .attach(&fixture.0.join("missing.sock"), &mount)
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+    }
+
     #[test]
     fn project_mount_preflight_precedes_journal_creation() {
         let fixture = TestDir::create();
@@ -107,13 +163,7 @@ mod tests {
         let journal = fixture.0.join("work.pending");
         fs::create_dir(&mount).unwrap();
         fs::write(mount.join("existing"), b"keep").unwrap();
-        let opener = S3Opener(S3Settings::new(
-            "fixture-access-key".into(),
-            "fixture-secret-key".into(),
-            None,
-            None,
-            None,
-        ));
+        let opener = fixture_opener();
         let error = Native(&opener)
             .open_journal(
                 &"s3://bucket/project".parse().unwrap(),
@@ -125,6 +175,54 @@ mod tests {
             .expect("nonempty mountpoint is rejected");
         assert_eq!(error.kind(), io::ErrorKind::DirectoryNotEmpty);
         assert_eq!(fs::read_dir(&fixture.0).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn coordinator_journal_retains_its_owner_and_checks_project_binding() {
+        let fixture = TestDir::create();
+        let journal_path = fixture.0.join("work.pending");
+        let socket = fixture.0.join("project.sock");
+        let opener = fixture_opener();
+        let native = Native(&opener);
+        let location = "s3://bucket/one".parse().unwrap();
+
+        let (journal, owner_id) = native
+            .open_coordinator_journal(&location, &journal_path, &socket)
+            .unwrap();
+        drop(journal);
+        let binding = journal_identity(&location, None, opener.settings().unwrap());
+        let raw_journal = FileJournal::open(&journal_path, &binding).unwrap();
+        assert_eq!(owner_id, raw_journal.coordinator_id().unwrap());
+        drop(raw_journal);
+
+        assert_eq!(
+            native
+                .open_coordinator_journal(&location, &journal_path, &socket)
+                .unwrap()
+                .1,
+            owner_id,
+        );
+        assert!(
+            native
+                .open_coordinator_journal(
+                    &"s3://bucket/two".parse().unwrap(),
+                    &journal_path,
+                    &socket,
+                )
+                .is_err(),
+        );
+    }
+
+    #[test]
+    fn coordinator_socket_cannot_occupy_journal_path() {
+        let fixture = TestDir::create();
+        let journal = fixture.0.join("work.pending");
+        let opener = fixture_opener();
+        let error = Native(&opener)
+            .open_coordinator_journal(&"s3://bucket/project".parse().unwrap(), &journal, &journal)
+            .err()
+            .expect("socket colliding with journal is rejected");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
     }
 
     #[test]
@@ -140,7 +238,7 @@ mod tests {
             .unwrap()
         };
         let location = "s3://bucket/one".parse().unwrap();
-        let identity = |settings: &S3Settings| journal_identity(&location, "alice", settings);
+        let identity = |settings: &S3Settings| journal_identity(&location, Some("alice"), settings);
         let first = settings("first", "us-east-1", Some("http://localhost:9000"));
         let rotated = settings("second", "us-east-1", Some("http://LOCALHOST:9000/"));
         assert_eq!(identity(&first), identity(&rotated));
@@ -160,14 +258,21 @@ mod tests {
             identity(&settings("first", "us-east-1", None)),
             identity(&settings("first", "us-west-2", None)),
         );
-        assert_ne!(identity(&first), journal_identity(&location, "bob", &first));
         assert_ne!(
             identity(&first),
-            journal_identity(&"s3://bucket/two".parse().unwrap(), "alice", &first),
+            journal_identity(&location, Some("bob"), &first)
         );
         assert_ne!(
             identity(&first),
-            journal_identity(&"s3://different/one".parse().unwrap(), "alice", &first),
+            journal_identity(&"s3://bucket/two".parse().unwrap(), Some("alice"), &first),
+        );
+        assert_ne!(
+            identity(&first),
+            journal_identity(
+                &"s3://different/one".parse().unwrap(),
+                Some("alice"),
+                &first
+            ),
         );
     }
 }

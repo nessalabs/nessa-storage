@@ -11,6 +11,7 @@ use nessa_storage_project::{
 use nessa_storage_records::encode_pending;
 
 use super::FileJournal;
+use super::coordinator_identity::{IDENTITY_FILE, STAGING_FILE};
 use super::log::{HEADER_BYTES, MAGIC, MAX_DELTA_BYTES, MAX_DELTAS};
 
 const PROJECT: &str = "s3://projects/first";
@@ -885,4 +886,141 @@ fn spec_lazy_005_legacy() -> io::Result<()> {
 
     assert_eq!(FileJournal::open(&path, PROJECT)?.load()?, Some(sparse));
     Ok(())
+}
+
+#[test]
+fn spec_coord_006_owner() -> io::Result<()> {
+    let dir = private_dir()?;
+    let path = dir.path().join("work.pending");
+    let lock = dir.path().join("work.pending.lock");
+    let journal = FileJournal::open(&path, PROJECT)?;
+    let id = journal.coordinator_id()?;
+    assert_eq!(
+        fs::metadata(lock.join(IDENTITY_FILE))?.mode() & 0o777,
+        0o600
+    );
+    assert_eq!(
+        FileJournal::open(&path, PROJECT).err().unwrap().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    let other_journal = FileJournal::open(&dir.path().join("other.pending"), PROJECT)?;
+    assert!(other_journal.coordinator_id()? != id);
+    journal.save(&pending())?;
+    journal.clear()?;
+    drop(journal);
+
+    assert!(!path.exists());
+    assert_eq!(
+        FileJournal::open(&path, "s3://projects/second")
+            .err()
+            .unwrap()
+            .kind(),
+        io::ErrorKind::InvalidData
+    );
+    let journal = FileJournal::open(&path, PROJECT)?;
+    assert!(journal.coordinator_id()? == id);
+    drop(journal);
+
+    fs::remove_file(lock.join(IDENTITY_FILE))?;
+    assert!(FileJournal::open(&path, PROJECT)?.coordinator_id()? != id);
+    Ok(())
+}
+
+#[test]
+fn resyncs_coordinator_identity_after_uncertain_installation() -> io::Result<()> {
+    let dir = private_dir()?;
+    let path = dir.path().join("work.pending");
+    let lock = dir.path().join("work.pending.lock");
+    let journal = FileJournal::open(&path, PROJECT)?;
+    let calls = Cell::new(0);
+    let error = journal
+        .coordinator_id_with_sync(|file| {
+            calls.set(calls.get() + 1);
+            if calls.get() == 3 {
+                return Err(io::Error::from(io::ErrorKind::TimedOut));
+            }
+            file.sync_all()
+        })
+        .map(drop)
+        .expect_err("coordinator identity must report the directory sync failure");
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    let identity = lock.join(IDENTITY_FILE);
+    let staging = lock.join(STAGING_FILE);
+    let persisted = fs::read(&identity)?;
+    assert!(!staging.exists());
+    fs::hard_link(&identity, &staging)?;
+    drop(journal);
+
+    let journal = FileJournal::open(&path, PROJECT)?;
+    let expected = [identity.as_path(), lock.as_path(), dir.path()];
+    let calls = Cell::new(0);
+    let recovered = journal.coordinator_id_with_sync(|file| {
+        let metadata = fs::metadata(expected[calls.get()])?;
+        assert_eq!(file.metadata()?.ino(), metadata.ino());
+        calls.set(calls.get() + 1);
+        file.sync_all()
+    })?;
+    assert_eq!(calls.get(), expected.len());
+    assert!(fs::read(&identity)? == persisted);
+    assert!(!staging.exists());
+    assert!(journal.coordinator_id()? == recovered);
+    Ok(())
+}
+
+#[test]
+fn refuses_invalid_coordinator_identity_without_replacement() -> io::Result<()> {
+    let dir = private_dir()?;
+    let path = dir.path().join("work.pending");
+    let lock = dir.path().join("work.pending.lock");
+    let journal = FileJournal::open(&path, PROJECT)?;
+    journal.coordinator_id()?;
+    drop(journal);
+    let identity = lock.join(IDENTITY_FILE);
+    let original = fs::read(&identity)?;
+    let mut corrupt = original.clone();
+    corrupt[8] ^= 1;
+    fs::write(&identity, &corrupt)?;
+    assert!(FileJournal::open(&path, PROJECT).is_err());
+    assert!(fs::read(&identity)? == corrupt);
+    fs::write(&identity, &original)?;
+
+    fs::set_permissions(&identity, fs::Permissions::from_mode(0o640))?;
+    assert!(FileJournal::open(&path, PROJECT).is_err());
+    fs::set_permissions(&identity, fs::Permissions::from_mode(0o600))?;
+    let alias = lock.join("unrelated");
+    fs::hard_link(&identity, &alias)?;
+    assert!(FileJournal::open(&path, PROJECT).is_err());
+    fs::remove_file(&identity)?;
+    symlink(&alias, &identity)?;
+    assert!(FileJournal::open(&path, PROJECT).is_err());
+    assert!(fs::symlink_metadata(&identity)?.is_symlink());
+    assert!(fs::read(&alias)? == original);
+
+    fs::remove_file(&identity)?;
+    symlink(&alias, lock.join(STAGING_FILE))?;
+    let journal = FileJournal::open(&path, PROJECT)?;
+    assert!(journal.coordinator_id().is_err());
+    assert!(!identity.exists());
+    assert!(fs::read(&alias)? == original);
+    Ok(())
+}
+
+#[test]
+fn refuses_socket_paths_that_overlap_the_journal() -> io::Result<()> {
+    let dir = private_dir()?;
+    let path = dir.path().join("work.pending");
+    let lock = dir.path().join("work.pending.lock");
+    let journal = FileJournal::open(&path, PROJECT)?;
+    for collision in [&path, &lock, &lock.join("server.socket")] {
+        let error = journal.verify_socket_path(collision).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    }
+    let alias = dir.path().join("alias");
+    symlink(&lock, &alias)?;
+    assert!(
+        journal
+            .verify_socket_path(&alias.join("server.socket"))
+            .is_err()
+    );
+    journal.verify_socket_path(&dir.path().join("server.socket"))
 }

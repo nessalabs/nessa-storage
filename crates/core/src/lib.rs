@@ -5,6 +5,7 @@ use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::str::FromStr;
 
+pub mod identity;
 pub mod project;
 
 const MAX_KEY_BYTES: usize = 1024;

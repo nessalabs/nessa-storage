@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::io::{self, ErrorKind};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use crate::{
@@ -20,6 +21,7 @@ const MAX_PUBLICATION_COLLISIONS: usize = 4;
 pub struct Workspace {
     pub(super) store: Arc<dyn Store>,
     journal: Arc<dyn Journal>,
+    journal_failed: AtomicBool,
     author: String,
     state: Mutex<State>,
     syncing: Mutex<PollState>,
@@ -127,6 +129,7 @@ impl Workspace {
         Ok(Self {
             store,
             journal,
+            journal_failed: AtomicBool::new(false),
             author,
             state: Mutex::new(state),
             syncing: Mutex::new(PollState::default()),
@@ -437,6 +440,25 @@ impl Workspace {
         self.state().dirty()
     }
 
+    pub(super) fn journal_failed(&self) -> bool {
+        self.journal_failed.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn sync_exclusive(&self) -> io::Result<bool> {
+        let _syncing = self
+            .syncing
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        while let Some((base, attempt, new)) = self.capture()? {
+            let resolution = self.publish(&base, &attempt, new)?;
+            if !matches!(resolution, Resolution::Committed { head: None, .. }) {
+                return Ok(false);
+            }
+            self.adopt(resolution)?;
+        }
+        Ok(true)
+    }
+
     pub fn sync(&self) -> io::Result<u64> {
         self.sync_reporting_conflicts(|_| {})
     }
@@ -509,7 +531,7 @@ impl Workspace {
         } else {
             Vec::new()
         };
-        if next.dirty() {
+        let journaled = if next.dirty() {
             self.journal.save(&Pending {
                 base: next.base.snapshot(),
                 sparse_base: next.base.index.as_ref().map(|index| index.fingerprint()),
@@ -518,10 +540,16 @@ impl Workspace {
                     .attempt
                     .as_ref()
                     .map(|attempt| (*attempt.snapshot).clone()),
-            })?;
+            })
         } else if state.dirty() {
-            self.journal.clear()?;
+            self.journal.clear()
+        } else {
+            Ok(())
+        };
+        if journaled.is_err() {
+            self.journal_failed.store(true, Ordering::Relaxed);
         }
+        journaled?;
         for pin in pins {
             pin.install();
         }

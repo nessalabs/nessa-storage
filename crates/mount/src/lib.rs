@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use nessa_storage_project::Workspace;
+use nessa_storage_project::coordinated::Client;
 use nessa_storage_reader::Reader;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -42,6 +43,21 @@ pub fn mount_project(
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = (workspace, mountpoint, poll);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "mounting is available on Linux and macOS",
+        ))
+    }
+}
+
+/// Mounts an attached session until unmount or termination.
+pub fn mount_coordinated(client: Arc<dyn Client>, mountpoint: &Path) -> io::Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    return fuse::mount_coordinated(client, mountpoint);
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (client, mountpoint);
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "mounting is available on Linux and macOS",

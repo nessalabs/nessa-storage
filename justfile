@@ -5,8 +5,8 @@ test suite="unit":
     case "$1" in
         plan) spec-test list-specs ;;
         unit) cargo test --workspace --locked ;;
-        spec|ci|swift|integration|projects|all) {{ quote(just_executable()) }} "_$1" ;;
-        *) printf '%s\n' 'Usage: just test [plan|unit|spec|ci|swift|integration|projects|all]' >&2; exit 2 ;;
+        spec|ci|swift|integration|projects|coordinated|all) {{ quote(just_executable()) }} "_$1" ;;
+        *) printf '%s\n' 'Usage: just test [plan|unit|spec|ci|swift|integration|projects|coordinated|all]' >&2; exit 2 ;;
     esac
 
 [script]
@@ -14,7 +14,8 @@ bench suite="projects":
     case "$1" in
         projects) ./scripts/project-bench.sh ;;
         scale) ./scripts/project-scale.sh ;;
-        *) printf '%s\n' 'Usage: just bench [projects|scale]' >&2; exit 2 ;;
+        coordinated) ./scripts/coordinated.sh bench ;;
+        *) printf '%s\n' 'Usage: just bench [projects|scale|coordinated]' >&2; exit 2 ;;
     esac
 
 up:
@@ -43,9 +44,12 @@ _swift:
 _projects:
     ./scripts/project-smoke.sh
 
-_integration: && _projects
+_coordinated:
+    ./scripts/coordinated.sh test
+
+_integration: && _projects _coordinated
     @test "{{ os() }}" = linux || { printf '%s\n' 'Integration tests require Linux with FUSE.' >&2; exit 1; }
-    cargo test --locked -p nessa-storage-mount linux_kernel_exposes_seekable_read_only_file -- --ignored
+    cargo test --locked -p nessa-storage-mount linux_kernel_ -- --ignored
     ./scripts/floci.sh test
     ./scripts/floci-media-smoke.sh
 

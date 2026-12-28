@@ -6,6 +6,8 @@ A small change corrects behavior in one owner without changing a contract, depen
 
 For a full change, identify affected entry points, rules, transitions, costs and failure cases before coding. Write the feature plan and have a fresh reviewer challenge it against user intent. Resolve counterexamples before implementation.
 
+For a design decision, start with the simplest approach that might work. Check it against prior work, the required behavior and a concrete failure or measurement. If extra machinery is necessary, record the simpler option, the case it cannot handle and why the chosen design handles it. A few sentences in the owning feature plan are enough. Ask a fresh reviewer to look for parts that can be removed without weakening the guarantee.
+
 ## Ownership and dependencies
 
 Organize by capability, then responsibility. Extend the owner in the [module map](docs/ARCHITECTURE.md). Each decision has one implementation. For example, the launcher forwards a key to Rust and cannot define a second filename grammar.

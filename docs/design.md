@@ -57,7 +57,43 @@ Run with realistic round-trip delay and bandwidth limits. Report cold and warm r
 
 The [writable CLI](../README.md#share-a-project) uses an S3 prefix as a numbered sequence of immutable revisions. Only clients that follow this protocol should write to the prefix. An agent name is an attribution label. The bucket controls access. Use a dedicated prefix, trusted writers and conditional-write enforcement. The file digest checks byte integrity. Someone able to replace records can also replace their digests.
 
+### One order for live operations
+
+An S3 conditional PUT can order revisions, but two disconnected clients can both report a successful exclusive create before either publishes. One coordinator makes that decision before replying and reuses the existing journal. A timeout alone cannot stop a paused former owner from writing later. Automatic failover would require the storage layer to reject old owners, as in [Chubby's sequencers, §2.4](https://storage.googleapis.com/gweb-research2023-media/pubtools/4444.pdf). This version keeps one persistent owner.
+
+The first writer conditionally creates a 33-byte marker. It contains the independent mode or a coordinator mode with the digest of a private random identity. The S3 adapter verifies admission before writing revisions. Keep the journal, identity and lock directory together on durable storage. An old binary, direct S3 access or cloned server state can bypass this protocol. There is no takeover procedure.
+
+[POSIX rename](https://pubs.opengroup.org/onlinepubs/9799919799/functions/rename.html) and [unlink](https://pubs.opengroup.org/onlinepubs/9799919799/functions/unlink.html) require open descriptors to outlive changes to their names. One in-memory table tracks these references and locks. Replaced files survive in memory while open. Writes to unlinked files have no durable name. The server chooses EOF under the operation lock, following the placement idea in [GFS §3.3](https://storage.googleapis.com/gweb-research2023-media/pubtools/4446.pdf). A lost reply leaves an unknown outcome. An automatic retry could duplicate an append without a replay mechanism such as [NFSv4.1 sessions](https://www.rfc-editor.org/rfc/rfc8881.html#section-2.10.6). The client fails and requires a remount.
+
+The server acknowledges linked edits after journal persistence. Publication runs about every 500 ms plus work time. File or directory `fsync` waits for publication. Avoid relying on `syncfs` for this. A journal failure stops the authority until replay. A synchronous write that reaches the journal and then fails publication ends that session. Other clients can inspect the staged bytes. A dropped connection releases advisory locks when detected. An exclusive-create lock file stays linked until deletion.
+
+Direct I/O and zero cache timeouts keep client state simple. Every request waits on a shared operation lock, even during storage access. A slow publication can stall unrelated calls. One connection handles one request at a time. Heartbeats run every three seconds and an idle connection expires after twelve. The server admits up to 32 connections, 1,024 simultaneous handles and eight distinct pinned directory snapshots. Limits protect server memory and thread counts. A full directory can be streamed in windows of 256 rows. The [feature plan](../design/features/storage/coordination.md) lists costs and failure cases.
+
+### Measurements with two Linux hosts
+
+Two real FUSE mounts shared one coordinator and loopback Floci. The second machine used a temporary authenticated, encrypted relay between private sockets. The native comparison used two processes on the same ext4 volume. Neither mount client had bucket credentials. These are synthetic filesystem calls on virtual disks. Real S3 durability and wide-area latency need separate tests.
+
+Each cell gives p50 / p95 in milliseconds on an open descriptor. We timed the syscall on its own machine. Reads and overwrites used 80 samples each, syncs used 24 and each append writer issued 128 records. Background publication was enabled.
+
+| Operation | Native ext4 | Attached beside server | Attached across hosts |
+| --- | ---: | ---: | ---: |
+| Read 4 KiB | 0.00033 / 0.00055 | 0.087 / 0.193 | 21.46 / 24.65 |
+| Overwrite 4 KiB with a local persistence barrier | 0.236 / 1.51 | 1.92 / 6.33 | 24.14 / 29.90 |
+| Concurrent 256-byte append | 0.0020 / 0.0170 | 7.35 / 20.41 | 27.00 / 55.53 |
+| File fsync after a 4 KiB write | 0.843 / 1.45 | 6.87 / 18.17 | 29.77 / 37.79 |
+
+For the overwrite row ext4 used `pwrite` plus `fdatasync`. Nessa waited for the server journal in `pwrite`. Buffered ext4 `pwrite` alone took 0.0011 / 0.0042 ms. Native append was buffered and the table shows the first native writer. Nessa appends also paid for journal persistence. File sync on Nessa waits for emulator publication. These barriers cover different failures. Small relay echoes typically took around 21 ms. The slowest remote overwrite took 254 ms. A median cannot describe interactive stalls. Use `just bench coordinated` to run the separate single-host comparison with two local mounts and 32-byte records.
+
+The mounts agreed with ext4 on disjoint edits, ordered overwrites, rename over an open destination, unlink and name reuse, exclusive create and nonblocking `flock` through a duplicate descriptor. All 256 binary records were present exactly once and in each writer's order, with 57 changes of writer. Cutting the second connection released its advisory lock and a subsequent write through the stale mount failed with `EIO`.
+
+Two differences matter for applications.
+
+- Both hosts obtained the same one-byte POSIX lock. The second ext4 caller was refused. Linux handles those locks locally on these mounts. Routing them through the same whole-file lock callback was unsafe in a kernel experiment. An unrelated POSIX unlock released a live `flock` because [fuser 0.19](https://docs.rs/crate/fuser/0.19.0/source/src/request.rs) does not pass the kernel's lock-kind flag to that callback.
+- With 48 competing appends per host, all 96 records landed intact, but 95 subsequent `SEEK_CUR` results differed from the ends of the actual records. Native ext4 had zero mismatches. A FUSE write reply carries a count and cannot return the server's chosen offset. Do not clear append mode and continue sequential writing from that position. Two concurrent 1.25 MiB writes happened to remain contiguous in this run. The ordering guarantee applies to a single FUSE request, at most 1 MiB. A larger write can interleave with another writer.
+
 ### Publication and peer visibility
+
+The following sequence describes independent mounts.
 
 1. A new mount lists one key. Each revision name is the 20-digit, zero-padded difference between the maximum unsigned 64-bit value and the revision number, so the newest sorts first. An empty prefix starts at zero.
 2. The mount keeps edits on the open handle until flush. A newly opened file reserves its name in memory. Flush, another durable mutation or publication capture checkpoints that reservation to the private journal. An immediate create, write and close can persist together. Even an empty close must succeed before relying on local recovery. Creation of names, moves and deletions are separate namespace operations. Polling can expose an empty new file before its first write closes. Use a temporary file and rename for atomic replacement.
@@ -169,9 +205,9 @@ Run `NESSA_SCALE_FILES=1000000 just bench scale` on a Linux host with FUSE, Dock
 
 #### Two writers on the same file
 
-We compared two file descriptors on ext4 with two mounts on a million-file project. Each mount opened the original bytes before either writer saved. Writer A finished first. Writer B then wrote through the older descriptor. We forced publication and checked the resulting paths from a fresh mount. We disabled frequent polling to reproduce the stale view.
+We compared two file descriptors on ext4 with two independent mounts on a million-file project. Each mount opened the original bytes before either writer saved. Writer A finished first. Writer B then wrote through the older descriptor. We forced publication and checked the resulting paths from a fresh mount. We disabled frequent polling to reproduce the stale view.
 
-| Operation | Native ext4 | Current project behavior |
+| Operation | Native ext4 | Independent project mounts |
 | --- | --- | --- |
 | Write the same byte | B's byte is visible | A keeps the name and B gets a conflict copy |
 | Write different offsets | One file contains both edits | Two complete versions |
@@ -180,7 +216,7 @@ We compared two file descriptors on ext4 with two mounts on a million-file proje
 | Unlink while B holds an open descriptor | Closing the last descriptor leaves no name | B's changed bytes appear under a conflict name |
 | Create the same absent lock file with `O_CREAT` and `O_EXCL` from stale views | Second create fails | Both creates can report success, then differing contents produce a conflict copy |
 
-Keep repositories with shared lock files, database writers and concurrent append logs off a shared writable prefix. A conditional revision PUT orders publication. It cannot retroactively give callers exclusive ownership of a name. Stronger semantics would need stable file identities across renames, ordering of namespace and byte operations before success, cache coherence and a way to reject stale writers. During a partition a client unable to establish authority would need to wait or fail such operations.
+Keep repositories with shared lock files, database writers and concurrent append logs off independent mounts that share a prefix. A conditional revision PUT orders publication. It cannot retroactively give callers exclusive ownership of a name. Stronger semantics would need stable file identities across renames, ordering of namespace and byte operations before success, cache coherence and a way to reject stale writers. During a partition a client unable to establish authority would need to wait or fail such operations.
 
 ### Searching file contents
 
@@ -308,4 +344,4 @@ The first two-machine run, before removing redundant polling requests and an ext
 
 Follow the [dependency review standard](../CODING_STANDARDS.md#dependency-review) for additions and upgrades.
 
-The S3 client uses the official AWS SDK for Rust and Smithy libraries. The mount uses [fuser](https://github.com/cberner/fuser) 0.19 for compatibility with the macFUSE interface on macOS 14. The Swift launcher uses system frameworks. Floci, FFmpeg and boto3 are test tools.
+The S3 client uses the official AWS SDK for Rust and Smithy libraries. The mount uses [fuser](https://github.com/cberner/fuser) 0.19 for compatibility with the macFUSE interface on macOS 14. The CLI uses the same locked nix and signal-hook crates as the mount for kernel peer checks, socket polling and shutdown. The journal uses the existing libc binding for private file handling. No new third-party package was added for coordination. The Swift launcher uses system frameworks. Floci, FFmpeg and boto3 are test tools.

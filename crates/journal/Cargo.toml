@@ -5,6 +5,7 @@ edition = "2024"
 rust-version = "1.97"
 
 [dependencies]
+libc = "0.2"
 nessa-storage-project = { path = "../project" }
 nessa-storage-records = { path = "../records" }
 

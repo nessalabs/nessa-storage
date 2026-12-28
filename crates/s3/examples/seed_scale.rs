@@ -38,6 +38,7 @@ fn run() -> io::Result<()> {
 
     let settings = S3Settings::new("test".into(), "test".into(), None, None, Some(&endpoint))?;
     let project = Arc::new(S3Project::open(&location, &settings)?);
+    project.claim(None)?;
 
     let started = Instant::now();
     let initial_count = files.min(BATCH_FILES);

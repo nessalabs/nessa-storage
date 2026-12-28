@@ -203,6 +203,7 @@ struct ProjectGet {
 
 #[derive(Debug)]
 enum ProjectRequest {
+    Claim,
     Get(Box<ProjectGet>),
     Put(usize),
     PutRevision {
@@ -223,6 +224,13 @@ impl HttpConnector for ProjectConnector {
         self.calls.fetch_add(1, Ordering::Relaxed);
         let expected = self.requests.lock().unwrap().pop_front().unwrap();
         let reply = match expected {
+            ProjectRequest::Claim => {
+                assert_eq!(request.method(), "PUT");
+                assert!(request.uri().contains("/test-key/.nessa/write-claim"));
+                assert_eq!(request.headers().get("if-none-match"), Some("*"));
+                assert_eq!(request.body().bytes(), Some([0; 33].as_slice()));
+                response(200, [("etag", ETAG)], SdkBody::empty())
+            }
             ProjectRequest::Get(expected) => {
                 assert_eq!(request.method(), "GET");
                 if let Some(revision) = expected.revision {
@@ -615,9 +623,11 @@ fn project_caches_published_local_chunks_without_a_get() {
     let (next_record, _) = encode(&candidate).unwrap();
     let (project, calls) = project_connector([
         ProjectRequest::Get(Box::new(suffix_get(&record))),
+        ProjectRequest::Claim,
         ProjectRequest::Put(next_record.len()),
     ]);
     assert_eq!(project.revision(1).unwrap(), Some(stored));
+    project.claim(None).unwrap();
     let Publish::Created(published) = project.publish(&candidate).unwrap() else {
         panic!("expected successful publication");
     };
@@ -631,7 +641,27 @@ fn project_caches_published_local_chunks_without_a_get() {
         .unwrap(),
         vec![201; 4096]
     );
-    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    assert_eq!(calls.load(Ordering::Relaxed), 3);
+}
+
+#[test]
+fn project_refuses_full_publication_without_a_claim() {
+    let candidate = Snapshot {
+        revision: 1,
+        author: "alice".into(),
+        tree: Tree::new(),
+    };
+    let (project, calls) = project_requests([]);
+    let Err(error) = project.publish(&candidate) else {
+        panic!("unclaimed project published a revision");
+    };
+    assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+
+    let Err(error) = Arc::new(project).publish_root(&candidate) else {
+        panic!("unclaimed project published a root");
+    };
+    assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
 }
 
 #[test]
@@ -861,6 +891,7 @@ fn spec_page_003_changed_page() {
         .into_iter()
         .map(|get| ProjectRequest::Get(Box::new(get)))
         .collect();
+    requests.push(ProjectRequest::Claim);
     requests.push(ProjectRequest::PutRevision {
         revision: 2,
         body: second.clone(),
@@ -876,6 +907,7 @@ fn spec_page_003_changed_page() {
     let total = requests.len();
     let (project, calls) = project_connector(requests);
     assert_eq!(project.revision(1).unwrap(), Some(base));
+    project.claim(None).unwrap();
     let Publish::Created(created) = project.publish(&candidate).unwrap() else {
         panic!("expected a new revision");
     };
@@ -917,6 +949,7 @@ fn spec_page_003_occupied() {
     let (project, calls) = project_connector([
         ProjectRequest::Get(Box::new(paged_get(1, suffix_get(&first)))),
         ProjectRequest::Get(Box::new(page_range(&first, 1, &base_root).unwrap())),
+        ProjectRequest::Claim,
         ProjectRequest::PutRevision {
             revision: 2,
             body: second,
@@ -929,6 +962,7 @@ fn spec_page_003_occupied() {
         },
     ]);
     assert_eq!(project.revision(1).unwrap(), Some(base));
+    project.claim(None).unwrap();
     assert!(matches!(
         project.publish(&candidate).unwrap(),
         Publish::Occupied
@@ -943,7 +977,7 @@ fn spec_page_003_occupied() {
             .all(|page| page.revision() != 2)
     );
     assert_eq!(created, stored);
-    assert_eq!(calls.load(Ordering::Relaxed), 4);
+    assert_eq!(calls.load(Ordering::Relaxed), 5);
 }
 
 #[test]
@@ -1015,6 +1049,7 @@ fn project_checks_cached_siblings_when_a_historical_page_misses() {
     assert_eq!(calls.load(Ordering::Relaxed), warm_calls + 4);
 }
 
+mod claim;
 mod lazy;
 #[path = "../tests/support/mod.rs"]
 mod support;

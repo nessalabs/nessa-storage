@@ -1,0 +1,12 @@
+#[path = "coordinated/directory.rs"]
+mod directory;
+#[path = "coordinated/durability.rs"]
+mod durability;
+#[path = "coordinated/fixture.rs"]
+mod fixture;
+#[path = "coordinated/locks.rs"]
+mod locks;
+#[path = "coordinated/names.rs"]
+mod names;
+#[path = "coordinated/writes.rs"]
+mod writes;

@@ -4,7 +4,7 @@ Mount a versioned project on two machines and edit it with ordinary filesystem t
 
 **Early prototype.** Use disposable projects and trusted collaborators. The writable CLI has been exercised on Linux with FUSE and an S3 emulator. The macOS launcher handles single objects. Windows support is pending.
 
-**Concurrent writers.** Two mounts can both report success creating the same exclusive lock file. Separate appends can produce separate files. Use separate writable projects for Git worktrees, databases and other tools that require exclusive access. See the [comparison with native file operations](docs/design.md#two-writers-on-the-same-file).
+**Choose a write mode before starting.** For live edits to the same files, use one [coordinator](#coordinate-live-edits-on-linux). Independent mounts exchange revisions and can produce conflict files or both succeed at exclusive creation. Neither mode is ready for databases or applications that require full POSIX locking.
 
 ## Try it on Linux
 
@@ -18,7 +18,45 @@ cargo build --release --locked -p nessa-storage
 
 ## Share a project
 
-Use an existing bucket and a fresh prefix. The project stores its own revision objects under `.nessa/revisions/`. It cannot import an existing folder of S3 keys. Give each writer permission to list this prefix, read revisions and create new revisions. Require conditional creation with `If-None-Match: *` and prevent deletion and unconditional overwrite. The backend must offer strongly consistent reads and lexicographic listing. Existing revisions may contain bytes needed by the latest version. Exclude them from expiration policies.
+Use an existing bucket and a fresh prefix. The project stores its own revision objects under `.nessa/revisions/`. It cannot import an existing folder of S3 keys. Give the server or independent writers permission to list this prefix, read and create revisions, and read and conditionally create `.nessa/write-claim`. Require conditional creation with `If-None-Match: *` and prevent deletion and unconditional overwrite. The backend must offer strongly consistent reads and lexicographic listing. Existing revisions may contain bytes needed by the latest version. Exclude them from expiration policies.
+
+The first successful claim permanently chooses independent mounts or binds the project to one coordinator identity. Protect the claim like the revisions. Even if startup later fails, the claim may exist. Upgrade all writers together and stop older binaries before starting. Direct bucket writers can bypass these rules.
+
+### Coordinate live edits on Linux
+
+On one persistent host, start a server with storage credentials. Keep the entire private state directory, including its hidden files and lock directory. Never copy a live identity to a second server. Use a fresh project prefix for this example.
+
+```sh
+state="$HOME/.nessa-live"
+mkdir -m 700 -p "$state"
+./target/release/nessa-storage project serve s3://example-bucket/projects/live \
+  "$state/project.sock" --journal "$state/project.pending" --agent coordinator
+```
+
+In another terminal on that host, mount the project. Attached clients need no S3 credentials.
+
+```sh
+mkdir -p "$HOME/live-project"
+./target/release/nessa-storage project attach "$HOME/.nessa-live/project.sock" "$HOME/live-project"
+```
+
+On a second host, forward the socket privately with OpenSSH. Replace the SSH destination and absolute server path. Leave the tunnel open, then run the same attach command in a second terminal there.
+
+```sh
+mkdir -m 700 -p "$HOME/.nessa-live"
+ssh -N -o ExitOnForwardFailure=yes -o StreamLocalBindMask=0177 \
+  -L "$HOME/.nessa-live/project.sock:/srv/example/.nessa-live/project.sock" example@server
+```
+
+Only forward for trusted peers. Each socket must belong to the connecting user on that host in an owner-only directory with protected ancestors. Access grants full project control. There is no per-user authorization. The server records one agent name for all clients.
+
+A successful linked write has reached the server's local recovery journal. Use file `fsync` to wait for S3 publication. Appends reserve the current end per FUSE write request. A large syscall can split across requests. With competing appends the kernel's file position may differ from where the bytes landed. Open handles follow renames. Replacing or unlinking a file leaves old handles usable until close.
+
+Linux supports exclusive creation and nonblocking `flock`. Contended blocking locks return `EOPNOTSUPP`. **POSIX byte-range locks can succeed independently on different hosts.** Avoid applications that rely on them.
+
+Close files and unmount clients with `fusermount3 -u "$HOME/live-project"` before stopping the tunnel and server. After a disconnect or an ambiguous write error, unmount, restore the same server from its state if needed and attach again. Inspect the data before retrying. A request may have completed. Remove a stale socket only after verifying its process has stopped. See [ordering, durability and limits](docs/design.md#one-order-for-live-operations).
+
+### Exchange revisions with independent mounts
 
 Run this in a terminal on each machine. Set `agent=bob` on the second one. Give each writer a unique name and a private, persistent journal outside the mount. On an ephemeral machine, a journal on ephemeral disk will disappear with the machine.
 
@@ -47,6 +85,8 @@ If both writers open the same version of `src/main.rs` and save different bytes,
 ./target/release/nessa-storage project log s3://example-bucket/projects/demo --limit 10
 ./target/release/nessa-storage project cat s3://example-bucket/projects/demo src/main.rs
 ```
+
+### History and storage limits
 
 Add `--revision N` to `project cat` to read a file from a revision shown by the log. A revision can batch several saves. A file must exist at the selected revision.
 
@@ -112,6 +152,8 @@ just test unit
 | `just bench scale` | Compare 10,000 generated files on native disk and FUSE, including verified traversal, writes, sync and remount |
 | `just bench projects` | Compare release-mode FUSE with native disk using the same 8 MiB file and 4 KiB edits on Linux with Floci |
 | `just test projects` | Run the two-writer FUSE test with isolated Floci |
+| `just test coordinated` | Exercise two local Linux mounts, claim refusal, disconnection and crash recovery against isolated Floci |
+| `just bench coordinated` | Compare two local coordinated mounts with native ext4 using a release build |
 | `just test integration` | Run kernel, S3, media and project tests |
 | `just test all` | Combine the Rust CI and Linux integration checks |
 | `just test swift` | Check Swift boundaries and run the launcher domain and application scenarios with Swift 6 |
@@ -121,4 +163,4 @@ Use `just up` for interactive experiments with Docker Engine 28 or newer. Earlie
 
 Run `NESSA_SCALE_FILES=1000000 just bench scale` on Linux to test one million eight-byte files in one directory. The native copy alone needs about five GiB of temporary space and one million free inodes. Allow additional room for the build, Docker and Floci. Use a disposable disk with enough space. See [scale measurements and limitations](docs/design.md#lazy-traversal-benchmark-on-linux).
 
-The Swift suite runs separately on Linux and macOS. The desktop executable requires macOS. See [contributor guidance](AGENTS.md), [the module map](docs/ARCHITECTURE.md) and the [read](design/features/storage/reads.md), [project](design/features/storage/projects.md), [chunk](design/features/storage/chunks.md), [page and group commit](design/features/storage/pages.md) and [lazy traversal](design/features/storage/lazy.md) specifications before changing behavior.
+The Swift suite runs separately on Linux and macOS. The desktop executable requires macOS. See [contributor guidance](AGENTS.md), [the module map](docs/ARCHITECTURE.md) and the [read](design/features/storage/reads.md), [project](design/features/storage/projects.md), [chunk](design/features/storage/chunks.md), [page and group commit](design/features/storage/pages.md), [lazy traversal](design/features/storage/lazy.md) and [coordination](design/features/storage/coordination.md) specifications before changing behavior.

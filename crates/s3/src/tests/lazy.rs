@@ -136,6 +136,7 @@ fn spec_lazy_002_damaged() {
 
 #[derive(Debug)]
 enum Request {
+    Claim,
     List,
     Suffix(u64),
     Range(u64, Range<usize>),
@@ -196,6 +197,24 @@ impl HttpConnector for StoredConnector {
             )));
         }
         let key = uri.split('?').next().unwrap().rsplit('/').next().unwrap();
+        if key == "write-claim" {
+            assert!(uri.contains("/test-key/.nessa/write-claim"));
+            assert_eq!(request.method(), "PUT");
+            assert_eq!(request.headers().get("if-none-match"), Some("*"));
+            assert_eq!(request.body().bytes(), Some([0; 33].as_slice()));
+            assert!(
+                !storage
+                    .requests
+                    .iter()
+                    .any(|request| matches!(request, Request::Claim))
+            );
+            storage.requests.push(Request::Claim);
+            return HttpConnectorFuture::ready(Ok(response(
+                200,
+                [("etag", super::ETAG)],
+                SdkBody::empty(),
+            )));
+        }
         let revision = u64::MAX - key.parse::<u64>().unwrap();
         assert_project_revision_key(&request, revision);
         let reply = match request.method() {
@@ -283,6 +302,7 @@ fn spec_lazy_002_reuse() {
     let (before, edit) = sparse_edit(&base);
     let fixture = StoredConnector::new(record);
     let project = fixture.project();
+    project.claim(None).unwrap();
     let pinned = index(project.clone(), Some(1));
     let IndexPublish::Created(ProjectRoot::Paged(changed)) =
         pinned.publish(&before, &edit).unwrap()
@@ -293,8 +313,9 @@ fn spec_lazy_002_reuse() {
     {
         let storage = fixture.0.lock().unwrap();
         match storage.requests.as_slice() {
-            [Request::Suffix(1), Request::Put(2)] => {}
+            [Request::Claim, Request::Suffix(1), Request::Put(2)] => {}
             [
+                Request::Claim,
                 Request::Suffix(1),
                 Request::Range(1, range),
                 Request::Put(2),
@@ -334,6 +355,26 @@ fn spec_lazy_002_reuse() {
 }
 
 #[test]
+fn project_refuses_sparse_publication_without_a_claim() {
+    let (record, base, _) = paged_revision();
+    let (before, edit) = sparse_edit(&base);
+    let fixture = StoredConnector::new(record);
+    let pinned = index(fixture.project(), Some(1));
+    let Err(error) = pinned.publish(&before, &edit) else {
+        panic!("unclaimed project published a sparse revision");
+    };
+    assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+    let storage = fixture.0.lock().unwrap();
+    assert_eq!(storage.records.len(), 1);
+    assert!(
+        !storage
+            .requests
+            .iter()
+            .any(|request| matches!(request, Request::Put(_)))
+    );
+}
+
+#[test]
 fn spec_lazy_002_occupied() {
     let (record, base, first_root) = paged_revision();
     let (before, edit) = sparse_edit(&base);
@@ -349,6 +390,7 @@ fn spec_lazy_002_occupied() {
     fixture.0.lock().unwrap().records.insert(2, record2.clone());
 
     let project = fixture.project();
+    project.claim(None).unwrap();
     let pinned = index(project.clone(), Some(1));
     assert!(matches!(
         pinned.publish(&before, &edit).unwrap(),
@@ -398,7 +440,9 @@ fn spec_lazy_008_recovery() {
 
     let reopened = Arc::new(journal.reopen());
     drop(journal);
-    let workspace = Workspace::open(fixture.project(), reopened.clone(), "bob".into()).unwrap();
+    let writer = fixture.project();
+    let workspace = Workspace::open(writer.clone(), reopened.clone(), "bob".into()).unwrap();
+    writer.claim(None).unwrap();
     assert_eq!(
         workspace.view().get(&path).unwrap(),
         saved.local.get(&path).cloned()

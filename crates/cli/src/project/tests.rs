@@ -13,8 +13,38 @@ const URI: &str = "s3://bucket/my-project";
 const PATH: &str = "src/data.bin";
 const DATA: [u8; 4] = [0, 255, b'\n', 0];
 
+const OWNER_ID: [u8; 32] = [42; 32];
+const SOCKET: &str = "/private/project.sock";
+const JOURNAL: &str = "/private/work.pending";
+
+const MOUNT_ARGS: &[&str] = &[
+    "mount",
+    URI,
+    "/mount",
+    "--agent",
+    "alice",
+    "--journal",
+    JOURNAL,
+];
+
+const SERVE_ARGS: &[&str] = &[
+    "serve",
+    URI,
+    SOCKET,
+    "--agent",
+    "alice",
+    "--journal",
+    JOURNAL,
+];
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Request {
+    Bind(PathBuf),
+    DropListener(PathBuf),
+    OpenCoordinatorJournal(ObjectLocation, PathBuf, PathBuf),
+    Claim(Option<[u8; 32]>),
+    Serve(PathBuf),
+    Attach(PathBuf, PathBuf),
     Latest,
     Revision(u64),
     OpenIndex(Option<u64>),
@@ -29,9 +59,18 @@ struct ProjectStore {
     snapshots: BTreeMap<u64, Snapshot>,
     payloads: BTreeMap<Span, Arc<[u8]>>,
     requests: Mutex<Vec<Request>>,
+    refuse_claim: bool,
 }
 
 impl Store for ProjectStore {
+    fn claim(&self, owner_id: Option<[u8; 32]>) -> io::Result<()> {
+        self.requests.lock().unwrap().push(Request::Claim(owner_id));
+        if self.refuse_claim {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+        Ok(())
+    }
+
     fn latest(&self) -> io::Result<Snapshot> {
         self.requests.lock().unwrap().push(Request::Latest);
         Ok(self
@@ -166,10 +205,15 @@ impl Write for RecordingOutput<'_> {
     }
 }
 
-struct CleanJournal;
+struct TestJournal {
+    refuse_recovery: bool,
+}
 
-impl Journal for CleanJournal {
+impl Journal for TestJournal {
     fn load(&self) -> io::Result<Option<Pending>> {
+        if self.refuse_recovery {
+            return Err(ErrorKind::InvalidData.into());
+        }
         Ok(None)
     }
 
@@ -189,6 +233,8 @@ struct Fixture {
     journal_attempts: RefCell<Vec<(ObjectLocation, String, PathBuf, PathBuf)>>,
     mount_attempts: RefCell<Vec<(PathBuf, Duration, u64)>>,
     refuse_journal: bool,
+    refuse_recovery: bool,
+    refuse_bind: bool,
     paged: bool,
 }
 
@@ -221,7 +267,38 @@ impl Effects for Fixture {
                 "journal unavailable",
             ));
         }
-        Ok((Arc::new(CleanJournal), mountpoint.to_owned()))
+        Ok((
+            Arc::new(TestJournal {
+                refuse_recovery: self.refuse_recovery,
+            }),
+            mountpoint.to_owned(),
+        ))
+    }
+
+    fn open_coordinator_journal(
+        &self,
+        location: &ObjectLocation,
+        journal: &Path,
+        socket: &Path,
+    ) -> io::Result<(Arc<dyn Journal>, [u8; 32])> {
+        self.store
+            .requests
+            .lock()
+            .unwrap()
+            .push(Request::OpenCoordinatorJournal(
+                location.clone(),
+                journal.into(),
+                socket.into(),
+            ));
+        if self.refuse_journal {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+        Ok((
+            Arc::new(TestJournal {
+                refuse_recovery: self.refuse_recovery,
+            }),
+            OWNER_ID,
+        ))
     }
 
     fn mount(
@@ -234,6 +311,56 @@ impl Effects for Fixture {
             .borrow_mut()
             .push((mountpoint.to_owned(), poll, workspace.revision()));
         Ok(())
+    }
+
+    fn bind(&self, socket: &Path) -> io::Result<Box<dyn Listener>> {
+        self.store
+            .requests
+            .lock()
+            .unwrap()
+            .push(Request::Bind(socket.into()));
+        if self.refuse_bind {
+            return Err(ErrorKind::AddrInUse.into());
+        }
+        Ok(Box::new(TestListener {
+            socket: socket.into(),
+            store: Arc::clone(&self.store),
+        }))
+    }
+
+    fn attach(&self, socket: &Path, mountpoint: &Path) -> io::Result<()> {
+        self.store
+            .requests
+            .lock()
+            .unwrap()
+            .push(Request::Attach(socket.into(), mountpoint.into()));
+        Ok(())
+    }
+}
+
+struct TestListener {
+    socket: PathBuf,
+    store: Arc<ProjectStore>,
+}
+
+impl Listener for TestListener {
+    fn serve(self: Box<Self>, _: Arc<Coordinator>) -> io::Result<()> {
+        self.store
+            .requests
+            .lock()
+            .unwrap()
+            .push(Request::Serve(self.socket.clone()));
+        Ok(())
+    }
+}
+
+impl Drop for TestListener {
+    fn drop(&mut self) {
+        self.store
+            .requests
+            .lock()
+            .unwrap()
+            .push(Request::DropListener(self.socket.clone()));
     }
 }
 
@@ -314,6 +441,7 @@ impl Fixture {
     }
 
     fn assert_no_effects(&self) {
+        assert!(self.store.requests.lock().unwrap().is_empty());
         assert!(self.store_locations.borrow().is_empty());
         assert!(self.journal_attempts.borrow().is_empty());
         assert!(self.mount_attempts.borrow().is_empty());
@@ -581,6 +709,7 @@ fn invalid_projects_paths_and_agents_do_not_open_adapters() {
         vec!["log", "s3://bucket/project/"],
         vec!["log", "s3://bucket/a/../project"],
         vec!["cat", URI, "../data.bin"],
+        vec!["serve", URI, SOCKET, "--agent", "..", "--journal", JOURNAL],
         vec![
             "mount",
             URI,
@@ -636,6 +765,10 @@ fn project_mount_requires_agent_and_journal_and_rejects_short_poll_intervals() {
         *fixture.mount_attempts.borrow(),
         [("/mount".into(), Duration::from_millis(100), 0)]
     );
+    assert_eq!(
+        *fixture.store.requests.lock().unwrap(),
+        [Request::Latest, Request::Claim(None)]
+    );
 
     let fixture = Fixture::with_history();
     let mut explicit = args.to_vec();
@@ -667,4 +800,125 @@ fn project_mount_stops_after_a_journal_failure() {
     assert!(stdout.is_empty());
     assert!(fixture.store_locations.borrow().is_empty());
     assert!(fixture.mount_attempts.borrow().is_empty());
+}
+
+#[test]
+fn project_serve_recovers_and_binds_before_claiming_with_the_journal_owner_id() {
+    assert!(parse(&["serve", URI, SOCKET, "--agent", "alice"]).is_err());
+    assert!(parse(&["serve", URI, SOCKET, "--journal", JOURNAL]).is_err());
+
+    let fixture = Fixture::default();
+    let (result, stdout) = fixture.run(SERVE_ARGS);
+    result.unwrap();
+    assert!(stdout.is_empty());
+    assert_eq!(
+        *fixture.store.requests.lock().unwrap(),
+        [
+            Request::OpenCoordinatorJournal(URI.parse().unwrap(), JOURNAL.into(), SOCKET.into()),
+            Request::Latest,
+            Request::Bind(SOCKET.into()),
+            Request::Claim(Some(OWNER_ID)),
+            Request::Serve(SOCKET.into()),
+            Request::DropListener(SOCKET.into()),
+        ]
+    );
+}
+
+#[test]
+fn writable_startup_stops_before_claim_on_recovery_failure() {
+    for args in [MOUNT_ARGS, SERVE_ARGS] {
+        let fixture = Fixture {
+            refuse_recovery: true,
+            ..Fixture::default()
+        };
+        let (result, stdout) = fixture.run(args);
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::InvalidData);
+        assert!(stdout.is_empty());
+        assert_eq!(*fixture.store_locations.borrow(), [URI.parse().unwrap()]);
+        let requests = fixture.store.requests.lock().unwrap();
+        let expected =
+            Request::OpenCoordinatorJournal(URI.parse().unwrap(), JOURNAL.into(), SOCKET.into());
+        if args == SERVE_ARGS {
+            assert_eq!(requests.as_slice(), &[expected]);
+        } else {
+            assert!(requests.is_empty());
+        }
+        assert!(fixture.mount_attempts.borrow().is_empty());
+    }
+}
+
+#[test]
+fn project_serve_stops_before_claim_on_bind_failure() {
+    let fixture = Fixture {
+        refuse_bind: true,
+        ..Fixture::default()
+    };
+    let (result, stdout) = fixture.run(SERVE_ARGS);
+    assert_eq!(result.unwrap_err().kind(), ErrorKind::AddrInUse);
+    assert!(stdout.is_empty());
+    assert_eq!(
+        *fixture.store.requests.lock().unwrap(),
+        [
+            Request::OpenCoordinatorJournal(URI.parse().unwrap(), JOURNAL.into(), SOCKET.into()),
+            Request::Latest,
+            Request::Bind(SOCKET.into()),
+        ],
+    );
+}
+
+#[test]
+fn project_serve_drops_bound_listener_on_claim_failure() {
+    let fixture = Fixture {
+        store: Arc::new(ProjectStore {
+            refuse_claim: true,
+            ..ProjectStore::default()
+        }),
+        ..Fixture::default()
+    };
+    let (result, stdout) = fixture.run(SERVE_ARGS);
+    assert_eq!(result.unwrap_err().kind(), ErrorKind::PermissionDenied);
+    assert!(stdout.is_empty());
+    assert_eq!(
+        *fixture.store.requests.lock().unwrap(),
+        [
+            Request::OpenCoordinatorJournal(URI.parse().unwrap(), JOURNAL.into(), SOCKET.into()),
+            Request::Latest,
+            Request::Bind(SOCKET.into()),
+            Request::Claim(Some(OWNER_ID)),
+            Request::DropListener(SOCKET.into()),
+        ],
+    );
+}
+
+#[test]
+fn project_mount_stops_after_claim_failure() {
+    let fixture = Fixture {
+        store: Arc::new(ProjectStore {
+            refuse_claim: true,
+            ..ProjectStore::default()
+        }),
+        ..Fixture::default()
+    };
+    let (result, stdout) = fixture.run(MOUNT_ARGS);
+    assert_eq!(result.unwrap_err().kind(), ErrorKind::PermissionDenied);
+    assert!(stdout.is_empty());
+    assert_eq!(
+        *fixture.store.requests.lock().unwrap(),
+        [Request::Latest, Request::Claim(None)]
+    );
+    assert!(fixture.mount_attempts.borrow().is_empty());
+}
+
+#[test]
+fn project_attach_uses_only_socket_and_mountpoint() {
+    let fixture = Fixture::default();
+    let (result, stdout) = fixture.run(&["attach", SOCKET, "/mount"]);
+    result.unwrap();
+    assert!(stdout.is_empty());
+    assert_eq!(
+        *fixture.store.requests.lock().unwrap(),
+        [Request::Attach(SOCKET.into(), "/mount".into())],
+    );
+    assert!(fixture.store_locations.borrow().is_empty());
+    assert!(fixture.journal_attempts.borrow().is_empty());
 }

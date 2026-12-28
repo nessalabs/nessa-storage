@@ -3,7 +3,7 @@ use std::{
     collections::HashMap,
     io::{self, ErrorKind},
     ops::Range,
-    sync::{Arc, Mutex, Weak},
+    sync::{Arc, Mutex, OnceLock, Weak},
 };
 
 use aws_sdk_s3::primitives::ByteStream;
@@ -23,7 +23,10 @@ use crate::aws::{
     request_error,
 };
 
+mod claim;
 mod index;
+
+use claim::{CLAIM_BYTES, CLAIM_SUFFIX};
 
 const REVISION_PREFIX: &str = "/.nessa/revisions/";
 const REVISION_KEY_DIGITS: usize = 20;
@@ -63,6 +66,8 @@ pub struct S3Project {
     transport: AwsTransport,
     bucket: String,
     prefix: String,
+    claim_key: String,
+    admitted: OnceLock<[u8; CLAIM_BYTES]>,
     cache: Mutex<ProjectCache>,
 }
 
@@ -80,6 +85,8 @@ impl S3Project {
             transport,
             bucket: location.bucket().to_owned(),
             prefix: format!("{}{REVISION_PREFIX}", location.key()),
+            claim_key: format!("{}{CLAIM_SUFFIX}", location.key()),
+            admitted: OnceLock::new(),
             cache: Mutex::new(ProjectCache::new()),
         }
     }
@@ -459,6 +466,12 @@ impl S3Project {
 
 impl S3Project {
     fn put_record(&self, revision: u64, bytes: Vec<u8>) -> io::Result<Option<String>> {
+        if self.admitted.get().is_none() {
+            return Err(io::Error::new(
+                ErrorKind::PermissionDenied,
+                "claim the project before publishing a revision",
+            ));
+        }
         let request = self
             .transport
             .client
@@ -550,6 +563,10 @@ impl S3Project {
 }
 
 impl Store for S3Project {
+    fn claim(&self, owner_id: Option<[u8; 32]>) -> io::Result<()> {
+        self.claim_writes(owner_id)
+    }
+
     fn latest(&self) -> io::Result<Snapshot> {
         match self.latest_revision()? {
             Some(revision) => self.revision(revision)?.ok_or_else(missing_revision),

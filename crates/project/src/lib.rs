@@ -4,6 +4,7 @@ use std::sync::Arc;
 pub use nessa_storage_core::project::*;
 
 mod content;
+pub mod coordinated;
 mod view;
 mod workspace;
 
@@ -12,6 +13,13 @@ pub use view::{IndexPin, IndexPublish, ProjectIndex, ProjectRoot, ProjectView};
 pub use workspace::Workspace;
 
 pub trait Store: Send + Sync {
+    fn claim(&self, _owner_id: Option<[u8; 32]>) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "project store does not support writable mount claims",
+        ))
+    }
+
     fn latest(&self) -> io::Result<Snapshot>;
     fn revision(&self, revision: u64) -> io::Result<Option<Snapshot>>;
     /// Opens the specified revision, or the latest root when omitted.

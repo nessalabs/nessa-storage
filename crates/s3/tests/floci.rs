@@ -138,6 +138,70 @@ fn isolated_endpoint() -> String {
 
 #[test]
 #[ignore = "run with scripts/floci.sh test"]
+fn project_claims_one_writer_mode_without_hiding_revisions() {
+    project_fixture(|runtime, sdk, bucket, settings| {
+        for (prefix, first, second) in [
+            ("coordinator", Some([7; 32]), Some([14; 32])),
+            ("mixed", None, Some([7; 32])),
+        ] {
+            let location = format!("s3://{bucket}/{prefix}").parse().unwrap();
+            let project = || S3Project::open(&location, settings).unwrap();
+            let snapshot = Snapshot {
+                revision: 1,
+                author: "fixture".into(),
+                tree: Tree::new(),
+            };
+            let (record, stored) = encode(&snapshot).unwrap();
+            runtime
+                .block_on(
+                    sdk.put_object()
+                        .bucket(bucket)
+                        .key(format!("{prefix}/.nessa/revisions/{:020}", u64::MAX - 1))
+                        .body(ByteStream::from(record))
+                        .send(),
+                )
+                .unwrap();
+            let a = project();
+            let b = project();
+            let ready = Barrier::new(2);
+            let outcomes = thread::scope(|scope| {
+                let a = scope.spawn(|| {
+                    ready.wait();
+                    a.claim(first)
+                });
+                let b = scope.spawn(|| {
+                    ready.wait();
+                    b.claim(second)
+                });
+                (a.join().unwrap(), b.join().unwrap())
+            });
+            let winner = match outcomes {
+                (Ok(()), Err(error)) if error.kind() == ErrorKind::AlreadyExists => first,
+                (Err(error), Ok(())) if error.kind() == ErrorKind::AlreadyExists => second,
+                unexpected => panic!("expected one claim winner, got {unexpected:?}"),
+            };
+            let reopened = project();
+            let Err(error) = reopened.publish(&snapshot) else {
+                panic!("fresh project published without a claim");
+            };
+            assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+            assert_eq!(reopened.latest().unwrap(), stored);
+            assert_eq!(reopened.revision(1).unwrap(), Some(stored));
+            reopened.claim(winner).unwrap();
+            let next = Snapshot {
+                revision: 2,
+                ..snapshot
+            };
+            assert!(matches!(
+                reopened.publish(&next).unwrap(),
+                Publish::Created(_)
+            ));
+        }
+    });
+}
+
+#[test]
+#[ignore = "run with scripts/floci.sh test"]
 fn project_publishes_one_winner_and_reads_historical_spans() {
     project_fixture(|runtime, sdk, bucket, settings| {
         let location = format!("s3://{bucket}/nested/project").parse().unwrap();
@@ -146,6 +210,8 @@ fn project_publishes_one_winner_and_reads_historical_spans() {
         assert_eq!(alice.latest().unwrap(), Snapshot::empty());
         assert!(alice.revision(1).unwrap().is_none());
         assert!(alice.revision(0).unwrap().is_none());
+        alice.claim(None).unwrap();
+        bob.claim(None).unwrap();
 
         let mut large = vec![27; 128 * 1024];
         large[29] = 103;
@@ -197,6 +263,7 @@ fn project_publishes_one_winner_and_reads_historical_spans() {
             _ => panic!("expected exactly one project publication"),
         };
         let reader = S3Project::open(&location, settings).unwrap();
+        reader.claim(None).unwrap();
         assert_eq!(reader.latest().unwrap(), first);
         assert!(matches!(
             reader.publish(&candidates[0]).unwrap(),
@@ -287,6 +354,7 @@ fn project_reuses_directory_pages_and_reconstructs_history() {
     project_fixture(|runtime, sdk, bucket, settings| {
         let location = format!("s3://{bucket}/nested/project").parse().unwrap();
         let writer = S3Project::open(&location, settings).unwrap();
+        writer.claim(None).unwrap();
         let mut tree = Tree::new();
         for directory in 0..50_u8 {
             let name = format!("directory-{directory:02}");
@@ -426,12 +494,12 @@ fn recovers_sparse_edit_and_publishes_paged_revision() {
                 .map(|id| (format!("file-{id:04}.bin"), file(id.to_le_bytes().to_vec())))
                 .collect(),
         };
+        let writer = project();
+        writer.claim(None).unwrap();
         assert!(matches!(
-            project().publish(&initial).unwrap(),
+            writer.publish(&initial).unwrap(),
             Publish::Created(_)
         ));
-
-        let writer = project();
         let ProjectRoot::Paged(index) = writer.clone().open_index(Some(1)).unwrap().unwrap() else {
             panic!("expected a paged project");
         };
@@ -456,7 +524,9 @@ fn recovers_sparse_edit_and_publishes_paged_revision() {
         drop(index);
 
         let journal = Arc::new(journal.reopen());
-        let workspace = Workspace::open(project(), journal.clone(), "bob".into()).unwrap();
+        let writer = project();
+        let workspace = Workspace::open(writer.clone(), journal.clone(), "bob".into()).unwrap();
+        writer.claim(None).unwrap();
         assert_eq!(
             workspace.view().get(path).unwrap().as_ref(),
             patch.get(path)
@@ -545,6 +615,7 @@ fn project_uploads_one_changed_chunk_and_keeps_historical_contents() {
     project_fixture(|runtime, sdk, bucket, settings| {
         let location = format!("s3://{bucket}/nested/project").parse().unwrap();
         let writer = S3Project::open(&location, settings).unwrap();
+        writer.claim(None).unwrap();
         let reader = S3Project::open(&location, settings).unwrap();
         let pieces = 32;
         let original = (0..pieces)

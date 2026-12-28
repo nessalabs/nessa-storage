@@ -12,9 +12,11 @@ use fuser::{
 use nessa_storage_core::{MAX_FILENAME_BYTES, validate_filename};
 use nessa_storage_reader::Reader;
 
+mod coordinated;
 mod native;
 mod project;
 
+pub(super) use coordinated::mount_coordinated;
 pub(super) use project::mount_project;
 
 const FILE: INodeNo = INodeNo(2);

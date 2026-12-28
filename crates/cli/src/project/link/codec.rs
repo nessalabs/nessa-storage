@@ -1,0 +1,649 @@
+use std::io;
+use std::str;
+
+use nessa_storage_core::{MAX_FILENAME_BYTES, validate_filename};
+use nessa_storage_project::coordinated::{
+    Access, Attr, Fault, Kind, Lock, MAX_IO, Request, Response, Row, WINDOW,
+};
+
+const ID_BYTES: usize = size_of::<u64>();
+const LENGTH_BYTES: usize = size_of::<u32>();
+const HEADER_BYTES: usize = ID_BYTES + 1;
+const MAX_WRITE_FRAME: usize = HEADER_BYTES + 3 * ID_BYTES + 2 + LENGTH_BYTES + MAX_IO;
+const MAX_ROWS_FRAME: usize =
+    HEADER_BYTES + LENGTH_BYTES + WINDOW * (ID_BYTES + 1 + LENGTH_BYTES + MAX_FILENAME_BYTES);
+pub(super) const MAX_FRAME: usize = if MAX_WRITE_FRAME > MAX_ROWS_FRAME {
+    MAX_WRITE_FRAME
+} else {
+    MAX_ROWS_FRAME
+};
+
+mod request_tag {
+    pub(super) const LOOKUP: u8 = 1;
+    pub(super) const FORGET: u8 = 2;
+    pub(super) const ATTR: u8 = 3;
+    pub(super) const CREATE: u8 = 4;
+    pub(super) const MKDIR: u8 = 5;
+    pub(super) const OPEN: u8 = 6;
+    pub(super) const READ: u8 = 7;
+    pub(super) const WRITE: u8 = 8;
+    pub(super) const SET_ATTR: u8 = 9;
+    pub(super) const REMOVE: u8 = 10;
+    pub(super) const RENAME: u8 = 11;
+    pub(super) const LOCK: u8 = 12;
+    pub(super) const SYNC: u8 = 13;
+    pub(super) const CLOSE: u8 = 14;
+    pub(super) const OPEN_DIR: u8 = 15;
+    pub(super) const READ_DIR: u8 = 16;
+    pub(super) const STAT: u8 = 17;
+}
+
+mod response_tag {
+    pub(super) const FAULT: u8 = 128;
+    pub(super) const DONE: u8 = 129;
+    pub(super) const ATTR: u8 = 130;
+    pub(super) const OPENED: u8 = 131;
+    pub(super) const DATA: u8 = 132;
+    pub(super) const WRITTEN: u8 = 133;
+    pub(super) const ROWS: u8 = 134;
+    pub(super) const STAT: u8 = 135;
+}
+
+pub(super) fn encode_request(sequence: u64, value: &Request) -> io::Result<Vec<u8>> {
+    use Request::*;
+    let mut writer = Writer::new(sequence)?;
+    match value {
+        Lookup { parent, name } => {
+            writer.byte(request_tag::LOOKUP);
+            writer.id(*parent)?;
+            writer.name(name, true)?;
+        }
+        Forget { ino, count } => {
+            writer.byte(request_tag::FORGET);
+            writer.id(*ino)?;
+            writer.u64(*count);
+        }
+        Attr { ino, handle } => {
+            writer.byte(request_tag::ATTR);
+            writer.id(*ino)?;
+            writer.option(*handle, Writer::id)?;
+        }
+        Create {
+            parent,
+            name,
+            executable,
+            exclusive,
+            access,
+        } => {
+            writer.byte(request_tag::CREATE);
+            writer.id(*parent)?;
+            writer.name(name, false)?;
+            writer.flag(*executable);
+            writer.flag(*exclusive);
+            writer.access(*access);
+        }
+        Mkdir { parent, name } => {
+            writer.byte(request_tag::MKDIR);
+            writer.id(*parent)?;
+            writer.name(name, false)?;
+        }
+        Open { ino, access } => {
+            writer.byte(request_tag::OPEN);
+            writer.id(*ino)?;
+            writer.access(*access);
+        }
+        Read {
+            ino,
+            handle,
+            offset,
+            size,
+        } => {
+            writer.byte(request_tag::READ);
+            writer.id(*ino)?;
+            writer.id(*handle)?;
+            writer.u64(*offset);
+            writer.length(*size as usize, MAX_IO)?;
+        }
+        Write {
+            ino,
+            handle,
+            offset,
+            data,
+            append,
+            sync,
+        } => {
+            writer.byte(request_tag::WRITE);
+            writer.id(*ino)?;
+            writer.id(*handle)?;
+            writer.u64(*offset);
+            writer.flag(*append);
+            writer.flag(*sync);
+            writer.bytes(data, MAX_IO)?;
+        }
+        SetAttr {
+            ino,
+            handle,
+            size,
+            executable,
+        } => {
+            writer.byte(request_tag::SET_ATTR);
+            writer.id(*ino)?;
+            writer.option(*handle, Writer::id)?;
+            writer.option(*size, |writer, size| {
+                writer.u64(size);
+                Ok(())
+            })?;
+            writer.option(*executable, |writer, executable| {
+                writer.flag(executable);
+                Ok(())
+            })?;
+        }
+        Remove {
+            parent,
+            name,
+            directory,
+        } => {
+            writer.byte(request_tag::REMOVE);
+            writer.id(*parent)?;
+            writer.name(name, false)?;
+            writer.flag(*directory);
+        }
+        Rename {
+            parent,
+            name,
+            new_parent,
+            new_name,
+            exclusive,
+        } => {
+            writer.byte(request_tag::RENAME);
+            writer.id(*parent)?;
+            writer.name(name, false)?;
+            writer.id(*new_parent)?;
+            writer.name(new_name, false)?;
+            writer.flag(*exclusive);
+        }
+        Lock { ino, handle, lock } => {
+            writer.byte(request_tag::LOCK);
+            writer.id(*ino)?;
+            writer.id(*handle)?;
+            writer.byte(match lock {
+                self::Lock::Shared => 0,
+                self::Lock::Exclusive => 1,
+                self::Lock::Unlock => 2,
+            });
+        }
+        Sync { ino, handle } => {
+            writer.byte(request_tag::SYNC);
+            writer.id(*ino)?;
+            writer.id(*handle)?;
+        }
+        Close { ino, handle } => {
+            writer.byte(request_tag::CLOSE);
+            writer.id(*ino)?;
+            writer.id(*handle)?;
+        }
+        OpenDir { ino } => {
+            writer.byte(request_tag::OPEN_DIR);
+            writer.id(*ino)?;
+        }
+        ReadDir {
+            ino,
+            handle,
+            offset,
+        } => {
+            writer.byte(request_tag::READ_DIR);
+            writer.id(*ino)?;
+            writer.id(*handle)?;
+            writer.u64(*offset);
+        }
+        Stat => writer.byte(request_tag::STAT),
+    }
+    Ok(writer.0)
+}
+
+pub(super) fn decode_request(body: &[u8]) -> io::Result<(u64, Request)> {
+    use Request::*;
+    let (mut reader, sequence, tag) = Reader::new(body)?;
+    let value = match tag {
+        request_tag::LOOKUP => Lookup {
+            parent: reader.id()?,
+            name: reader.name(true)?,
+        },
+        request_tag::FORGET => Forget {
+            ino: reader.id()?,
+            count: reader.u64()?,
+        },
+        request_tag::ATTR => Attr {
+            ino: reader.id()?,
+            handle: reader.option(Reader::id)?,
+        },
+        request_tag::CREATE => Create {
+            parent: reader.id()?,
+            name: reader.name(false)?,
+            executable: reader.flag()?,
+            exclusive: reader.flag()?,
+            access: reader.access()?,
+        },
+        request_tag::MKDIR => Mkdir {
+            parent: reader.id()?,
+            name: reader.name(false)?,
+        },
+        request_tag::OPEN => Open {
+            ino: reader.id()?,
+            access: reader.access()?,
+        },
+        request_tag::READ => Read {
+            ino: reader.id()?,
+            handle: reader.id()?,
+            offset: reader.u64()?,
+            size: reader.length(MAX_IO)? as u32,
+        },
+        request_tag::WRITE => {
+            let ino = reader.id()?;
+            let handle = reader.id()?;
+            let offset = reader.u64()?;
+            let append = reader.flag()?;
+            let sync = reader.flag()?;
+            Write {
+                ino,
+                handle,
+                offset,
+                data: reader.bytes(MAX_IO)?.to_vec(),
+                append,
+                sync,
+            }
+        }
+        request_tag::SET_ATTR => SetAttr {
+            ino: reader.id()?,
+            handle: reader.option(Reader::id)?,
+            size: reader.option(Reader::u64)?,
+            executable: reader.option(Reader::flag)?,
+        },
+        request_tag::REMOVE => Remove {
+            parent: reader.id()?,
+            name: reader.name(false)?,
+            directory: reader.flag()?,
+        },
+        request_tag::RENAME => Rename {
+            parent: reader.id()?,
+            name: reader.name(false)?,
+            new_parent: reader.id()?,
+            new_name: reader.name(false)?,
+            exclusive: reader.flag()?,
+        },
+        request_tag::LOCK => Lock {
+            ino: reader.id()?,
+            handle: reader.id()?,
+            lock: match reader.byte()? {
+                0 => self::Lock::Shared,
+                1 => self::Lock::Exclusive,
+                2 => self::Lock::Unlock,
+                _ => return Err(invalid_frame()),
+            },
+        },
+        request_tag::SYNC => Sync {
+            ino: reader.id()?,
+            handle: reader.id()?,
+        },
+        request_tag::CLOSE => Close {
+            ino: reader.id()?,
+            handle: reader.id()?,
+        },
+        request_tag::OPEN_DIR => OpenDir { ino: reader.id()? },
+        request_tag::READ_DIR => ReadDir {
+            ino: reader.id()?,
+            handle: reader.id()?,
+            offset: reader.u64()?,
+        },
+        request_tag::STAT => Stat,
+        _ => return Err(invalid_frame()),
+    };
+    reader.finish(sequence, value)
+}
+
+pub(super) fn encode_response(
+    sequence: u64,
+    value: &Result<Response, Fault>,
+) -> io::Result<Vec<u8>> {
+    use Response::*;
+    let mut writer = Writer::new(sequence)?;
+    match value {
+        Err(fault) => {
+            writer.byte(response_tag::FAULT);
+            writer.byte(fault_tag(*fault));
+        }
+        Ok(Done) => writer.byte(response_tag::DONE),
+        Ok(Attr(attr)) => {
+            writer.byte(response_tag::ATTR);
+            writer.attr(attr)?;
+        }
+        Ok(Opened { attr, handle }) => {
+            writer.byte(response_tag::OPENED);
+            writer.attr(attr)?;
+            writer.id(*handle)?;
+        }
+        Ok(Data(data)) => {
+            writer.byte(response_tag::DATA);
+            writer.bytes(data, MAX_IO)?;
+        }
+        Ok(Written(count)) => {
+            writer.byte(response_tag::WRITTEN);
+            writer.length(*count as usize, MAX_IO)?;
+        }
+        Ok(Rows(rows)) => {
+            writer.byte(response_tag::ROWS);
+            writer.length(rows.len(), WINDOW)?;
+            for row in rows {
+                writer.id(row.ino)?;
+                writer.kind(row.kind);
+                writer.name(&row.name, true)?;
+            }
+        }
+        Ok(Stat { entries, capacity }) => {
+            writer.byte(response_tag::STAT);
+            writer.u64(*entries);
+            writer.u64(*capacity);
+        }
+    }
+    Ok(writer.0)
+}
+
+pub(super) fn decode_response(body: &[u8]) -> io::Result<(u64, Result<Response, Fault>)> {
+    use Response::*;
+    let (mut reader, sequence, tag) = Reader::new(body)?;
+    let value = match tag {
+        response_tag::FAULT => Err(decode_fault(reader.byte()?)?),
+        response_tag::DONE => Ok(Done),
+        response_tag::ATTR => Ok(Attr(reader.attr()?)),
+        response_tag::OPENED => Ok(Opened {
+            attr: reader.attr()?,
+            handle: reader.id()?,
+        }),
+        response_tag::DATA => Ok(Data(reader.bytes(MAX_IO)?.to_vec())),
+        response_tag::WRITTEN => Ok(Written(reader.length(MAX_IO)? as u32)),
+        response_tag::ROWS => Ok(Rows(reader.rows()?)),
+        response_tag::STAT => Ok(Stat {
+            entries: reader.u64()?,
+            capacity: reader.u64()?,
+        }),
+        _ => return Err(invalid_frame()),
+    };
+    reader.finish(sequence, value)
+}
+
+fn dot_entry(name: &str) -> bool {
+    matches!(name, "." | "..")
+}
+
+fn valid_name(name: &str, allow_dot: bool) -> bool {
+    (allow_dot && dot_entry(name)) || validate_filename(name).is_ok()
+}
+
+fn invalid_message() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, "invalid coordination message")
+}
+
+fn invalid_frame() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "invalid coordination frame")
+}
+
+struct Writer(Vec<u8>);
+
+impl Writer {
+    fn new(sequence: u64) -> io::Result<Self> {
+        let mut writer = Self(Vec::new());
+        writer.id(sequence)?;
+        Ok(writer)
+    }
+
+    fn byte(&mut self, value: u8) {
+        self.0.push(value);
+    }
+
+    fn u64(&mut self, value: u64) {
+        self.0.extend_from_slice(&value.to_be_bytes());
+    }
+
+    fn id(&mut self, value: u64) -> io::Result<()> {
+        if value == 0 {
+            return Err(invalid_message());
+        }
+        self.u64(value);
+        Ok(())
+    }
+
+    fn length(&mut self, length: usize, limit: usize) -> io::Result<()> {
+        if length > limit {
+            return Err(invalid_message());
+        }
+        let length = u32::try_from(length).map_err(|_| invalid_message())?;
+        self.0.extend_from_slice(&length.to_be_bytes());
+        Ok(())
+    }
+
+    fn bytes(&mut self, bytes: &[u8], limit: usize) -> io::Result<()> {
+        self.length(bytes.len(), limit)?;
+        self.0.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    fn name(&mut self, name: &str, allow_dot: bool) -> io::Result<()> {
+        if !valid_name(name, allow_dot) {
+            return Err(invalid_message());
+        }
+        self.bytes(name.as_bytes(), MAX_FILENAME_BYTES)
+    }
+
+    fn flag(&mut self, value: bool) {
+        self.byte(u8::from(value));
+    }
+
+    fn option<T>(
+        &mut self,
+        value: Option<T>,
+        encode: impl FnOnce(&mut Self, T) -> io::Result<()>,
+    ) -> io::Result<()> {
+        self.flag(value.is_some());
+        if let Some(value) = value {
+            encode(self, value)?;
+        }
+        Ok(())
+    }
+
+    fn access(&mut self, access: Access) {
+        self.byte(
+            u8::from(access.read) | u8::from(access.write) << 1 | u8::from(access.truncate) << 2,
+        );
+    }
+
+    fn kind(&mut self, kind: Kind) {
+        self.byte(match kind {
+            Kind::File => 0,
+            Kind::Directory => 1,
+        });
+    }
+
+    fn attr(&mut self, attr: &Attr) -> io::Result<()> {
+        self.id(attr.ino)?;
+        self.kind(attr.kind);
+        self.u64(attr.size);
+        self.flag(attr.executable);
+        self.flag(attr.linked);
+        self.u64(attr.generation);
+        Ok(())
+    }
+}
+
+struct Reader<'a>(&'a [u8]);
+
+impl<'a> Reader<'a> {
+    fn new(body: &'a [u8]) -> io::Result<(Self, u64, u8)> {
+        if body.len() > MAX_FRAME {
+            return Err(invalid_frame());
+        }
+        let mut reader = Self(body);
+        let sequence = reader.id()?;
+        let tag = reader.byte()?;
+        Ok((reader, sequence, tag))
+    }
+
+    fn finish<T>(self, sequence: u64, value: T) -> io::Result<(u64, T)> {
+        if !self.0.is_empty() {
+            return Err(invalid_frame());
+        }
+        Ok((sequence, value))
+    }
+
+    fn fixed<const N: usize>(&mut self) -> io::Result<[u8; N]> {
+        let (value, rest) = self.0.split_first_chunk().ok_or_else(invalid_frame)?;
+        self.0 = rest;
+        Ok(*value)
+    }
+
+    fn byte(&mut self) -> io::Result<u8> {
+        Ok(self.fixed::<1>()?[0])
+    }
+
+    fn u64(&mut self) -> io::Result<u64> {
+        Ok(u64::from_be_bytes(self.fixed()?))
+    }
+
+    fn id(&mut self) -> io::Result<u64> {
+        let value = self.u64()?;
+        if value == 0 {
+            return Err(invalid_frame());
+        }
+        Ok(value)
+    }
+
+    fn length(&mut self, limit: usize) -> io::Result<usize> {
+        let length = u32::from_be_bytes(self.fixed()?) as usize;
+        if length > limit {
+            return Err(invalid_frame());
+        }
+        Ok(length)
+    }
+
+    fn bytes(&mut self, limit: usize) -> io::Result<&'a [u8]> {
+        let length = self.length(limit)?;
+        let (value, rest) = self.0.split_at_checked(length).ok_or_else(invalid_frame)?;
+        self.0 = rest;
+        Ok(value)
+    }
+
+    fn flag(&mut self) -> io::Result<bool> {
+        match self.byte()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(invalid_frame()),
+        }
+    }
+
+    fn option<T>(
+        &mut self,
+        decode: impl FnOnce(&mut Self) -> io::Result<T>,
+    ) -> io::Result<Option<T>> {
+        self.flag()?.then(|| decode(self)).transpose()
+    }
+
+    fn name(&mut self, allow_dot: bool) -> io::Result<String> {
+        let name = str::from_utf8(self.bytes(MAX_FILENAME_BYTES)?).map_err(|_| invalid_frame())?;
+        if !valid_name(name, allow_dot) {
+            return Err(invalid_frame());
+        }
+        Ok(name.to_owned())
+    }
+
+    fn access(&mut self) -> io::Result<Access> {
+        let flags = self.byte()?;
+        if flags & !0b111 != 0 {
+            return Err(invalid_frame());
+        }
+        Ok(Access {
+            read: flags & 1 != 0,
+            write: flags & 2 != 0,
+            truncate: flags & 4 != 0,
+        })
+    }
+
+    fn kind(&mut self) -> io::Result<Kind> {
+        match self.byte()? {
+            0 => Ok(Kind::File),
+            1 => Ok(Kind::Directory),
+            _ => Err(invalid_frame()),
+        }
+    }
+
+    fn attr(&mut self) -> io::Result<Attr> {
+        Ok(Attr {
+            ino: self.id()?,
+            kind: self.kind()?,
+            size: self.u64()?,
+            executable: self.flag()?,
+            linked: self.flag()?,
+            generation: self.u64()?,
+        })
+    }
+
+    fn rows(&mut self) -> io::Result<Vec<Row>> {
+        let count = self.length(WINDOW)?;
+        if self.0.len() < count * (ID_BYTES + 1 + LENGTH_BYTES + 1) {
+            return Err(invalid_frame());
+        }
+        (0..count)
+            .map(|_| {
+                Ok(Row {
+                    ino: self.id()?,
+                    kind: self.kind()?,
+                    name: self.name(true)?,
+                })
+            })
+            .collect()
+    }
+}
+
+fn fault_tag(fault: Fault) -> u8 {
+    use Fault::*;
+    match fault {
+        Missing => 1,
+        Exists => 2,
+        NotDirectory => 3,
+        IsDirectory => 4,
+        NotEmpty => 5,
+        Invalid => 6,
+        BadHandle => 7,
+        Stale => 8,
+        TooLarge => 9,
+        Full => 10,
+        Busy => 11,
+        Denied => 12,
+        Unsupported => 13,
+        Io => 14,
+        Disconnected => 15,
+    }
+}
+
+fn decode_fault(tag: u8) -> io::Result<Fault> {
+    use Fault::*;
+    match tag {
+        1 => Ok(Missing),
+        2 => Ok(Exists),
+        3 => Ok(NotDirectory),
+        4 => Ok(IsDirectory),
+        5 => Ok(NotEmpty),
+        6 => Ok(Invalid),
+        7 => Ok(BadHandle),
+        8 => Ok(Stale),
+        9 => Ok(TooLarge),
+        10 => Ok(Full),
+        11 => Ok(Busy),
+        12 => Ok(Denied),
+        13 => Ok(Unsupported),
+        14 => Ok(Io),
+        15 => Ok(Disconnected),
+        _ => Err(invalid_frame()),
+    }
+}
+
+#[cfg(test)]
+mod tests;

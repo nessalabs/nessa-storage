@@ -8,6 +8,7 @@ use std::sync::{Mutex, MutexGuard};
 use nessa_storage_project::{Journal, Pending};
 use nessa_storage_records::{encode_delta, encode_pending};
 
+mod coordinator_identity;
 mod log;
 use log::Log;
 
@@ -63,6 +64,17 @@ impl FileJournal {
         )
     }
 
+    pub fn verify_socket_path(&self, socket: &Path) -> io::Result<()> {
+        let socket = resolve_file_path(socket)?;
+        if socket == self.path || socket.starts_with(&self.lock_path) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "coordinator socket must be separate from the journal and its lock",
+            ));
+        }
+        Ok(())
+    }
+
     fn open_with_sync(
         path: &Path,
         identity: &str,
@@ -70,17 +82,9 @@ impl FileJournal {
         sync_file: impl FnOnce(&File) -> io::Result<()>,
         sync_parent: impl FnOnce(&File) -> io::Result<()>,
     ) -> io::Result<Self> {
-        let encoded = path.as_os_str().as_encoded_bytes();
-        let name = path
-            .file_name()
-            .filter(|_| !encoded.ends_with(b"/") && !encoded.ends_with(b"/."))
-            .ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidInput, "journal needs a file name")
-            })?;
-        let directory = path.parent().filter(|path| !path.as_os_str().is_empty());
-        let directory = directory.unwrap_or_else(|| Path::new(".")).canonicalize()?;
-
-        let path = directory.join(name);
+        let path = resolve_file_path(path)?;
+        let directory = path.parent().expect("journal has a parent directory");
+        let name = path.file_name().expect("journal has a file name");
         let mut lock_name = name.to_os_string();
         lock_name.push(".lock");
         let lock_path = directory.join(lock_name);
@@ -93,7 +97,7 @@ impl FileJournal {
             ));
         }
 
-        let parent = File::open(&directory)?;
+        let parent = File::open(directory)?;
         let metadata = parent.metadata()?;
         if !metadata.is_dir() || metadata.mode() & 0o022 != 0 {
             return Err(io::Error::new(
@@ -111,11 +115,15 @@ impl FileJournal {
         if !lock_metadata.is_dir() || !private(&lock_metadata, metadata.uid()) {
             return Err(invalid("journal lock must be a private directory"));
         }
-        let lock = File::open(&lock_path)?;
+        let lock = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+            .open(&lock_path)?;
         if !same_file(&lock_metadata, &lock.metadata()?) {
             return Err(invalid("journal lock changed while opening"));
         }
         lock.try_lock().map_err(io::Error::from)?;
+        coordinator_identity::validate(&lock_path, metadata.uid(), identity)?;
 
         let (current, complete_bytes) = match existing_file(&path, metadata.uid())? {
             Some((mut file, metadata)) => {
@@ -331,6 +339,19 @@ impl Drop for Temporary {
             let _ = fs::remove_file(&self.path);
         }
     }
+}
+
+fn resolve_file_path(path: &Path) -> io::Result<PathBuf> {
+    let encoded = path.as_os_str().as_encoded_bytes();
+    let name = path
+        .file_name()
+        .filter(|_| !encoded.ends_with(b"/") && !encoded.ends_with(b"/."))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path needs a file name"))?;
+    let directory = path.parent().filter(|path| !path.as_os_str().is_empty());
+    Ok(directory
+        .unwrap_or_else(|| Path::new("."))
+        .canonicalize()?
+        .join(name))
 }
 
 fn existing_file(path: &Path, owner: u32) -> io::Result<Option<(File, Metadata)>> {

@@ -7,6 +7,7 @@ use std::{
 
 use clap::Subcommand;
 use nessa_storage_core::ObjectLocation;
+use nessa_storage_project::coordinated::Coordinator;
 use nessa_storage_project::{
     Blob, Entry, Journal, ProjectRoot, Store, Workspace, read_range, validate_author,
     validate_blob, validate_path,
@@ -16,6 +17,7 @@ use serde_json::{Value, json};
 
 use super::commands::{invalid_location, write_json};
 
+pub(super) mod link;
 pub(super) mod native;
 
 #[cfg(test)]
@@ -38,6 +40,26 @@ pub(super) enum ProjectCommand {
         /// Poll interval in milliseconds.
         #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u64).range(10..))]
         poll_ms: u64,
+    },
+    /// Serve one writable S3 project over a private Unix socket.
+    Serve {
+        #[arg(value_name = "S3_URI")]
+        project: String,
+        #[arg(value_name = "SOCKET")]
+        socket: PathBuf,
+        /// Agent name recorded on published revisions.
+        #[arg(long)]
+        agent: String,
+        /// Recovery file in a private directory.
+        #[arg(long)]
+        journal: PathBuf,
+    },
+    /// Mount a project served over a private Unix socket.
+    Attach {
+        #[arg(value_name = "SOCKET")]
+        socket: PathBuf,
+        #[arg(value_name = "EMPTY_DIR")]
+        mountpoint: PathBuf,
     },
     /// Write the latest revisions and their authors as a JSON array.
     Log {
@@ -70,8 +92,23 @@ pub(super) trait Effects {
         journal: &Path,
     ) -> io::Result<(Arc<dyn Journal>, PathBuf)>;
 
+    fn open_coordinator_journal(
+        &self,
+        location: &ObjectLocation,
+        journal: &Path,
+        socket: &Path,
+    ) -> io::Result<(Arc<dyn Journal>, [u8; 32])>;
+
     fn mount(&self, workspace: Arc<Workspace>, mountpoint: &Path, poll: Duration)
     -> io::Result<()>;
+
+    fn bind(&self, socket: &Path) -> io::Result<Box<dyn Listener>>;
+
+    fn attach(&self, socket: &Path, mountpoint: &Path) -> io::Result<()>;
+}
+
+pub(super) trait Listener {
+    fn serve(self: Box<Self>, coordinator: Arc<Coordinator>) -> io::Result<()>;
 }
 
 pub(super) fn execute(
@@ -92,13 +129,33 @@ pub(super) fn execute(
                 .map_err(|error| io::Error::new(ErrorKind::InvalidInput, error))?;
             let (journal, mountpoint) =
                 effects.open_journal(&location, &agent, &mountpoint, &journal)?;
-            let workspace = Workspace::open(effects.open_store(&location)?, journal, agent)?;
+            let store = effects.open_store(&location)?;
+            let workspace = Workspace::open(Arc::clone(&store), journal, agent)?;
+            store.claim(None)?;
             effects.mount(
                 Arc::new(workspace),
                 &mountpoint,
                 Duration::from_millis(poll_ms),
             )
         }
+        ProjectCommand::Serve {
+            project,
+            socket,
+            agent,
+            journal,
+        } => {
+            let location = project_location(&project)?;
+            validate_author(&agent)
+                .map_err(|error| io::Error::new(ErrorKind::InvalidInput, error))?;
+            let (journal, owner_id) =
+                effects.open_coordinator_journal(&location, &journal, &socket)?;
+            let store = effects.open_store(&location)?;
+            let workspace = Workspace::open(Arc::clone(&store), journal, agent)?;
+            let listener = effects.bind(&socket)?;
+            store.claim(Some(owner_id))?;
+            listener.serve(Arc::new(Coordinator::new(workspace)))
+        }
+        ProjectCommand::Attach { socket, mountpoint } => effects.attach(&socket, &mountpoint),
         ProjectCommand::Log { project, limit } => {
             let location = project_location(&project)?;
             let history = if limit == 0 {

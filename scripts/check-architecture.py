@@ -24,7 +24,7 @@ REGISTRY_EDGES = {
     "project": {"sha2"},
     "reader": {"lru"},
     "records": {"serde", "serde_json"},
-    "journal": {"tempfile"},
+    "journal": {"libc", "tempfile"},
 }
 
 DOMAIN_EFFECTS = re.compile(
@@ -72,7 +72,7 @@ def main():
                 allowed = (
                     name in REGISTRY_EDGES[layer]
                     and (dependency["source"] or "").startswith("registry+")
-                    and (layer != "journal" or kind == "dev")
+                    and (layer != "journal" or kind == ("dev" if name == "tempfile" else "normal"))
                 )
             else:
                 allowed = True
