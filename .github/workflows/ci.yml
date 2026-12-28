@@ -38,7 +38,7 @@ jobs:
           printf '%s  %s\n' b77993532b253fcbf550996d7716465ec3d734d4e74e7f87bfb65a19add0fb59 "$audit_dir/$release.tgz" \
             | sha256sum --check --strict
           tar -xzf "$audit_dir/$release.tgz" -C "$audit_dir" "$release/cargo-audit"
-          "$audit_dir/$release/cargo-audit" audit --db "$audit_dir/advisory-db"
+          "$audit_dir/$release/cargo-audit" audit --db "$audit_dir/advisory-db" --deny warnings
       - name: Check formatting
         run: cargo +stable fmt --all --check
       - name: Check lints
@@ -68,7 +68,7 @@ jobs:
           }
           trap cleanup EXIT
           curl --noproxy '*' --fail --silent --show-error --max-time 2 \
-            --retry 20 --retry-delay 1 --retry-connrefused "$AWS_ENDPOINT_URL/_floci/health" >/dev/null
+            --retry 20 --retry-delay 1 --retry-all-errors "$AWS_ENDPOINT_URL/_floci/health" >/dev/null
           cargo +stable test --locked -p nessa-storage-s3 --test floci -- --ignored
 
       - name: Test media seeking through the Floci mount
@@ -78,7 +78,7 @@ jobs:
 
   macos:
     name: macOS app build
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
