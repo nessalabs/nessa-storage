@@ -3,9 +3,9 @@ id: storage
 title: Nessa Storage
 kind: system
 status: implemented
-summary: The CLI streams single objects and synchronizes versioned project directories.
+summary: The CLI streams single objects and synchronizes versioned project directories with chunked files.
 parent: null
-sourceRevision: "31cb724bdde224fc58f8a0697d43f385fd6d4951"
+sourceRevision: "917985fad38cb67dc4283ea8bef05abacd0a0748"
 sources:
   - crates/cli/src/main.rs
   - crates/cli/src/commands.rs
@@ -41,7 +41,7 @@ flowchart LR
 
 ## Mount a project
 
-The [project workspace](projects.md) accepts local saves, publishes batches and adopts peer revisions. The CLI can also list history and read a specific version without a mount. The macOS launcher runs the single-object command.
+The [project workspace](projects.md) journals local changes, publishes batches of changed chunks and adopts peer revisions. The CLI can also list history and read a specific version without a mount. The macOS launcher runs the single-object command.
 
 ## Mount one source
 
