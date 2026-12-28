@@ -64,11 +64,26 @@ ssh -N -o ExitOnForwardFailure=yes -o StreamLocalBindMask=0177 \
 
 Only forward for trusted peers. Each socket must belong to the connecting user on that host in an owner-only directory with protected ancestors. Access grants full project control. There is no per-user authorization. The server records one agent name for all clients.
 
-A successful linked write has reached the server's local recovery journal. Use file `fsync` to wait for S3 publication. Appends reserve the current end per FUSE write request. A large syscall can split across requests. With competing appends the kernel's file position may differ from where the bytes landed. Open handles follow renames. Replacing or unlinking a file leaves old handles usable until close.
+A successful linked write has reached the server's local recovery journal. Use file `fsync` to wait for S3 publication. During an upload other sessions can read and journal edits. A failed sync leaves the result uncertain. Keep the journal and check the recovered state before repeating a write. Appends reserve the current end per FUSE write request. A large syscall can split across requests. With competing appends the kernel's file position may differ from where the bytes landed. Open handles follow renames. Replacing or unlinking a file leaves old handles usable until close.
 
 Linux supports exclusive creation and nonblocking `flock`. Contended blocking locks return `EOPNOTSUPP`. **POSIX byte-range locks can succeed independently on different hosts.** Avoid applications that rely on them.
 
 Close files and unmount clients with `fusermount3 -u "$HOME/live-project"` before stopping the tunnel and server. After a disconnect or an ambiguous write error, unmount, restore the same server from its state if needed and attach again. Inspect the data before retrying. A request may have completed. Remove a stale socket only after verifying its process has stopped. See [ordering, durability and limits](docs/design.md#one-order-for-live-operations).
+
+### Mount a published revision for reading
+
+Use a snapshot for repeated searches, build inputs or comparisons that should stay at one revision. Use credentials with read access to the project and its history. Choose a positive revision from the log. This example uses revision 9.
+
+```sh
+project=s3://example-bucket/projects/live
+./target/release/nessa-storage project log "$project" --limit 10
+mkdir -p "$HOME/project-at-9"
+./target/release/nessa-storage project snapshot "$project" "$HOME/project-at-9" --revision 9
+```
+
+The command stays in the foreground. It makes no write claim and creates no journal. A missing revision fails at startup. Keep the referenced objects immutable and available. Uncached reads can still fail if storage becomes unavailable.
+
+The snapshot excludes unpublished changes. It never switches to a newer revision. Mount a new revision to see later work or use the live mount for edits. Put build outputs in a separate writable directory. The kernel can retain data and directory entries in memory across opens. Cache eviction can cause another download. Close files and use Ctrl+C to unmount.
 
 ### Exchange revisions with independent mounts
 

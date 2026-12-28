@@ -3,10 +3,21 @@ id: storage-projects
 title: Publishing a project
 kind: statechart
 status: implemented
-summary: A coordinator orders live file operations. Independent mounts exchange revisions. Both recover pending changes from private journals.
+summary: Live and independent writers recover journaled edits. A read-only mount can pin any available published revision.
 parent: storage
-sourceRevision: "ab19d9747532aa2ac4b2eb591d664b0d65d6fd21"
+sourceRevision: "85ac8a76f873ed23d190ea3fe1e577af3387ef41"
 sources:
+  - crates/cli/src/project/tests.rs
+  - crates/mount/src/fuse.rs
+  - crates/mount/src/fuse/project/snapshot.rs
+  - crates/mount/src/fuse/project/snapshot/tests.rs
+  - crates/mount/src/lib.rs
+  - crates/project/src/workspace/exclusive.rs
+  - crates/project/tests/coordinated/parallel.rs
+  - crates/project/tests/sparse/coordinated.rs
+  - crates/records/src/pages/tests/locality.rs
+  - design/features/storage/parallel.md
+  - scripts/project-smoke.sh
   - crates/cli/src/project/clock.rs
   - crates/cli/src/project/link.rs
   - crates/cli/src/project/link/codec.rs
@@ -97,6 +108,26 @@ diagramLinks: {}
 
 Choose the write mode on first use. Both commands recover their workspace before attempting a [permanent claim](../../crates/s3/src/project/claim.rs). A read through history needs no claim. Protect the marker and every revision from replacement or deletion. Stop older writers before using these modes.
 
+## Read-only snapshots
+
+`project snapshot` opens exactly one published revision through the [project layer](../../crates/project/src/workspace.rs). It needs no journal, write claim or background polling. The [mount](../../crates/mount/src/fuse/project/snapshot.rs) enforces read-only access. Cached pages, positive lookups and directory results refer to that same root. Another writer can publish without changing what this mount sees.
+
+```mermaid card=lifecycle title="Published snapshot"
+stateDiagram-v2
+    [*] --> Selecting: request a positive revision
+    Selecting --> Refused: missing or mismatched root or mount failure
+    Selecting --> Mounted: root verified and mount ready
+    Mounted --> Mounted: serve pinned data or reject a write
+    Mounted --> Mounted: return an error on failed verification
+    Mounted --> [*]: unmount
+    Refused --> [*]
+    class Selecting start
+    class Mounted working
+    class Refused refused
+```
+
+A different revision needs a separate mount. Build outputs need a writable location. The [kernel exercise](../../scripts/project-smoke.py) checks pinned content and denied writes. See [concurrent reads and snapshots](../../design/features/storage/parallel.md) for the permission and failure scenarios.
+
 ## Live projects
 
 One server owns the [journal and private identity](../../crates/journal/src/coordinator_identity.rs). It admits sessions only after the claim matches. Each client mount opens one private connection. The server orders operations from all sessions, including the EOF decision for each append request. A successful linked edit has reached the journal. A later background publication or explicit file sync can cover edits from several clients.
@@ -106,8 +137,10 @@ stateDiagram-v2
     [*] --> Starting
     Starting --> Refused: recovery fails
     Starting --> Grace: recovered under journal lock
-    Grace --> Refused: clock, wait or socket bind fails
-    Grace --> Claiming: full protection interval elapsed and socket reserved
+    Grace --> Refused: clock or wait fails
+    Grace --> Checking: full protection interval elapsed
+    Checking --> Refused: conflicting head, failed verification or socket bind failure
+    Checking --> Claiming: recovery checked and socket reserved
     Claiming --> Refused: mismatched or unconfirmed claim
     Claiming --> Serving: admitted
     Serving --> Serving: publish pending changes or retain for retry
@@ -119,6 +152,7 @@ stateDiagram-v2
     Refused --> [*]
     class Starting start
     class Grace waiting
+    class Checking working
     class Claiming working
     class Serving working
     class Refused refused
@@ -150,6 +184,33 @@ stateDiagram-v2
 A request already received can finish after a disconnect. Remount and inspect before repeating it. A lock created with exclusive file creation remains until unlinked. A Linux `flock` survives duplicate descriptor closes and ends on unlock, final close or session teardown. An open handle follows a rename. Replacement and unlink detach the previous file while references remain. Detached data lives only in memory.
 
 The [scenarios](../../design/features/storage/coordination.md) cover admission, ordering, identity, locking and failure. The [kernel workflow](../../scripts/coordinated.sh) checks restart while publication is unavailable. See the [two-host measurements and limits](../design.md#measurements-with-two-linux-hosts) for differences from ext4, including POSIX record locks and post-append file positions. This review excludes automatic takeover and native macOS execution.
+
+### Live reads and publication
+
+An admitted read pins the view and generation before resolving the file and fetching data. Another session can replace the file during that fetch. The earlier call may return its original bytes. A changed generation prevents a new grant for those bytes. A disconnected session or fenced server cannot finish the read successfully.
+
+Only one publisher can run at a time. A background tick handles one attempt. A sync waits through its target generation. A synchronous overwrite resolves any older attempt before staging its own bytes. Neither waits for a publisher while holding the operation lock.
+
+```mermaid card=lifecycle title="Live publication"
+stateDiagram-v2
+    [*] --> Staged: journal confirms linked edit
+    Staged --> Uploading: capture durable attempt
+    Uploading --> Uploading: other sessions can read or journal later edits
+    Uploading --> Pending: storage outcome unknown
+    Pending --> Uploading: verify and retry the same attempt
+    Uploading --> Fenced: conflicting revision or uncertain journal
+    Uploading --> Installing: verified publication
+    Installing --> Staged: later edits still pending
+    Installing --> Fenced: uncertain journal
+    Installing --> [*]: all staged edits covered
+    Fenced --> [*]: stop and inspect
+    class Staged start
+    class Uploading,Installing working
+    class Pending waiting
+    class Fenced uncertain
+```
+
+The [workspace](../../crates/project/src/workspace/exclusive.rs) checks an outstanding attempt against the store on restart before the coordinator admits sessions. A failed latest-head lookup during reconciliation keeps the attempt for retry. The [durability scenarios](../../crates/project/tests/coordinated/durability.rs) cover collisions and retries. The [sparse tests](../../crates/project/tests/sparse/coordinated.rs) cover later edits during verification.
 
 ### Live directory handles
 
@@ -211,7 +272,7 @@ Every logical mutation conflicts with directory permission. A new epoch drops sa
 
 ### Reading stored ranges
 
-The [S3 adapter](../../crates/s3/src/project/fetch.rs) groups missing immutable spans by revision and offset and joins adjacent ranges. It checks the response validator and range, verifies each demanded leaf and restores caller order. Up to four batch workers may read in parallel per store. A failure drains started work and returns an error. Bytes from neighboring files can serve a later read only after that span passes its own checks. The [measured transfers](../design.md#directory-delegations-and-storage-traffic) include ordinary directory search and a fragmented binary.
+The [S3 adapter](../../crates/s3/src/project/fetch.rs) groups missing immutable spans by revision and offset and joins adjacent ranges. It checks the response validator and range, verifies each demanded leaf and restores caller order. The store admits up to four concurrent payload GETs. Duplicate demand waits and checks the cache again. Two adjacent cached windows can satisfy a crossing read from one origin after verification. A failure drains started work and returns an error. Bytes from neighboring files can serve a later read only after that span passes its own checks. The [measured transfers](../design.md#directory-delegations-and-storage-traffic) include ordinary directory search and a fragmented binary.
 
 ### Read permission
 

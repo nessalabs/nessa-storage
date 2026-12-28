@@ -67,7 +67,62 @@ The first writer conditionally creates a 33-byte marker. It contains the indepen
 
 The server acknowledges linked edits after journal persistence. Publication runs about every 500 ms plus work time. File or directory `fsync` waits for publication. Avoid relying on `syncfs` for this. A journal failure stops the authority until replay. A synchronous write that reaches the journal and then fails publication ends that session. Other clients can inspect the staged bytes. A dropped connection releases advisory locks when detected. An exclusive-create lock file stays linked until deletion.
 
-Direct I/O and zero metadata timeouts keep the kernel out of read validation. Server operations share an operation lock, including during storage access. A slow publication can stall unrelated calls. One connection handles one request at a time. Heartbeats run every three seconds and an idle connection expires after twelve. The server admits up to 32 connections, 1,024 simultaneous handles and eight distinct pinned directory snapshots. Limits protect server memory and thread counts. A full directory can be streamed in windows of 256 rows. The [feature plan](../design/features/storage/coordination.md) lists costs and failure cases.
+Direct I/O and zero metadata timeouts keep the kernel out of read validation. The coordinator orders selection of a live read under its operation lock. It releases that lock for the selected file fetch and remote publication. Other operations, including some metadata lookups and journal writes, can still hold the lock during I/O. One connection handles one request at a time. Heartbeats run every three seconds and an idle connection expires after twelve. The server admits up to 32 connections, 1,024 simultaneous handles and eight distinct pinned directory snapshots. Limits protect server memory and thread counts. A full directory can be streamed in windows of 256 rows. The [feature plan](../design/features/storage/coordination.md) lists costs and failure cases.
+
+### Live searches and read-only snapshots
+
+Use `project attach` for editing the current state. Use [a snapshot](../README.md#mount-a-published-revision-for-reading) when the entire job should see one published revision. The same distinction applies to source files, media and ordinary directory trees.
+
+#### Why the two mounts differ
+
+A live reader can stop running while a peer replaces a file. A positive kernel timeout on that name could outlive the coordinator's permission to reuse it. Keep direct I/O, kernel permission checks and zero metadata lifetimes for live mounts. A snapshot cannot change roots. It can keep pages across opens, retain positive names and attributes for 60 seconds and use Linux directory caching. On supporting Linux kernels the first file open negotiates handleless reads. Other kernels use explicit handles. The kernel can reclaim cached pages. A snapshot does not guarantee offline access.
+
+The [FUSE study at FAST ’17](https://www.usenix.org/conference/fast17/technical-sessions/presentation/vangoor) and the [Linux I/O modes](https://docs.kernel.org/filesystems/fuse/fuse-io.html) motivated measuring kernel requests separately from the store. In one trace of the preceding live build, Git made 253,201 FUSE requests. Lookups and attribute checks accounted for 211,923, compared with 8,699 reads. In a separate instrumented run Git took 5.99 seconds. We measured 49,065 client exchanges totaling 3.80 seconds, including 1.67 seconds in object GETs. Waiting for the coordinator state lock totaled 5.87 ms. These intervals can overlap. The coordinator lock matters for competing clients but explains little of this single-client search.
+
+A full ripgrep scan still made 483,137 requests on the new live mount. Lookups and attribute checks accounted for 393,477. The four mount threads spent about 41% of combined mount and coordinator CPU samples in the kernel's task switch routine. A warm snapshot needed just 4,336 requests, all directory opens and releases. The warm Git trace needed 3,249. One live worker in place of four did not speed up a separate small scan. Keep the existing worker count.
+
+#### Work while a read or upload waits
+
+The coordinator pins an immutable view and generation, resolves the file and reads outside the operation lock, then rechecks the session and fence. A concurrent edit can complete first. Only a matching handle and generation can earn reuse. One connection still carries one ordered stream.
+
+One publisher owns a durable attempt at a time. It releases the operation lock during upload and remote validation. New journaled edits survive adoption. A background tick handles one attempt. Sync and shutdown wait through the selected generation. A synchronous overwrite first resolves an older attempt so a competing edit cannot cancel the overwrite before publication. On an ambiguous reply, retry requires checking the attempted revision and latest head. A failed check preserves the attempt. A conflicting head stops service. See the [publication states](state/projects.md#live-reads-and-publication) and [ordering cases](../design/features/storage/parallel.md).
+
+A two-host test paused a reader across a peer append and mode change. It checked rename, replacement, old descriptors, unlink, name reuse and twelve more replacements. We then held a revision PUT, paused the emulator and changed the renamed file from the remote host. The peer saw its executable bit and all 4,476 acknowledged bytes before the coordinator was killed. Disconnected probes returned I/O errors. Storage still had the old bytes. After journal replay both hosts saw the correct name, mode and content. A directory sync followed by a direct read verified publication. This test kept the coordinator disk intact.
+
+#### Search timings on the same checkout
+
+We used 14,387 regular files, 2,167 directories and 182,631,278 bytes from a real source tree. The working trees omitted Git metadata and three symbolic links. We checked all paths, executable bits and Git blob IDs against native ext4. Git searched two directories, with and without a shared external Git index, and returned the same 40 paths. Ripgrep searched all regular files with a fixed literal, including hidden, ignored and binary files, with memory mapping disabled. It returned 6,301 paths, checked independently against the bytes.
+
+Each tool used two threads on one CPU. The mount and coordinator used separate CPUs on the same four-CPU Linux host as Floci. The snapshot could use those two CPUs. Each series alternated mount order and ran the same sequence of searches. Results below are medians in milliseconds across eight repetitions after a full read. The live payload cache is smaller than the checkout. Repetition does not put the entire project in that cache.
+
+| Search | Native ext4 | Previous live | New live | Snapshot |
+| --- | ---: | ---: | ---: | ---: |
+| Git without index | 61.5 | 2,492.8 | 2,318.9 | 84.6 |
+| Git with external index | 49.4 | 2,084.2 | 1,954.7 | 68.4 |
+| Full ripgrep | 107.0 | 4,817.9 | 4,895.6 | 128.5 |
+
+A separate first search on a fresh snapshot took 647 ms for Git without an index. Ripgrep immediately afterward took 778 ms and could reuse that first search. The new live mount took 3,408 and 5,955 ms in that sequence. These are single observations on a local emulator. Both live Git medians improved by about 6–7%. Live ripgrep was 1.6% slower by median. Its runs ranged from 4.17 to 5.33 seconds, versus 4.55 to 5.61 seconds previously. There is no clear ripgrep speedup here.
+
+#### Object bytes and request counts
+
+Pack changed whole files up to one 64 KiB chunk in path order before larger files. This retains the old index format, existing offsets for referenced data and chunk deduplication. Grouping just the files up to 16 KiB almost doubled GETs in an earlier Git experiment because medium neighbors lost useful locality. Keep 16 KiB as the threshold for initiating a speculative window. Old uncertain publications must match the complete expected root for one of the two packing orders. A matching subset of paths is insufficient.
+
+A separate loopback relay counted range and suffix GET responses after mount startup. Each mount ran Git without an index, then ripgrep. The second search can reuse state. These are response body bytes, excluding headers, transport overhead, credentials and startup. The provider's bill depends on network placement and pricing.
+
+| Mount and search | GETs | Body bytes |
+| --- | ---: | ---: |
+| Previous live Git | 752 | 102,676,580 |
+| New live Git | 708 | 95,567,875 |
+| Previous live ripgrep | 1,569 | 251,625,701 |
+| New live ripgrep | 1,556 | 241,239,489 |
+| Snapshot Git | 781 | 101,621,894 |
+| Snapshot ripgrep | 915 | 194,044,763 |
+| Repeat live Git | 516 | 73,792,671 |
+| Repeat live ripgrep | 1,537 | 243,007,652 |
+| Repeat snapshot Git | 0 | 0 |
+| Repeat snapshot ripgrep | 0 | 0 |
+
+The first snapshot Git scan used more requests than either live version. Warm snapshot reuse depends on available kernel memory. The live scan still transferred more than the file bytes. A full-tree scan can revisit evicted windows, fetch unused neighbors and read index pages. [S3 range requests](https://docs.aws.amazon.com/AmazonS3/latest/userguide/optimizing-performance-guidelines.html) avoid downloading entire objects but can still amplify traffic.
 
 ### Delegated reads on a live checkout
 
@@ -109,11 +164,11 @@ A scan of an ordinary directory can repeatedly resolve every parent of each file
 
 The first positive lookup binds a real inode on the server. A mount using `--read-delegations` can reuse session-backed names and attributes within a directory grant. A cache hit requires a valid elapsed clock, a matching epoch and retained lookup references. A local lookup incurs a credit against a later kernel forget. Credits survive observation eviction. At capacity a new credit falls back to the server. Negative lookups and handle-based attribute requests always go to the coordinator.
 
-A client has one grant slot. It surrenders permission before an ordinary wire request. An eligible reply can renew directory permission. Every logical edit conflicts with all directory grants, even in an unrelated subtree. The writer requests return and waits for surrender or expiry. Disconnection preserves protection through the deadline, including before binding a new inode in place of a retired one. Publishing can still hold the operation lock while storage is unavailable. A request can time out and fence its mount during a long stall.
+A client has one grant slot. It surrenders permission before an ordinary wire request. An eligible reply can renew directory permission. Every logical edit conflicts with all directory grants, even in an unrelated subtree. The writer requests return and waits for surrender or expiry. Disconnection preserves protection through the deadline, including before binding a new inode in place of a retired one. A request waiting for its own data or publication barrier can still time out and fence its mount.
 
 **Storage.** A forward-only read window wasted bytes when two readers alternated between different parts of an object. An initial change to eight aligned windows improved the full scan but increased Git search traffic. The adapter was requesting spans larger than 16 KiB a second time even when the entire span was already present. Now that threshold controls which misses can fill a window. Any fully covered span from the same revision can be checked against its digest and reused.
 
-Independent misses in one multi-chunk read are grouped by revision and physical offset. Adjacent ranges coalesce. Up to four batch workers per store can fetch ranges concurrently. The caller checks every completed body and restores logical order. A slow batch can delay other cold batches. Single-span reads use the original path. The limit applies to batch workers, and the total number of single-span requests depends on the number of callers.
+Independent misses in one multi-chunk read are grouped by revision and physical offset. Adjacent ranges coalesce. The store shares four payload GET slots across single and multi-span reads. Concurrent requests for the same window or identical batch demand wait for verified cache insertion and recheck before fetching. Speculative read-ahead does not change a batch's demand key. Other ranges can proceed. The caller checks every completed body and restores logical order. The bound does not cover all metadata requests.
 
 #### Native and mounted searches
 
@@ -242,7 +297,7 @@ The following sequence describes independent mounts.
 2. The mount keeps edits on the open handle until flush. A newly opened file reserves its name in memory. Flush, another durable mutation or publication capture checkpoints that reservation to the private journal. An immediate create, write and close can persist together. Even an empty close must succeed before relying on local recovery. Creation of names, moves and deletions are separate namespace operations. Polling can expose an empty new file before its first write closes. Use a temporary file and rename for atomic replacement.
 3. A worker or file fsync persists the attempted snapshot, then issues a [conditional PUT](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html) for the next number. This object contains new payload, any new metadata pages, a flat index or page root and a length trailer. Files larger than 64 KiB use ordered 64 KiB pieces with a possibly shorter tail. The chunk index stores an ordered array of `[revision, offset, length, SHA-256]` descriptors. Each digest retains all 32 bytes as hexadecimal digits. Unchanged pieces point to byte ranges in older versions. There is no separate head update. Keep the full revision history.
 4. A clean reader probes the next revision once per tick. A second consecutive hit triggers a check for a newer head. The default 100 ms interval can approach ten requests per second per idle mount. Include polling cost in deployment estimates. Open handles keep their versions. Reopen files to see changes. File timestamps track changes observed by this mount while it holds the inode. They are not shared commit times.
-5. Each index read starts with the last 64 KiB. For a longer flat index or page root, request only the missing prefix and require the same strong ETag. Payloads from the suffix can satisfy small reads immediately. A miss of up to 16 KiB can load one of eight 256 KiB aligned windows within a revision. A small span crossing a boundary uses an exact fetch. An isolated read of a chunked file requests the intersecting pieces. After three consecutive full pieces from one packed revision, the S3 adapter can fetch up to 1 MiB at a time. Each piece must pass a digest check before admission to the verified cache. Cached payloads including these windows are capped at 32 MiB per store. Indexes, open files, pending edits and in-flight transfers have separate memory costs.
+5. Each index read starts with the last 64 KiB. For a longer flat index or page root, request only the missing prefix and require the same strong ETag. Payloads from the suffix can satisfy small reads immediately. A miss of up to 16 KiB can load one of eight 256 KiB aligned windows within a revision. If a span crosses a boundary, try two adjacent resident windows of the same origin and verify the entire span. A cold crossing uses an exact fetch. An isolated read of a chunked file requests the intersecting pieces. After three consecutive full pieces from one packed revision, the S3 adapter can fetch up to 1 MiB at a time. Each piece must pass a digest check before admission to the verified cache. Cached payloads including these windows are capped at 32 MiB per store. Indexes, open files, pending edits and in-flight transfers have separate memory costs.
 
 ### Directory index and memory limits
 
