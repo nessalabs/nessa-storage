@@ -1,7 +1,12 @@
 use std::{
     io::{self, ErrorKind, Read, Write},
-    os::unix::net::UnixStream,
+    os::{fd::AsFd, unix::net::UnixStream},
     time::{Duration, Instant},
+};
+
+use nix::{
+    errno::Errno,
+    poll::{PollFd, PollFlags, PollTimeout, poll},
 };
 
 use super::codec::MAX_FRAME;
@@ -14,14 +19,38 @@ pub(super) fn read_frame(stream: &UnixStream, deadline: Instant) -> io::Result<V
 
 pub(super) fn read_incoming(
     stream: &UnixStream,
-    idle_timeout: Duration,
+    idle_deadline: Instant,
     frame_timeout: Duration,
 ) -> io::Result<Vec<u8>> {
     let mut header = [0; 4];
-    read_exact(stream, &mut header[..1], Instant::now() + idle_timeout)?;
+    read_exact(stream, &mut header[..1], idle_deadline)?;
     let deadline = Instant::now() + frame_timeout;
     read_exact(stream, &mut header[1..], deadline)?;
     read_body(stream, header, deadline)
+}
+
+pub(super) fn readable(stream: &UnixStream, timeout: Duration) -> io::Result<bool> {
+    let deadline = Instant::now() + timeout;
+    let mut descriptors = [PollFd::new(stream.as_fd(), PollFlags::POLLIN)];
+    let mut delay = timeout;
+    loop {
+        let time = if delay.is_zero() {
+            PollTimeout::ZERO
+        } else {
+            PollTimeout::try_from(delay.max(Duration::from_millis(1)))
+                .map_err(|_| ErrorKind::InvalidInput)?
+        };
+        match poll(&mut descriptors, time) {
+            Ok(count) => return Ok(count != 0),
+            Err(Errno::EINTR) if !timeout.is_zero() => {
+                delay = deadline.saturating_duration_since(Instant::now());
+                if delay.is_zero() {
+                    return Ok(false);
+                }
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
 }
 
 fn read_body(stream: &UnixStream, header: [u8; 4], deadline: Instant) -> io::Result<Vec<u8>> {

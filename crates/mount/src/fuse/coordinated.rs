@@ -9,7 +9,7 @@ use fuser::{
     OpenFlags, RenameFlags,
 };
 use nessa_storage_project::coordinated::{
-    Access, Attr, Client, Fault, Kind, MAX_IO, Request, Response, WINDOW,
+    Access, Attr, Client, Fault, Kind, MAX_IO, Request, Response,
 };
 
 use super::{Attributes, BLOCK_SIZE, MountHost, native, prepare_mountpoint};
@@ -171,8 +171,10 @@ impl Coordinated {
     }
 
     fn opendir(&self, ino: INodeNo) -> Result<FileHandle, Errno> {
-        self.opened(Request::OpenDir { ino: ino.0 })
-            .map(|(_, handle)| handle)
+        self.call(Request::OpenDir { ino: ino.0 }, |response| match response {
+            Response::Directory { handle, .. } => Some(FileHandle(handle)),
+            _ => None,
+        })
     }
 
     fn opened(&self, request: Request) -> Result<(FileAttr, FileHandle), Errno> {
@@ -312,15 +314,14 @@ impl Coordinated {
                     _ => None,
                 },
             )?;
-            let more = rows.len() == WINDOW;
+            if rows.is_empty() {
+                return Ok(());
+            }
             for row in rows {
                 offset += 1;
                 if push(INodeNo(row.ino), offset, file_type(row.kind), &row.name) {
                     return Ok(());
                 }
-            }
-            if !more {
-                return Ok(());
             }
         }
     }

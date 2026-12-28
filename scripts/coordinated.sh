@@ -259,4 +259,4 @@ workload verify-delegation-restart
 stop_mount alice
 stop_mount bob
 stop_coordinator
-printf 'Coordinated mounts passed byte, lock, restart, history and read delegation checks.\n'
+printf 'Coordinated mounts passed directory, metadata, streaming, lock, restart, history and read delegation checks.\n'

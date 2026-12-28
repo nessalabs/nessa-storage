@@ -22,7 +22,7 @@ pub(super) struct Directory {
 }
 
 #[derive(Clone)]
-struct Cursor {
+pub(super) struct Cursor {
     start: u64,
     entries: Arc<[(String, Kind)]>,
     exhausted: bool,
@@ -40,16 +40,21 @@ impl State {
         self.check_view_budget(&view)?;
         let attr = self.attr(ino, &Entry::Directory)?;
         let parent = parent_name(&path).to_owned();
+        let cursor = self.metadata.first_cursor(&view, &path);
+        let warm = cursor.is_some();
+        let mut rows = None;
         let handle = self.registry.open_dir(session, ino, &parent, |parent| {
-            Handle::Directory(Directory {
+            let directory = Directory {
                 view,
                 path,
                 parent,
-                cursor: Cursor::new(),
+                cursor: cursor.unwrap_or_else(Cursor::new),
                 hints: RandomState::new(),
-            })
+            };
+            rows = warm.then(|| directory.rows(ino, 0, &directory.cursor.entries));
+            Handle::Directory(directory)
         })?;
-        Ok(Response::Opened { attr, handle })
+        Ok(Response::Directory { attr, handle, rows })
     }
 
     fn check_view_budget(&self, view: &ProjectView) -> Result<(), Fault> {
@@ -73,6 +78,7 @@ impl State {
 
     pub(super) fn read_directory(
         &mut self,
+        workspace: &Workspace,
         session: u64,
         ino: u64,
         handle: u64,
@@ -81,15 +87,33 @@ impl State {
         let Handle::Directory(dir) = self.registry.handle_mut(session, ino, handle)? else {
             return Err(Fault::NotDirectory);
         };
-        dir.read(ino, offset).map(Response::Rows)
+        let rows = dir.read(ino, offset)?;
+        if offset == 0 && dir.view.same_snapshot(&workspace.view()) {
+            self.metadata
+                .remember_first_cursor(&dir.view, &dir.path, &dir.cursor);
+        }
+        Ok(Response::Rows(rows))
     }
 }
 
 impl Directory {
-    fn read(&mut self, ino: u64, mut offset: u64) -> Result<Vec<Row>, Fault> {
+    fn read(&mut self, ino: u64, offset: u64) -> Result<Vec<Row>, Fault> {
         if offset >= self.view.len() as u64 + FIRST_CHILD {
             return Ok(Vec::new());
         }
+        let child_offset = offset.max(FIRST_CHILD);
+        let mut cursor = if child_offset < self.cursor.start {
+            Cursor::new()
+        } else {
+            self.cursor.clone()
+        };
+        let entries = cursor.remainder(&self.view, &self.path, child_offset)?;
+        let rows = self.rows(ino, offset, entries);
+        self.cursor = cursor;
+        Ok(rows)
+    }
+
+    fn rows(&self, ino: u64, offset: u64, entries: &[(String, Kind)]) -> Vec<Row> {
         let mut rows = Vec::new();
         for (name, ino) in [(".", ino), ("..", self.parent)]
             .into_iter()
@@ -100,25 +124,13 @@ impl Directory {
                 name: name.to_owned(),
                 kind: Kind::Directory,
             });
-            offset += 1;
         }
-        let mut cursor = if offset < self.cursor.start {
-            Cursor::new()
-        } else {
-            self.cursor.clone()
-        };
-        rows.extend(
-            cursor
-                .remainder(&self.view, &self.path, offset)?
-                .iter()
-                .map(|(name, kind)| Row {
-                    ino: INODE_HINT_BIT | (self.hints.hash_one(name) & (INODE_HINT_BIT - 1)),
-                    name: name.clone(),
-                    kind: *kind,
-                }),
-        );
-        self.cursor = cursor;
-        Ok(rows)
+        rows.extend(entries.iter().map(|(name, kind)| Row {
+            ino: INODE_HINT_BIT | (self.hints.hash_one(name) & (INODE_HINT_BIT - 1)),
+            name: name.clone(),
+            kind: *kind,
+        }));
+        rows
     }
 }
 
@@ -148,8 +160,8 @@ impl Cursor {
                 WINDOW - FIRST_CHILD as usize
             };
             let next = view.children(path, after, limit)?;
+            self.exhausted = next.len() < limit;
             if next.is_empty() {
-                self.exhausted = true;
                 return Ok(&[]);
             }
             self.start += self.entries.len() as u64;

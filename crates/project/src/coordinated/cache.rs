@@ -1,10 +1,19 @@
+mod listing;
+mod stream;
+
+#[cfg(test)]
+mod tests;
+
 use std::{ops::Range, sync::Arc, time::Duration};
 
-use super::{CLIENT_WINDOW, Fault, LeaseClock, MAX_IO, Request, Response};
+use self::stream::{Stream, Window};
+use super::{CLIENT_WINDOW, Fault, LeaseClock, Request, Response};
 
-/// The single retained read window on a serialized coordinator connection.
+/// The retained read and directory windows on a serialized coordinator connection.
 pub struct ReadCache {
     entry: Option<Entry>,
+    listing: listing::Listing,
+    stream: Stream,
     deadline: Option<Duration>,
     clock: Option<Arc<dyn LeaseClock>>,
     last: Duration,
@@ -14,6 +23,8 @@ impl ReadCache {
     pub fn new(clock: Option<Arc<dyn LeaseClock>>) -> Self {
         Self {
             entry: None,
+            listing: listing::Listing::default(),
+            stream: Stream::default(),
             deadline: None,
             clock,
             last: Duration::ZERO,
@@ -21,17 +32,25 @@ impl ReadCache {
     }
 
     pub fn clear(&mut self) {
-        self.entry = None;
-        self.deadline = None;
+        self.clear_read();
+        self.listing.clear();
     }
 
-    /// Serve an unconditional caller read or exchange a wire request.
+    /// Reports whether a local permission deadline is installed.
+    pub fn has_grant(&self) -> bool {
+        self.deadline.is_some()
+    }
+
+    /// Serve an unconditional caller request or send a wire request.
     /// The exchange validates replies against the wire request.
     pub fn call(
         &mut self,
         request: &Request,
         exchange: impl FnOnce(&Request) -> Result<Response, Fault>,
     ) -> Result<Response, Fault> {
+        if let Some(rows) = self.listing.hit(request) {
+            return Ok(rows);
+        }
         let Request::Read {
             ino,
             handle,
@@ -47,34 +66,65 @@ impl ReadCache {
                     .as_ref()
                     .is_some_and(|entry| entry.window.ino == ino && entry.window.handle == handle)
             {
-                self.entry = None;
+                self.clear_read();
             }
-            return exchange(request);
+            self.listing.before_exchange(request);
+            let mut response = exchange(request)?;
+            self.listing.observe(request, &mut response);
+            return Ok(response);
         };
-        let window = Window::new(ino, handle, offset, size);
-        let cached = self.entry.take().and_then(|entry| {
-            let slice = entry.slice(window?)?;
-            Some((entry, slice))
-        });
+
+        let Some(demand) = Window::new(ino, handle, offset, size) else {
+            self.clear_read();
+            return exchange(&Request::Read {
+                ino,
+                handle,
+                offset,
+                size,
+                known: None,
+                delegate: false,
+            });
+        };
+        let result = self.read(demand, exchange);
+        if result.is_err() {
+            self.clear_read();
+        }
+        result
+    }
+
+    fn read(
+        &mut self,
+        demand: Window,
+        exchange: impl FnOnce(&Request) -> Result<Response, Fault>,
+    ) -> Result<Response, Fault> {
+        let adjacent = self.stream.observe(demand);
+        let previous = self.entry.take();
+        let cached = previous
+            .as_ref()
+            .and_then(|entry| entry.slice(demand).map(|slice| (entry, slice)));
         let now = cached.as_ref().and_then(|_| self.now());
         let deadline = self.deadline.take();
         if let Some((entry, slice)) = &cached
             && now.zip(deadline).is_some_and(|(now, end)| now < end)
         {
             let response = entry.response(slice.clone());
-            self.entry = cached.map(|(entry, _)| entry);
+            self.entry = previous;
             self.deadline = deadline;
             return Ok(response);
         }
+
         let until = now.and_then(|time| time.checked_add(CLIENT_WINDOW));
-        let response = exchange(&Request::Read {
-            ino,
-            handle,
-            offset,
-            size,
-            known: cached.as_ref().map(|(entry, _)| entry.generation),
-            delegate: until.is_some(),
-        })?;
+        let known = cached.as_ref().map(|(entry, _)| entry.generation);
+        let mut fetch = demand;
+        if adjacent
+            && known.is_none()
+            && let Some(entry) = &previous
+            && entry.window.same_handle(demand)
+        {
+            fetch = self.stream.expand(demand, entry.file_size);
+        }
+        let response = exchange(&fetch.request(known, until.is_some()))?;
+
         let Response::Data {
             generation,
             file_size,
@@ -84,16 +134,29 @@ impl ReadCache {
         else {
             return Err(Fault::Disconnected);
         };
-        if let Some(bytes) = bytes {
-            drop(cached);
-            self.entry = window.map(|window| Entry {
-                window,
+        if let Some(mut bytes) = bytes {
+            if let Some(entry) = previous
+                && entry.window.same_handle(demand)
+                && generation != entry.generation
+            {
+                self.stream.reset_growth();
+                bytes.truncate(demand.len());
+                fetch = demand;
+            }
+            let response = data(
                 generation,
                 file_size,
-                bytes: bytes.clone(),
+                bytes[..bytes.len().min(demand.len())].to_vec(),
+            );
+            self.entry = Some(Entry {
+                window: fetch,
+                generation,
+                file_size,
+                bytes,
             });
-            return Ok(data(generation, file_size, bytes));
+            return Ok(response);
         }
+
         let (entry, slice) = cached.ok_or(Fault::Disconnected)?;
         if file_size != entry.file_size {
             return Err(Fault::Disconnected);
@@ -105,8 +168,14 @@ impl ReadCache {
             self.deadline = Some(end);
         }
         let response = entry.response(slice);
-        self.entry = Some(entry);
+        self.entry = previous;
         Ok(response)
+    }
+
+    fn clear_read(&mut self) {
+        self.entry = None;
+        self.stream = Stream::default();
+        self.deadline = None;
     }
 
     fn now(&mut self) -> Option<Duration> {
@@ -124,28 +193,6 @@ impl ReadCache {
     }
 }
 
-#[derive(Clone, Copy)]
-struct Window {
-    ino: u64,
-    handle: u64,
-    start: u64,
-    end: u64,
-}
-
-impl Window {
-    fn new(ino: u64, handle: u64, offset: u64, size: u32) -> Option<Self> {
-        if size as usize > MAX_IO {
-            return None;
-        }
-        Some(Self {
-            ino,
-            handle,
-            start: offset,
-            end: offset.checked_add(u64::from(size))?,
-        })
-    }
-}
-
 struct Entry {
     window: Window,
     generation: u64,
@@ -156,10 +203,11 @@ struct Entry {
 impl Entry {
     fn slice(&self, requested: Window) -> Option<Range<usize>> {
         let window = self.window;
-        if requested.ino != window.ino
-            || requested.handle != window.handle
-            || requested.start < window.start
-            || requested.end > window.end
+        if !window.same_handle(requested) || requested.start < window.start {
+            return None;
+        }
+        if requested.end > window.end
+            && (requested.start >= self.file_size || self.file_size > window.end)
         {
             return None;
         }

@@ -9,11 +9,12 @@ use std::{
 };
 
 use nessa_storage_project::coordinated::{
-    Client, Fault, LeaseClock, Request, Response, cache::ReadCache,
+    Client, Fault, LeaseClock, Request, Response, SERVER_WINDOW, cache::ReadCache,
 };
 
 mod codec;
 mod frame;
+mod recall;
 mod server;
 mod socket;
 #[cfg(test)]
@@ -22,7 +23,8 @@ mod tests;
 pub(super) use server::serve;
 pub(super) use socket::BoundSocket;
 
-const PROTOCOL_VERSION: &[u8] = b"nessa-storage-coordinator/2";
+const PROTOCOL_VERSION: &[u8] = b"nessa-storage-coordinator/3";
+pub(super) const RECALL: &[u8] = b"recall";
 const HEARTBEAT: Duration = Duration::from_secs(3);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(12);
 const FRAME_TIMEOUT: Duration = Duration::from_secs(5);
@@ -30,9 +32,8 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub(super) struct Remote {
     connection: Arc<Mutex<Connection>>,
-    control: UnixStream,
-    stop: mpsc::Sender<()>,
-    heartbeat: Option<JoinHandle<()>>,
+    control: Arc<UnixStream>,
+    heartbeat: Option<(mpsc::SyncSender<()>, JoinHandle<()>)>,
 }
 
 impl Remote {
@@ -50,38 +51,32 @@ impl Remote {
         request_timeout: Duration,
         clock: Option<Arc<dyn LeaseClock>>,
     ) -> io::Result<Self> {
-        let control = stream.try_clone()?;
+        let control = Arc::new(stream.try_clone()?);
         let connection = Arc::new(Mutex::new(Connection {
             stream: Some(stream),
             sequence: 1,
             request_timeout,
             cache: ReadCache::new(clock),
+            watch_until: None,
         }));
         let peer = Arc::clone(&connection);
-        let (stop, stopped) = mpsc::channel();
+        let socket = Arc::clone(&control);
+        let (wake, signals) = mpsc::sync_channel(1);
         let heartbeat = thread::Builder::new()
             .name("nessa-coordinator-heartbeat".into())
             .spawn(move || {
-                while let Err(mpsc::RecvTimeoutError::Timeout) =
-                    stopped.recv_timeout(heartbeat_interval)
-                {
-                    let Ok(mut connection) = peer.try_lock() else {
-                        continue;
-                    };
-                    let Some(stream) = &connection.stream else {
-                        break;
-                    };
-                    if heartbeat(stream, Instant::now() + heartbeat_timeout).is_err() {
-                        connection.fence();
-                        break;
-                    }
-                }
+                recall::maintain(
+                    &peer,
+                    &socket,
+                    signals,
+                    heartbeat_interval,
+                    heartbeat_timeout,
+                );
             })?;
         Ok(Self {
             connection,
             control,
-            stop,
-            heartbeat: Some(heartbeat),
+            heartbeat: Some((wake, heartbeat)),
         })
     }
 }
@@ -92,15 +87,22 @@ impl Client for Remote {
             let _ = self.control.shutdown(Shutdown::Both);
             return Err(Fault::Disconnected);
         };
-        connection.call(request)
+        let previous_watch = connection.watch_until;
+        let result = connection.call(request);
+        let granted = connection.watch_until.is_some() && connection.watch_until != previous_watch;
+        drop(connection);
+        if granted && let Some((wake, _)) = &self.heartbeat {
+            let _ = wake.try_send(());
+        }
+        result
     }
 }
 
 impl Drop for Remote {
     fn drop(&mut self) {
-        let _ = self.stop.send(());
-        let _ = self.control.shutdown(Shutdown::Both);
-        if let Some(heartbeat) = self.heartbeat.take() {
+        if let Some((wake, heartbeat)) = self.heartbeat.take() {
+            drop(wake);
+            let _ = self.control.shutdown(Shutdown::Both);
             let _ = heartbeat.join();
         }
     }
@@ -111,6 +113,7 @@ struct Connection {
     sequence: u64,
     request_timeout: Duration,
     cache: ReadCache,
+    watch_until: Option<Instant>,
 }
 
 impl Connection {
@@ -118,22 +121,30 @@ impl Connection {
         let Some(stream) = &self.stream else {
             return Err(Fault::Disconnected);
         };
+        let deadline = Instant::now() + self.request_timeout;
         let sequence = self.sequence;
         let mut next = Some(sequence);
+        let mut watch_until = self.watch_until;
         let response = self.cache.call(request, |wire_request| {
             let body = codec::encode_request(sequence, wire_request).map_err(|_| Fault::Invalid)?;
-            let result =
-                Self::exchange(stream, wire_request, &body, sequence, self.request_timeout);
-            match result {
-                Ok(response) => {
-                    next = sequence.checked_add(1);
-                    response
-                }
-                Err(_) => Err(Fault::Disconnected),
-            }
+            let response = Self::exchange(stream, wire_request, &body, sequence, deadline)
+                .map_err(|_| Fault::Disconnected)?;
+            next = sequence.checked_add(1);
+            watch_until = matches!(
+                response,
+                Ok(Response::Data {
+                    delegated: true,
+                    ..
+                })
+            )
+            .then(|| Instant::now() + SERVER_WINDOW);
+            response
         });
         match next {
-            Some(next) if response != Err(Fault::Disconnected) => self.sequence = next,
+            Some(next) if response != Err(Fault::Disconnected) => {
+                self.sequence = next;
+                self.watch_until = watch_until.filter(|_| self.cache.has_grant());
+            }
             _ => self.fence(),
         }
         response
@@ -144,11 +155,16 @@ impl Connection {
         request: &Request,
         body: &[u8],
         request_sequence: u64,
-        request_timeout: Duration,
+        deadline: Instant,
     ) -> io::Result<Result<Response, Fault>> {
-        let deadline = Instant::now() + request_timeout;
         frame::write_frame(stream, body, deadline)?;
-        let reply = frame::read_frame(stream, deadline)?;
+        let (reply, recalled) = recall::read_reply(stream, deadline)?;
+        if recalled && request == &Request::YieldRead {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "unexpected coordinator recall while surrendering",
+            ));
+        }
         let (sequence, response) = codec::decode_response(&reply)?;
         if sequence != request_sequence {
             return Err(io::Error::new(
@@ -169,6 +185,7 @@ impl Connection {
 
     fn fence(&mut self) {
         self.cache.clear();
+        self.watch_until = None;
         if let Some(stream) = self.stream.take() {
             let _ = stream.shutdown(Shutdown::Both);
         }
@@ -187,18 +204,6 @@ fn require_protocol(body: &[u8]) -> io::Result<()> {
         Err(io::Error::new(
             ErrorKind::InvalidData,
             "incompatible coordinator protocol",
-        ))
-    }
-}
-
-fn heartbeat(stream: &UnixStream, deadline: Instant) -> io::Result<()> {
-    frame::write_frame(stream, &[], deadline)?;
-    if frame::read_frame(stream, deadline)?.is_empty() {
-        Ok(())
-    } else {
-        Err(io::Error::new(
-            ErrorKind::InvalidData,
-            "unexpected coordinator heartbeat response",
         ))
     }
 }

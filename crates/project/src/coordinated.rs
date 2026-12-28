@@ -2,10 +2,12 @@ pub mod cache;
 mod directory;
 mod engine;
 mod files;
+mod metadata;
 mod names;
 
 use std::time::Duration;
 
+use nessa_storage_core::identity::INODE_HINT_BIT;
 use nessa_storage_core::project::MAX_FILE_BYTES;
 use nessa_storage_core::validate_filename;
 
@@ -21,10 +23,18 @@ pub const SERVER_WINDOW: Duration = Duration::from_millis(160);
 pub trait LeaseClock: Send + Sync {
     fn now(&self) -> Result<Duration, Fault>;
     fn wait(&self, delay: Duration) -> Result<(), Fault>;
+
+    fn wait_for_return(&self, delay: Duration) -> Result<(), Fault> {
+        self.wait(delay)
+    }
 }
 
 pub trait Client: Send + Sync {
     fn call(&self, request: &Request) -> Result<Response, Fault>;
+
+    fn recall_pending(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -154,6 +164,7 @@ pub enum Request {
         offset: u64,
     },
     Stat,
+    YieldRead,
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -170,6 +181,11 @@ pub enum Response {
     Opened {
         attr: Attr,
         handle: u64,
+    },
+    Directory {
+        attr: Attr,
+        handle: u64,
+        rows: Option<Vec<Row>>,
     },
     Data {
         generation: u64,
@@ -204,7 +220,8 @@ impl Request {
                 | Rename { .. }
                 | Lock { .. }
                 | Sync { .. }
-                | Close { .. },
+                | Close { .. }
+                | YieldRead,
                 Response::Done,
             ) => true,
             (Lookup { parent, name }, Response::Attr(attr)) => {
@@ -237,8 +254,15 @@ impl Request {
             (Open { ino, .. }, Response::Opened { attr, .. }) => {
                 *ino == attr.ino && attr.kind == Kind::File
             }
-            (OpenDir { ino, .. }, Response::Opened { attr, .. }) => {
-                *ino == attr.ino && attr.kind == Kind::Directory
+            (OpenDir { ino }, Response::Directory { attr, handle, rows }) => {
+                (ROOT..INODE_HINT_BIT).contains(ino)
+                    && *ino == attr.ino
+                    && attr.kind == Kind::Directory
+                    && attr.size == 0
+                    && attr.executable
+                    && attr.linked
+                    && *handle != 0
+                    && rows.as_deref().is_none_or(|rows| valid_rows(*ino, 0, rows))
             }
             (
                 Read {
@@ -275,18 +299,29 @@ impl Request {
 }
 
 fn valid_rows(ino: u64, offset: u64, rows: &[Row]) -> bool {
-    if rows.len() > WINDOW
+    if !(ROOT..INODE_HINT_BIT).contains(&ino)
+        || rows.len() > WINDOW
         || offset.checked_add(rows.len() as u64).is_none()
         || (offset < 2 && rows.len() < (2 - offset) as usize)
     {
         return false;
     }
-    rows.iter().zip(offset..).all(|(row, index)| {
-        row.ino != 0
-            && match index {
-                0 => row.name == "." && row.kind == Kind::Directory && row.ino == ino,
-                1 => row.name == ".." && row.kind == Kind::Directory,
-                _ => validate_filename(&row.name).is_ok(),
-            }
+    let mut previous_child = None;
+    rows.iter().zip(offset..).all(|(row, index)| match index {
+        0 => row.name == "." && row.kind == Kind::Directory && row.ino == ino,
+        1 => {
+            row.name == ".."
+                && row.kind == Kind::Directory
+                && (ROOT..INODE_HINT_BIT).contains(&row.ino)
+                && ((ino == ROOT) == (row.ino == ino))
+        }
+        _ => {
+            let name = row.name.as_str();
+            let ordered = previous_child.is_none_or(|previous| previous < name);
+            previous_child = Some(name);
+            ordered
+                && (INODE_HINT_BIT..2 * INODE_HINT_BIT).contains(&row.ino)
+                && validate_filename(name).is_ok()
+        }
     })
 }

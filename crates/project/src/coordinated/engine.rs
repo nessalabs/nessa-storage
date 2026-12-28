@@ -9,6 +9,7 @@ use crate::{Entry, Workspace};
 
 use super::directory::Directory;
 use super::files::Detached;
+use super::metadata::Metadata;
 use super::{Access, Attr, Client, Fault, Kind, LeaseClock, Request, Response, SERVER_WINDOW};
 
 pub struct Coordinator {
@@ -28,6 +29,7 @@ struct Draining<'a> {
 
 pub(super) struct State {
     pub(super) registry: Registry<Handle, Detached>,
+    pub(super) metadata: Metadata,
     leases: Leases,
     generation: u64,
     fenced: bool,
@@ -36,6 +38,7 @@ pub(super) struct State {
 struct Grant {
     ino: u64,
     until: Duration,
+    recall: bool,
 }
 
 struct Leases {
@@ -58,6 +61,7 @@ impl Coordinator {
             workspace,
             state: Mutex::new(State {
                 registry: Registry::new(),
+                metadata: Metadata::default(),
                 leases,
                 generation: 0,
                 fenced: false,
@@ -95,14 +99,16 @@ impl Client for Session {
         state.ready(workspace)?;
         state.registry.check_session(self.id)?;
         state.leases.active.remove(&self.id);
-        while let Some(until) = state.content_barrier(workspace, request)?
-            && let Some(delay) = state.leases.delay(until)?
-        {
+        while let Some((delay, recallable)) = state.content_barrier(workspace, request)? {
             draining.enter(&self.coordinator, &mut state)?;
             let before_wait = state.leases.observed;
             let clock = Arc::clone(&state.leases.clock);
             drop(state);
-            clock.wait(delay)?;
+            if recallable {
+                clock.wait_for_return(delay)?;
+            } else {
+                clock.wait(delay)?;
+            }
             state = self.coordinator.state();
             state.ready(workspace)?;
             state.registry.check_session(self.id)?;
@@ -114,6 +120,17 @@ impl Client for Session {
         let result = state.call(workspace, self.id, request);
         state.ready(workspace)?;
         result
+    }
+
+    fn recall_pending(&self) -> bool {
+        self.coordinator.state.try_lock().is_ok_and(|state| {
+            !state.fenced
+                && state
+                    .leases
+                    .active
+                    .get(&self.id)
+                    .is_some_and(|grant| grant.recall && grant.until > state.leases.observed)
+        })
     }
 }
 
@@ -210,15 +227,22 @@ impl State {
             return Ok(false);
         }
         let until = self.leases.deadline()?;
-        self.leases.active.insert(session, Grant { ino, until });
+        self.leases.active.insert(
+            session,
+            Grant {
+                ino,
+                until,
+                recall: false,
+            },
+        );
         Ok(true)
     }
 
     fn content_barrier(
-        &self,
+        &mut self,
         workspace: &Workspace,
         request: &Request,
-    ) -> Result<Option<Duration>, Fault> {
+    ) -> Result<Option<(Duration, bool)>, Fault> {
         if self.leases.active.is_empty() && self.leases.orphaned_until.is_none() {
             return Ok(None);
         }
@@ -240,14 +264,31 @@ impl State {
             }
             _ => return Ok(None),
         };
-        Ok(self
+        let until = self
             .leases
             .active
             .values()
             .filter(|grant| Some(grant.ino) == ino)
             .map(|grant| grant.until)
             .chain(self.leases.orphaned_until)
-            .max())
+            .max();
+        let Some(until) = until else {
+            return Ok(None);
+        };
+        let Some(delay) = self.leases.delay(until)? else {
+            return Ok(None);
+        };
+        let mut recallable = false;
+        for grant in self
+            .leases
+            .active
+            .values_mut()
+            .filter(|grant| Some(grant.ino) == ino)
+        {
+            grant.recall = true;
+            recallable = true;
+        }
+        Ok(Some((delay, recallable)))
     }
 
     fn ready(&self, workspace: &Workspace) -> Result<(), Fault> {
@@ -286,8 +327,7 @@ impl State {
                 if let Some(handle) = handle {
                     self.registry.handle(session, ino, handle)?;
                 }
-                let entry = self.entry(workspace, ino)?;
-                self.attr(ino, &entry).map(Response::Attr)
+                self.current_attr(workspace, ino).map(Response::Attr)
             }
             Request::Create {
                 parent,
@@ -370,7 +410,8 @@ impl State {
                 ino,
                 handle,
                 offset,
-            } => self.read_directory(session, ino, handle, offset),
+            } => self.read_directory(workspace, session, ino, handle, offset),
+            Request::YieldRead => Ok(Response::Done),
             Request::Stat => {
                 let view = workspace.view();
                 Ok(Response::Stat {
@@ -393,18 +434,7 @@ impl State {
     }
 
     pub(super) fn attr(&self, ino: u64, entry: &Entry) -> Result<Attr, Fault> {
-        let (size, executable) = match entry {
-            Entry::Directory => (0, true),
-            Entry::File { blob, executable } => (blob.size(), *executable),
-        };
-        Ok(Attr {
-            ino,
-            kind: kind(entry),
-            size,
-            executable,
-            linked: self.registry.path(ino)?.is_some(),
-            generation: self.registry.generation(ino)?,
-        })
+        self.attr_for(ino, entry.into())
     }
 
     pub(super) fn next_generation(&self) -> Result<u64, Fault> {

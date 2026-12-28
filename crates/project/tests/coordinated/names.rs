@@ -1,7 +1,17 @@
-use nessa_storage_project::coordinated::{Access, Client, Fault, ROOT, Request, Response};
-use nessa_storage_project::{CHUNK_BYTES, Journal, MAX_CHUNKS, MAX_FILE_BYTES};
+use std::io;
+use std::sync::{Arc, Mutex};
 
-use super::fixture::{File, Fixture, READ_WRITE, attr, lookup, rename, unlink};
+use nessa_storage_project::coordinated::{
+    Access, Client, Coordinator, Fault, Kind, ROOT, Request, Response,
+};
+use nessa_storage_project::{
+    CHUNK_BYTES, Entry, IndexPublish, Journal, MAX_CHUNKS, MAX_FILE_BYTES, ProjectIndex,
+    ProjectRoot, Publish, Snapshot, Span, Store, Tree, Workspace,
+};
+
+use super::fixture::{
+    File, Fixture, MemoryJournal, READ_WRITE, TestClock, attr, lookup, rename, unlink,
+};
 
 #[test]
 fn spec_coord_002_rename() {
@@ -218,4 +228,213 @@ fn detached_stored_files_charge_descriptors_without_charging_remote_payload() {
     );
     assert_eq!(additional.read(&editor, 1), b"x");
     assert_eq!(detached[1].read(&reader, 1), b"s");
+}
+
+#[test]
+fn spec_meta_003_hit() {
+    let index = Arc::new(CountedIndex::default());
+    let workspace = Workspace::open(
+        index.clone(),
+        Arc::new(MemoryJournal::default()),
+        "coordinator".into(),
+    )
+    .unwrap();
+    let coordinator =
+        Arc::new(Coordinator::new(workspace, Arc::new(TestClock::default())).unwrap());
+    let left = coordinator.connect().unwrap();
+    let right = coordinator.connect().unwrap();
+    let parent = attr(&left, &lookup(ROOT, "dir")).ino;
+    let child = lookup(parent, "child");
+    let first = attr(&left, &child);
+    assert_eq!(first.kind, Kind::Directory);
+    assert_eq!(*index.gets.lock().unwrap(), ["dir", "dir", "dir/child"]);
+    assert_eq!(attr(&left, &child), first);
+    assert_eq!(attr(&right, &child), first);
+    assert_eq!(attr(&right, &stat(first.ino)), first);
+    assert_eq!(*index.gets.lock().unwrap(), ["dir", "dir", "dir/child"]);
+
+    assert_eq!(
+        left.call(&Request::Forget {
+            ino: first.ino,
+            count: 2
+        }),
+        Ok(Response::Done),
+    );
+    assert_eq!(attr(&right, &stat(first.ino)), first);
+    assert_eq!(
+        right.call(&Request::Forget {
+            ino: first.ino,
+            count: 1
+        }),
+        Ok(Response::Done),
+    );
+    assert_eq!(right.call(&stat(first.ino)), Err(Fault::Stale));
+    let rebound = attr(&right, &child);
+    assert_ne!(rebound.ino, first.ino);
+    assert_eq!(attr(&right, &stat(rebound.ino)), rebound);
+}
+
+#[test]
+fn spec_meta_003_replace() {
+    let coordinator = Fixture::default().start();
+    let left = coordinator.connect().unwrap();
+    let right = coordinator.connect().unwrap();
+    let source = File::create(&right, ROOT, "source");
+    let target = File::create(&right, ROOT, "target");
+    source.write(&right, 0, b"replacement");
+    target.write(&right, 0, b"original");
+
+    let source_before = attr(&left, &lookup(ROOT, "source"));
+    let target_before = attr(&left, &lookup(ROOT, "target"));
+    assert_eq!(attr(&left, &stat(target.ino)), target_before);
+    assert_eq!(
+        right.call(&rename(ROOT, "source", ROOT, "target")),
+        Ok(Response::Done)
+    );
+    assert_eq!(left.call(&lookup(ROOT, "source")), Err(Fault::Missing));
+    let linked = attr(&left, &lookup(ROOT, "target"));
+    assert_eq!((linked.ino, linked.size), (source.ino, source_before.size));
+    assert!(linked.generation > source_before.generation);
+    assert_eq!(attr(&left, &stat(source.ino)), linked);
+    let detached = attr(&left, &stat(target.ino));
+    assert_eq!(detached.size, target_before.size);
+    assert!(detached.generation > target_before.generation);
+    assert!(!detached.linked);
+    target.write(&right, detached.size, b" orphan");
+    let updated = attr(&left, &stat(target.ino));
+    assert_eq!(updated.size, detached.size + 7);
+    assert!(updated.generation > detached.generation);
+    assert!(!updated.linked);
+}
+
+#[test]
+fn spec_meta_003_edits() {
+    let coordinator = Fixture::default().start();
+    let left = coordinator.connect().unwrap();
+    let right = coordinator.connect().unwrap();
+    let file = File::create(&right, ROOT, "file");
+    let by_name = lookup(ROOT, "file");
+    let by_ino = stat(file.ino);
+    let before = attr(&left, &by_name);
+    assert_eq!(attr(&left, &by_ino), before);
+
+    file.write(&right, 0, b"data");
+    let written = attr(&left, &by_ino);
+    assert_eq!(written.size, 4);
+    assert!(written.generation > before.generation);
+    assert_eq!(attr(&left, &by_name), written);
+    let changed = attr(
+        &right,
+        &Request::SetAttr {
+            ino: file.ino,
+            handle: Some(file.handle),
+            size: Some(2),
+            executable: Some(true),
+        },
+    );
+    assert_eq!(changed.size, 2);
+    assert!(changed.executable);
+    assert!(changed.generation > written.generation);
+    assert_eq!(attr(&left, &by_name), changed);
+    assert_eq!(attr(&left, &by_ino), changed);
+    coordinator.publish().unwrap();
+    assert_eq!(attr(&left, &by_name), changed);
+    assert_eq!(attr(&left, &by_ino), changed);
+}
+
+#[test]
+fn spec_meta_003_negative() {
+    let coordinator = Fixture::default().start();
+    let left = coordinator.connect().unwrap();
+    let right = coordinator.connect().unwrap();
+    let missing = lookup(ROOT, "name");
+    assert_eq!(left.call(&missing), Err(Fault::Missing));
+    assert_eq!(left.call(&missing), Err(Fault::Missing));
+
+    let file = File::create(&right, ROOT, "name");
+    assert_eq!(attr(&left, &missing).ino, file.ino);
+    assert_eq!(
+        left.call(&lookup(file.ino, "child")),
+        Err(Fault::NotDirectory)
+    );
+    assert_eq!(right.call(&unlink(ROOT, "name")), Ok(Response::Done));
+    assert_eq!(left.call(&missing), Err(Fault::Missing));
+    let made = attr(
+        &right,
+        &Request::Mkdir {
+            parent: ROOT,
+            name: "name".into(),
+        },
+    );
+    assert_eq!(attr(&left, &missing), made);
+    assert_eq!(made.kind, Kind::Directory);
+    assert_ne!(made.ino, file.ino);
+    assert_eq!(left.call(&lookup(file.ino, "child")), Err(Fault::Stale));
+}
+
+fn stat(ino: u64) -> Request {
+    Request::Attr { ino, handle: None }
+}
+
+#[derive(Default)]
+struct CountedIndex {
+    gets: Mutex<Vec<String>>,
+}
+
+impl ProjectIndex for CountedIndex {
+    fn revision(&self) -> u64 {
+        1
+    }
+
+    fn author(&self) -> &str {
+        "seed"
+    }
+
+    fn fingerprint(&self) -> [u8; 32] {
+        [1; 32]
+    }
+
+    fn len(&self) -> usize {
+        2
+    }
+
+    fn get(&self, path: &str) -> io::Result<Option<Entry>> {
+        self.gets.lock().unwrap().push(path.to_owned());
+        Ok(matches!(path, "dir" | "dir/child").then_some(Entry::Directory))
+    }
+
+    fn scan(&self, _: &str, _: usize) -> io::Result<Tree> {
+        panic!("unexpected index scan");
+    }
+
+    fn publish(&self, _: &Tree, _: &Snapshot) -> io::Result<IndexPublish> {
+        panic!("read-only fixture");
+    }
+
+    fn matches(&self, _: &Tree, _: &Snapshot, _: &ProjectRoot) -> io::Result<bool> {
+        panic!("read-only fixture");
+    }
+}
+
+impl Store for CountedIndex {
+    fn open_index(self: Arc<Self>, revision: Option<u64>) -> io::Result<Option<ProjectRoot>> {
+        assert_eq!(revision, None);
+        Ok(Some(ProjectRoot::Paged(self)))
+    }
+
+    fn latest(&self) -> io::Result<Snapshot> {
+        panic!("unexpected flat root read");
+    }
+
+    fn revision(&self, _: u64) -> io::Result<Option<Snapshot>> {
+        panic!("unexpected flat root read");
+    }
+
+    fn publish(&self, _: &Snapshot) -> io::Result<Publish> {
+        panic!("read-only fixture");
+    }
+
+    fn read(&self, _: Span) -> io::Result<Arc<[u8]>> {
+        panic!("unexpected payload read");
+    }
 }

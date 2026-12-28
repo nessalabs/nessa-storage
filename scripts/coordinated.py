@@ -4,6 +4,7 @@ import json
 import math
 import os
 import signal
+import stat
 import struct
 import subprocess
 import sys
@@ -24,6 +25,16 @@ REPLACEMENT = b"\xffreplacement\x00"
 RECORDS_PER_WRITER = 32
 READ_SIZE = 4096
 DELEGATED_FILE = "delegated.bin"
+DIRECTORY = "metadata"
+DIRECTORY_ENTRIES = 280
+METADATA_CHECKPOINT = "metadata-journal"
+METADATA_BEFORE = "before.bin"
+METADATA_AFTER = "after.bin"
+METADATA_BASE = b"metadata checkpoint"
+METADATA_RECOVERED = b"metadata"
+STREAM_BLOCKS = 256
+STREAM_DEMAND = 32 * 1024
+STREAM_TAIL = b"\xff" * 137
 
 
 @contextmanager
@@ -205,6 +216,107 @@ def rename_and_unlink(alice, bob):
                 os.fsync(reused)
 
 
+def listing(path):
+    with os.scandir(path) as entries:
+        return [entry.name for entry in entries]
+
+
+def check_listing(names, expected):
+    observed = set(names)
+    assert len(names) == len(expected) and observed == expected, (
+        len(names), len(expected), sorted(expected - observed)[:3], sorted(observed - expected)[:3],
+    )
+
+
+def check_attributes(path, size, executable):
+    attributes = path.stat()
+    assert attributes.st_size == size, (path, attributes.st_size, size)
+    assert bool(attributes.st_mode & stat.S_IXUSR) == executable, (path, attributes.st_mode)
+
+
+def metadata_edits(alice, bob):
+    view, peer = (root / DIRECTORY for root in (alice, bob))
+    peer.mkdir()
+    names = {f"row-{index:03d}-{'x' * 148}" for index in range(DIRECTORY_ENTRIES)}
+    for name in sorted(names):
+        (peer / name).touch(exist_ok=False)
+    source, removed, created, target = "zz-source.bin", "zz-removed.bin", "zz-created.bin", "zz-target.bin"
+    (peer / source).write_bytes(SEED)
+    (peer / removed).touch(exist_ok=False)
+    original = names | {source, removed}
+    final = names | {created, target}
+    check_listing(listing(view), original)
+    for _ in range(3):
+        check_attributes(view / source, len(SEED), False)
+        check_attributes(view / removed, 0, False)
+        expect_error({errno.ENOENT}, (view / created).stat)
+        expect_error({errno.ENOENT}, (view / target).stat)
+
+    with os.scandir(view) as held:
+        first = next(held).name
+
+        (peer / created).touch(exist_ok=False)
+        check_attributes(view / created, 0, False)
+        check_listing(listing(view), original | {created})
+
+        (peer / source).chmod(0o700)
+        check_attributes(view / source, len(SEED), True)
+        with descriptor(peer / source, os.O_WRONLY) as writer:
+            os.ftruncate(writer, 7)
+        check_attributes(view / source, 7, True)
+
+        (peer / source).rename(peer / target)
+        expect_error({errno.ENOENT}, (view / source).stat)
+        check_attributes(view / target, 7, True)
+        check_listing(listing(view), final | {removed})
+
+        (peer / removed).unlink()
+        expect_error({errno.ENOENT}, (view / removed).stat)
+        check_listing(listing(view), final)
+        if alice != bob:
+            check_listing([first, *(entry.name for entry in held)], original)
+    with descriptor(peer / target, os.O_RDONLY) as fd:
+        os.fsync(fd)
+    assert (view / target).read_bytes() == SEED[:7]
+    return final
+
+
+def stream_bytes(blocks):
+    return b"".join(struct.pack(">I", block) * (READ_SIZE // 4) for block in range(blocks))
+
+
+def check_sequence(fd, expected, demand):
+    for offset in range(0, len(expected), demand):
+        assert os.pread(fd, demand, offset) == expected[offset : offset + demand], offset
+    assert os.pread(fd, demand, len(expected)) == b""
+
+
+def sequential_changes(alice, bob):
+    path = alice / "sequence-edits.bin"
+    before = stream_bytes(8) + STREAM_TAIL
+    with descriptor(path, os.O_CREAT | os.O_EXCL | os.O_RDWR) as writer:
+        write_at(writer, before, 0)
+        with descriptor(bob / path.name, os.O_RDONLY) as reader:
+            for offset in range(0, 3 * READ_SIZE, READ_SIZE):
+                assert os.pread(reader, READ_SIZE, offset) == before[offset : offset + READ_SIZE]
+            overwrite = b"\x00" * READ_SIZE
+            offset = 3 * READ_SIZE
+            write_at(writer, overwrite, offset)
+            edited = before[:offset] + overwrite + before[offset + READ_SIZE:]
+            for offset in range(offset, len(edited), READ_SIZE):
+                assert os.pread(reader, READ_SIZE, offset) == edited[offset : offset + READ_SIZE], offset
+            assert os.pread(reader, READ_SIZE, len(edited)) == b""
+
+            appended = b"\x80" * (READ_SIZE + 41)
+            with descriptor(path, os.O_WRONLY | os.O_APPEND) as appender:
+                assert os.write(appender, appended) == len(appended)
+            assert os.pread(reader, READ_SIZE, len(edited)) == appended[:READ_SIZE]
+            assert os.pread(reader, READ_SIZE, len(edited) + READ_SIZE) == appended[READ_SIZE:]
+            assert os.pread(reader, READ_SIZE, 0) == edited[:READ_SIZE]
+            check_sequence(reader, edited + appended, READ_SIZE)
+        os.fsync(writer)
+
+
 def advisory_locks(alice, bob):
     flags = os.O_RDWR
     shared = fcntl.LOCK_SH | fcntl.LOCK_NB
@@ -314,6 +426,46 @@ def conflict_write_timings(reader_path, writer_path, label, data):
     report(label, "4 KiB peer pwrite after repeated pread", samples)
 
 
+def discovery_timings(alice, bob, label, names):
+    path = bob / DIRECTORY
+    check_listing(listing(path), names)
+    scans = []
+    for _ in range(24):
+        start = time.perf_counter_ns()
+        observed = listing(path)
+        scans.append(time.perf_counter_ns() - start)
+        check_listing(observed, names)
+    report(label, f"open and list {len(names)} directory entries", scans)
+
+    expected = stream_bytes(STREAM_BLOCKS) + STREAM_TAIL
+    path = alice / "sequence-timing.bin"
+    with descriptor(path, os.O_CREAT | os.O_EXCL | os.O_RDWR) as writer:
+        write_at(writer, expected, 0)
+        os.fsync(writer)
+    if alice == bob:
+        sequential_timings(path, label, expected, STREAM_DEMAND)
+        sequential_timings(path, label, expected, READ_SIZE)
+    else:
+        sequential_timings(bob / path.name, f"{label} (validating)", expected, STREAM_DEMAND)
+        sequential_timings(path, f"{label} (delegated)", expected, READ_SIZE)
+
+
+def sequential_timings(path, label, expected, demand):
+    reads = []
+    with descriptor(path, os.O_RDONLY) as reader:
+        check_sequence(reader, expected, demand)
+    for _ in range(24):
+        with descriptor(path, os.O_RDONLY) as reader:
+            start = time.perf_counter_ns()
+            observed = b"".join(
+                os.pread(reader, demand, offset) for offset in range(0, len(expected), demand)
+            )
+            reads.append(time.perf_counter_ns() - start)
+            assert observed == expected
+            assert os.pread(reader, demand, len(expected)) == b""
+    report(label, f"1 MiB plus 137-byte sequential read via {demand // 1024} KiB pread", reads)
+
+
 def timings(alice, bob, label, append_samples):
     writes, reads, syncs = [], [], []
     path = alice / "timing.bin"
@@ -351,7 +503,10 @@ def exercise(alice, bob, label=None, project=None):
     exclusive_creation(alice, bob)
     rename_and_unlink(alice, bob)
     advisory_locks(alice, bob)
+    names = metadata_edits(alice, bob)
+    sequential_changes(alice, bob)
     if label:
+        discovery_timings(alice, bob, label, names)
         timings(alice, bob, label, append_samples)
     return revision
 
@@ -369,13 +524,43 @@ def initialize(bucket):
 
 
 def restart_checkpoint(alice, bob, coordinator, container):
+    directory = bob / METADATA_CHECKPOINT
+    directory.mkdir()
+    before, after = (directory / name for name in (METADATA_BEFORE, METADATA_AFTER))
+    before.write_bytes(METADATA_BASE)
+    with descriptor(directory, os.O_RDONLY | os.O_DIRECTORY) as fd:
+        os.fsync(fd)
+    peer = alice / METADATA_CHECKPOINT
+    assert (peer / before.name).read_bytes() == METADATA_BASE
+    check_attributes(peer / before.name, len(METADATA_BASE), False)
+    expect_error({errno.ENOENT}, (peer / after.name).stat)
     with descriptor(alice / "recovered.bin", os.O_CREAT | os.O_EXCL | os.O_RDWR) as writer:
         write_at(writer, RECOVERY_BASE, 0)
         os.fsync(writer)
         assert (bob / "recovered.bin").read_bytes() == RECOVERY_BASE
         subprocess.run(["docker", "pause", container], check=True, stdout=subprocess.DEVNULL, timeout=10)
         write_at(writer, RECOVERED, 0)
+        before.rename(after)
+        after.chmod(0o700)
+        with descriptor(after, os.O_WRONLY) as fd:
+            os.ftruncate(fd, 0)
+            write_at(fd, METADATA_RECOVERED, 0)
+        check_checkpoint_metadata(alice)
     os.kill(coordinator, signal.SIGKILL)
+
+
+def check_checkpoint_metadata(root):
+    directory = root / METADATA_CHECKPOINT
+    check_listing(listing(directory), {METADATA_AFTER})
+    expect_error({errno.ENOENT}, (directory / METADATA_BEFORE).stat)
+    path = directory / METADATA_AFTER
+    check_attributes(path, len(METADATA_RECOVERED), True)
+    assert path.read_bytes() == METADATA_RECOVERED
+
+
+def verify_publication(binary, uri):
+    assert cli(binary, uri, "cat", "recovered.bin") == RECOVERY_BASE
+    assert cli(binary, uri, "cat", f"{METADATA_CHECKPOINT}/{METADATA_BEFORE}") == METADATA_BASE
 
 
 def verify_restart(alice, bob, binary, uri, first_revision):
@@ -384,6 +569,10 @@ def verify_restart(alice, bob, binary, uri, first_revision):
         assert (root / "after" / "target.bin").read_bytes() == REPLACEMENT
         assert (root / "recovered.bin").read_bytes() == RECOVERED
         check_records(root / "records.bin")
+        check_checkpoint_metadata(root)
+    with descriptor(alice / METADATA_CHECKPOINT, os.O_RDONLY | os.O_DIRECTORY) as fd:
+        os.fsync(fd)
+    assert cli(binary, uri, "cat", f"{METADATA_CHECKPOINT}/{METADATA_AFTER}") == METADATA_RECOVERED
     with descriptor(bob / "recovered.bin", os.O_RDONLY) as fd:
         os.fsync(fd)
     assert cli(binary, uri, "cat", "recovered.bin") == RECOVERED
@@ -417,6 +606,8 @@ def disconnect_delegation(alice, coordinator):
 
 
 def verify_delegation_restart(alice, bob):
+    for root in (alice, bob):
+        check_checkpoint_metadata(root)
     with descriptor(bob / DELEGATED_FILE, os.O_RDWR) as writer:
         assert os.pread(writer, READ_SIZE, 0) == REPLACEMENT
         write_at(writer, OVERWRITE, 0)
@@ -442,7 +633,7 @@ if __name__ == "__main__":
             case "checkpoint":
                 restart_checkpoint(alice, bob, int(args[2]), args[3])
             case "published":
-                assert cli(*args[2:], "cat", "recovered.bin") == RECOVERY_BASE
+                verify_publication(*args[2:])
             case "fenced":
                 expect_error({errno.EIO, errno.ENOTCONN}, (alice / "offsets.bin").read_bytes)
                 expect_error({errno.EIO, errno.ENOTCONN}, (bob / "offsets.bin").read_bytes)

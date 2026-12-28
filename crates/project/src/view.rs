@@ -1,6 +1,6 @@
 use std::io;
 use std::ops::Bound::{Included, Unbounded};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use crate::{Entry, MAX_ENTRIES, MAX_PAGED_ENTRIES, Snapshot, Tree, validate_path};
 
@@ -82,7 +82,40 @@ pub struct ProjectView {
     local: Arc<Tree>,
 }
 
+pub(crate) struct WeakProjectView {
+    index: Option<Weak<dyn ProjectIndex>>,
+    base: Weak<Tree>,
+    local: Weak<Tree>,
+}
+
+impl WeakProjectView {
+    pub(crate) fn matches(&self, view: &ProjectView) -> bool {
+        self.upgrade()
+            .is_some_and(|cached| cached.same_snapshot(view))
+    }
+
+    fn upgrade(&self) -> Option<ProjectView> {
+        let index = match &self.index {
+            Some(index) => Some(index.upgrade()?),
+            None => None,
+        };
+        Some(ProjectView {
+            index,
+            base: self.base.upgrade()?,
+            local: self.local.upgrade()?,
+        })
+    }
+}
+
 impl ProjectView {
+    pub(crate) fn downgrade(&self) -> WeakProjectView {
+        WeakProjectView {
+            index: self.index.as_ref().map(Arc::downgrade),
+            base: Arc::downgrade(&self.base),
+            local: Arc::downgrade(&self.local),
+        }
+    }
+
     /// For a paged root, supply the original values for the projected paths
     /// and their current values. Include descendants affected by structural
     /// edits. Without an index, the local tree is the entire view.
@@ -366,6 +399,35 @@ mod tests {
             .iter()
             .map(|name| (String::from(*name), Entry::Directory))
             .collect()
+    }
+
+    #[test]
+    fn weak_view_identity_requires_all_components_without_retaining_them() {
+        let index: Arc<dyn ProjectIndex> = Arc::new(Pages::new(Tree::new()));
+        let base = Arc::new(Tree::new());
+        let local = Arc::new(Tree::new());
+        let view = ProjectView::new(Some(index.clone()), base.clone(), local.clone());
+        let cached = view.downgrade();
+        assert!(cached.matches(&view));
+        assert!(!cached.matches(&ProjectView::new(
+            Some(Arc::new(Pages::new(Tree::new()))),
+            base.clone(),
+            local.clone(),
+        )));
+        assert!(!cached.matches(&ProjectView::new(
+            Some(index.clone()),
+            Arc::default(),
+            local.clone(),
+        )));
+        assert!(!cached.matches(&ProjectView::new(
+            Some(index.clone()),
+            base.clone(),
+            Arc::default(),
+        )));
+        drop(view);
+        assert_eq!(Arc::strong_count(&index), 1);
+        assert_eq!(Arc::strong_count(&base), 1);
+        assert_eq!(Arc::strong_count(&local), 1);
     }
 
     #[test]

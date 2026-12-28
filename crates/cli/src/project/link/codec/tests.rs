@@ -1,3 +1,4 @@
+use nessa_storage_core::identity::{INODE_HINT_BIT, ROOT};
 use nessa_storage_core::project::MAX_FILE_BYTES;
 
 use super::*;
@@ -116,6 +117,7 @@ fn request_operations_roundtrip_exactly() {
             offset: 258,
         },
         Stat,
+        YieldRead,
     ];
     for request in requests {
         let mut encoded = encode_request(ID, &request).unwrap();
@@ -453,15 +455,15 @@ fn validates_reply_against_request() {
     assert!(!list.accepts(&Rows(vec![dot.clone()])));
     assert!(!list.accepts(&Rows(vec![dot.clone(), parent.clone(), dot.clone()])));
 
-    let entry = Row {
-        ino: 4,
-        name: "file".into(),
+    let child = |index| Row {
+        ino: INODE_HINT_BIT | index as u64,
+        name: format!("file{index:03}"),
         kind: Kind::File,
     };
     let mut rows = vec![dot, parent];
-    rows.extend(std::iter::repeat_n(entry.clone(), WINDOW - 2));
+    rows.extend((0..WINDOW - 2).map(child));
     assert!(list.accepts(&Rows(rows.clone())));
-    rows.push(entry.clone());
+    rows.push(child(WINDOW - 2));
     assert!(!list.accepts(&Rows(rows)));
 
     let tail = ReadDir {
@@ -470,7 +472,7 @@ fn validates_reply_against_request() {
         offset: u64::MAX,
     };
     assert!(tail.accepts(&Rows(Vec::new())));
-    assert!(!tail.accepts(&Rows(vec![entry])));
+    assert!(!tail.accepts(&Rows(vec![child(0)])));
 }
 
 #[test]
@@ -599,4 +601,187 @@ fn spec_lease_004_invalid() {
     encoded[ID_BYTES] = 132;
     encoded.extend_from_slice(&0u32.to_be_bytes());
     assert!(decode_response(&encoded).is_err());
+}
+
+const DIRECTORY: Attr = Attr {
+    ino: ROOT,
+    kind: Kind::Directory,
+    size: 0,
+    executable: true,
+    linked: true,
+    generation: 8,
+};
+
+fn root_dots() -> Vec<Row> {
+    [".", ".."]
+        .into_iter()
+        .map(|name| Row {
+            ino: ROOT,
+            name: name.into(),
+            kind: Kind::Directory,
+        })
+        .collect()
+}
+
+fn child(name: &str) -> Row {
+    Row {
+        ino: INODE_HINT_BIT,
+        name: name.to_owned(),
+        kind: Kind::File,
+    }
+}
+
+#[test]
+fn spec_meta_004_roundtrip() {
+    let open = Request::OpenDir { ino: ROOT };
+    let request = encode_request(ID, &open).unwrap();
+    assert_eq!(decode_request(&request).unwrap(), (ID, open.clone()));
+
+    let dots = root_dots();
+    let mut full = dots.clone();
+    full.extend(
+        (0..WINDOW - 2)
+            .map(|index| child(&format!("{index:03}{}", "x".repeat(MAX_FILENAME_BYTES - 3)))),
+    );
+    for rows in [None, Some(dots), Some(full)] {
+        let response = Response::Directory {
+            attr: DIRECTORY,
+            handle: 5,
+            rows,
+        };
+        assert!(open.accepts(&response));
+        let mut encoded = encode_response(ID, &Ok(response.clone())).unwrap();
+        assert_eq!(decode_response(&encoded).unwrap(), (ID, Ok(response)));
+        assert!(decode_request(&encoded).is_err());
+        assert!(decode_response(&encoded[..encoded.len() - 1]).is_err());
+        encoded.push(0);
+        assert!(decode_response(&encoded).is_err());
+    }
+
+    let surrender = Request::YieldRead;
+    let encoded = encode_request(ID, &surrender).unwrap();
+    assert_eq!(encoded.len(), HEADER_BYTES);
+    assert_eq!(decode_request(&encoded).unwrap(), (ID, surrender.clone()));
+    let response = encode_response(ID, &Ok(Response::Done)).unwrap();
+    let (_, response) = decode_response(&response).unwrap();
+    let response = response.unwrap();
+    assert!(surrender.accepts(&response));
+    assert!(!open.accepts(&response));
+    assert!(!surrender.accepts(&Response::Attr(DIRECTORY)));
+}
+
+#[test]
+fn spec_meta_004_invalid() {
+    let open = Request::OpenDir { ino: ROOT };
+    let directory = |attr, handle, rows| Response::Directory { attr, handle, rows };
+    assert!(!open.accepts(&Response::Opened {
+        attr: DIRECTORY,
+        handle: 5
+    }));
+    assert!(!Request::Stat.accepts(&directory(DIRECTORY, 5, None)));
+
+    for attr in [
+        FILE,
+        Attr {
+            kind: Kind::File,
+            ..DIRECTORY
+        },
+        Attr {
+            ino: ROOT + 1,
+            ..DIRECTORY
+        },
+        Attr {
+            size: 1,
+            ..DIRECTORY
+        },
+        Attr {
+            executable: false,
+            ..DIRECTORY
+        },
+        Attr {
+            linked: false,
+            ..DIRECTORY
+        },
+    ] {
+        let response = encode_response(ID, &Ok(directory(attr, 5, None))).unwrap();
+        let (_, response) = decode_response(&response).unwrap();
+        assert!(!open.accepts(&response.unwrap()), "{attr:?}");
+    }
+
+    for ino in [0, INODE_HINT_BIT, u64::MAX] {
+        let open = Request::OpenDir { ino };
+        let attr = Attr { ino, ..DIRECTORY };
+        assert!(!open.accepts(&directory(attr, 5, None)));
+    }
+    assert!(!open.accepts(&directory(DIRECTORY, 0, None)));
+    assert!(encode_response(ID, &Ok(directory(DIRECTORY, 0, None))).is_err());
+
+    let dots = root_dots();
+    let mut wrong_dot = dots.clone();
+    wrong_dot[0].ino += 1;
+    let mut wrong_dot_kind = dots.clone();
+    wrong_dot_kind[0].kind = Kind::File;
+    let mut wrong_parent = dots.clone();
+    wrong_parent[1].ino += 1;
+    let mut wrong_parent_kind = dots.clone();
+    wrong_parent_kind[1].kind = Kind::File;
+    let mut parent_hint = dots.clone();
+    parent_hint[1].ino = INODE_HINT_BIT;
+    let mut duplicate = dots.clone();
+    duplicate.extend([child("a"), child("a")]);
+    let mut unordered = dots.clone();
+    unordered.extend([child("z"), child("a")]);
+    let mut real_child = dots.clone();
+    real_child.push(Row {
+        ino: ROOT + 1,
+        ..child("a")
+    });
+    let mut invalid_hint = dots.clone();
+    invalid_hint.push(Row {
+        ino: u64::MAX,
+        ..child("a")
+    });
+    let mut extra_dot = dots.clone();
+    extra_dot.push(dots[0].clone());
+    for rows in [
+        Vec::new(),
+        dots[..1].to_vec(),
+        wrong_dot,
+        wrong_dot_kind,
+        wrong_parent,
+        wrong_parent_kind,
+        parent_hint,
+        duplicate,
+        unordered,
+        real_child,
+        invalid_hint,
+        extra_dot,
+    ] {
+        let response = encode_response(ID, &Ok(directory(DIRECTORY, 5, Some(rows)))).unwrap();
+        let (_, response) = decode_response(&response).unwrap();
+        let response = response.unwrap();
+        assert!(!open.accepts(&response), "{response:?}");
+    }
+
+    let too_many = vec![child("a"); WINDOW + 1];
+    assert!(!open.accepts(&directory(DIRECTORY, 5, Some(too_many.clone()))));
+    assert!(encode_response(ID, &Ok(directory(DIRECTORY, 5, Some(too_many)))).is_err());
+
+    let response = encode_response(ID, &Ok(directory(DIRECTORY, 5, Some(dots)))).unwrap();
+    let handle = HEADER_BYTES + ATTR_BYTES;
+    let rows_flag = handle + ID_BYTES;
+    let rows_count = rows_flag + 1;
+    let mut zero_handle = response.clone();
+    zero_handle[handle..rows_flag].fill(0);
+    assert!(decode_response(&zero_handle).is_err());
+    let mut zero_ino = response.clone();
+    zero_ino[HEADER_BYTES..HEADER_BYTES + ID_BYTES].fill(0);
+    assert!(decode_response(&zero_ino).is_err());
+    let mut bad_flag = response.clone();
+    bad_flag[rows_flag] = 2;
+    assert!(decode_response(&bad_flag).is_err());
+    let mut bad_count = response;
+    bad_count[rows_count..rows_count + LENGTH_BYTES]
+        .copy_from_slice(&((WINDOW + 1) as u32).to_be_bytes());
+    assert!(decode_response(&bad_count).is_err());
 }

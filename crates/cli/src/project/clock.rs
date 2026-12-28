@@ -27,6 +27,10 @@ impl LeaseClock for ServerClock {
         thread::sleep(delay);
         Ok(())
     }
+
+    fn wait_for_return(&self, delay: Duration) -> Result<(), Fault> {
+        self.wait(delay.min(Duration::from_millis(2)))
+    }
 }
 
 #[cfg(target_os = "linux")]

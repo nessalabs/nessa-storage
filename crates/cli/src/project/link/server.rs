@@ -11,7 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use nessa_storage_project::coordinated::{Client, Coordinator, Fault};
+use nessa_storage_project::coordinated::{Client, Coordinator, Fault, Response, SERVER_WINDOW};
 use signal_hook::{
     consts::{SIGINT, SIGTERM},
     iterator::Signals,
@@ -19,13 +19,14 @@ use signal_hook::{
 };
 
 use super::{
-    FRAME_TIMEOUT, IDLE_TIMEOUT, PROTOCOL_VERSION, codec, frame, require_protocol,
+    FRAME_TIMEOUT, IDLE_TIMEOUT, PROTOCOL_VERSION, RECALL, codec, frame, require_protocol,
     socket::{BoundSocket, check_peer},
 };
 
 const MAX_CONNECTIONS: usize = 32;
 const ACCEPT_INTERVAL: Duration = Duration::from_millis(20);
 const PUBLISH_INTERVAL: Duration = Duration::from_millis(500);
+const RECALL_INTERVAL: Duration = Duration::from_millis(2);
 
 pub(in crate::project) fn serve(
     socket: BoundSocket,
@@ -170,7 +171,7 @@ pub(super) fn serve_peer(
     stopped: &AtomicBool,
     idle_timeout: Duration,
 ) -> io::Result<()> {
-    let hello = frame::read_incoming(stream, idle_timeout, FRAME_TIMEOUT)?;
+    let hello = frame::read_incoming(stream, Instant::now() + idle_timeout, FRAME_TIMEOUT)?;
     if stopped.load(Ordering::Acquire) {
         return Ok(());
     }
@@ -178,8 +179,15 @@ pub(super) fn serve_peer(
     frame::write_frame(stream, PROTOCOL_VERSION, Instant::now() + FRAME_TIMEOUT)?;
 
     let mut expected = 1_u64;
+    let mut recall_deadline = None;
     loop {
-        let body = frame::read_incoming(stream, idle_timeout, FRAME_TIMEOUT)?;
+        let idle_deadline = Instant::now() + idle_timeout;
+        if let Some(deadline) = recall_deadline
+            && send_pending_recall(stream, session, deadline, idle_deadline)?
+        {
+            recall_deadline = None;
+        }
+        let body = frame::read_incoming(stream, idle_deadline, FRAME_TIMEOUT)?;
         if stopped.load(Ordering::Acquire) {
             return Ok(());
         }
@@ -204,6 +212,41 @@ pub(super) fn serve_peer(
             break;
         }
         expected = next;
+        recall_deadline = matches!(
+            response,
+            Ok(Response::Data {
+                delegated: true,
+                ..
+            })
+        )
+        .then(|| Instant::now() + SERVER_WINDOW);
     }
     Ok(())
+}
+
+fn send_pending_recall(
+    stream: &UnixStream,
+    session: &impl Client,
+    grant_deadline: Instant,
+    idle_deadline: Instant,
+) -> io::Result<bool> {
+    let deadline = grant_deadline.min(idle_deadline);
+    while Instant::now() < deadline {
+        let pending = session.recall_pending();
+        let Ok(remaining) = frame::remaining(deadline) else {
+            break;
+        };
+        if pending {
+            frame::write_frame(
+                stream,
+                RECALL,
+                idle_deadline.min(Instant::now() + FRAME_TIMEOUT),
+            )?;
+            return Ok(true);
+        }
+        if frame::readable(stream, remaining.min(RECALL_INTERVAL))? {
+            break;
+        }
+    }
+    Ok(false)
 }

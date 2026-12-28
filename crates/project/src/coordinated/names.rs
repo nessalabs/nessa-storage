@@ -4,9 +4,9 @@ use nessa_storage_core::{MAX_FILENAME_BYTES, validate_filename};
 
 use crate::{Entry, MAX_PATH_BYTES, ProjectView, Tree, Workspace, local_blob, validate_path};
 
-use super::engine::State;
+use super::engine::{State, kind};
 use super::files::{Detached, check_access};
-use super::{Access, Fault, Response};
+use super::{Access, Fault, Kind, Response};
 
 impl State {
     pub(super) fn lookup(
@@ -17,15 +17,20 @@ impl State {
         name: &str,
     ) -> Result<Response, Fault> {
         let view = workspace.view();
-        let parent_path = self.directory_path(&view, parent)?;
+        let parent_path = self.registry.path(parent)?.ok_or(Fault::Stale)?;
+        require_directory(
+            self.metadata
+                .get(&view, parent_path)?
+                .map(|facts| facts.kind),
+        )?;
         let path = match name {
             "." => parent_path.to_owned(),
             ".." => parent_name(parent_path).to_owned(),
             _ => child(parent_path, name)?,
         };
-        let entry = view.get(&path)?.ok_or(Fault::Missing)?;
+        let facts = self.metadata.get(&view, &path)?.ok_or(Fault::Missing)?;
         let ino = self.registry.bind(session, &path)?;
-        self.attr(ino, &entry).map(Response::Attr)
+        self.attr_for(ino, facts).map(Response::Attr)
     }
 
     pub(super) fn create(
@@ -188,11 +193,8 @@ impl State {
         ino: u64,
     ) -> Result<&'a str, Fault> {
         let path = self.registry.path(ino)?.ok_or(Fault::Stale)?;
-        match view.get(path)? {
-            Some(Entry::Directory) => Ok(path),
-            Some(Entry::File { .. }) => Err(Fault::NotDirectory),
-            None => Err(Fault::Stale),
-        }
+        require_directory(view.get(path)?.as_ref().map(kind))?;
+        Ok(path)
     }
 
     fn retain_detached(
@@ -204,6 +206,14 @@ impl State {
             .filter(|_| ino.is_some_and(|ino| self.registry.is_open(ino)))
             .map(|entry| self.prepare_detached(None, entry))
             .transpose()
+    }
+}
+
+fn require_directory(kind: Option<Kind>) -> Result<(), Fault> {
+    match kind {
+        Some(Kind::Directory) => Ok(()),
+        Some(Kind::File) => Err(Fault::NotDirectory),
+        None => Err(Fault::Stale),
     }
 }
 

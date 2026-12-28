@@ -1,7 +1,8 @@
 use std::collections::VecDeque;
 use std::time::UNIX_EPOCH;
 
-use nessa_storage_project::coordinated::{ROOT, Row};
+use nessa_storage_core::identity::INODE_HINT_BIT;
+use nessa_storage_project::coordinated::{ROOT, Row, WINDOW};
 
 use super::*;
 
@@ -315,31 +316,33 @@ fn spec_coord_007_directory() {
     ];
     initial.extend((2..WINDOW).map(|row| Row {
         name: format!("file-{row:04}"),
-        ino: 10 + row as u64,
+        ino: INODE_HINT_BIT | row as u64,
         kind: Kind::File,
     }));
     let last = Row {
         name: "last".into(),
-        ino: 500,
+        ino: INODE_HINT_BIT | WINDOW as u64,
         kind: Kind::File,
     };
     let (fs, script) = mount([
         (
             Request::OpenDir { ino: dir.0 },
-            Ok(Response::Opened {
-                attr: attr(dir.0, Kind::Directory),
+            Ok(Response::Directory {
+                attr: Attr {
+                    executable: true,
+                    ..attr(dir.0, Kind::Directory)
+                },
                 handle: ID.0,
+                rows: Some(initial.clone()),
             }),
         ),
         (read(0), Ok(Response::Rows(initial.clone()))),
-        (
-            read(2),
-            Ok(Response::Rows(
-                initial[2..].iter().cloned().chain([last.clone()]).collect(),
-            )),
-        ),
+        (read(2), Ok(Response::Rows(initial[2..].to_vec()))),
+        (read(WINDOW as u64), Ok(Response::Rows(vec![last.clone()]))),
+        (read(WINDOW as u64 + 1), Ok(Response::Rows(Vec::new()))),
         (read(0), Ok(Response::Rows(initial))),
         (read(WINDOW as u64), Ok(Response::Rows(vec![last]))),
+        (read(WINDOW as u64 + 1), Ok(Response::Rows(Vec::new()))),
         (
             Request::Sync {
                 ino: dir.0,

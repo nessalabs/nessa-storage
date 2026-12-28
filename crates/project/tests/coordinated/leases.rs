@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use nessa_storage_project::Journal;
 use nessa_storage_project::coordinated::{
-    Access, Client, Fault, MAX_IO, ROOT, Request, Response, SERVER_WINDOW,
+    Access, Client, Fault, LeaseClock, MAX_IO, ROOT, Request, Response, SERVER_WINDOW,
 };
 
 use super::fixture::{
@@ -654,4 +654,179 @@ fn writer_rechecks_journal_health_after_waiting() {
     });
     assert_eq!(clock.take_waits(), [SERVER_WINDOW]);
     assert_eq!(fixture.journal.load().unwrap(), before);
+}
+
+#[test]
+fn spec_recall_001_surrender() {
+    let fixture = Fixture::default();
+    let clock = Arc::new(TestClock::default());
+    let coordinator = fixture.start_with_clock(clock.clone()).unwrap();
+    clock.take_waits();
+    let writer = coordinator.connect().unwrap();
+    let reader = coordinator.connect().unwrap();
+    let file = File::create(&writer, ROOT, "file");
+    file.write(&writer, 0, b"old");
+    let peer = File::open(&reader, file.ino, READ_WRITE);
+    grant(peer, &reader);
+    assert!(!reader.recall_pending());
+
+    let before = fixture.journal.load().unwrap();
+    let granted_at = clock.now().unwrap();
+    let poll = SERVER_WINDOW / 8;
+    let (gate, waiting, release) = Gate::new();
+    *clock.next_wait.lock().unwrap() = Some(Wait::BlockFor(gate, poll));
+    let (completed, result) = sync_channel(1);
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            completed
+                .send(writer.call(&file.write_request(0, b"new", false, false)))
+                .unwrap();
+        });
+        waiting.recv_timeout(WAIT).unwrap();
+        assert!(reader.recall_pending());
+        assert_eq!(result.try_recv(), Err(TryRecvError::Empty));
+        assert_eq!(fixture.journal.load().unwrap(), before);
+        assert_eq!(reader.call(&Request::YieldRead), Ok(Response::Done));
+        assert!(!reader.recall_pending());
+        release.send(()).unwrap();
+        assert_eq!(result.recv_timeout(WAIT).unwrap(), Ok(Response::Written(3)));
+    });
+    assert_eq!(clock.now().unwrap() - granted_at, poll);
+    assert_eq!(clock.take_return_waits(), [SERVER_WINDOW]);
+    assert_eq!(clock.take_waits(), [SERVER_WINDOW]);
+    assert_eq!(peer.read(&reader, READ_SIZE), b"new");
+}
+
+#[test]
+fn spec_recall_001_lost() {
+    for disconnect in [false, true] {
+        let fixture = Fixture::default();
+        let clock = Arc::new(TestClock::default());
+        let coordinator = fixture.start_with_clock(clock.clone()).unwrap();
+        clock.take_waits();
+        let writer = coordinator.connect().unwrap();
+        let reader = coordinator.connect().unwrap();
+        let file = File::create(&writer, ROOT, "file");
+        file.write(&writer, 0, b"old");
+        let peer = File::open(&reader, file.ino, READ_WRITE);
+        grant(peer, &reader);
+
+        let before = fixture.journal.load().unwrap();
+        let granted_at = clock.now().unwrap();
+        let poll = SERVER_WINDOW / 8;
+        let (gate, waiting, release) = Gate::new();
+        *clock.next_wait.lock().unwrap() = Some(Wait::BlockFor(gate, poll));
+        let (next_gate, next_waiting, next_release) = Gate::new();
+        let (completed, result) = sync_channel(1);
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                completed
+                    .send(writer.call(&file.write_request(0, b"new", false, false)))
+                    .unwrap();
+            });
+            waiting.recv_timeout(WAIT).unwrap();
+            assert!(reader.recall_pending());
+            if disconnect {
+                drop(reader);
+            }
+            *clock.next_wait.lock().unwrap() = Some(Wait::Block(next_gate));
+            release.send(()).unwrap();
+            next_waiting.recv_timeout(WAIT).unwrap();
+            assert_eq!(result.try_recv(), Err(TryRecvError::Empty));
+            assert_eq!(fixture.journal.load().unwrap(), before);
+            next_release.send(()).unwrap();
+            assert_eq!(result.recv_timeout(WAIT).unwrap(), Ok(Response::Written(3)));
+        });
+
+        assert_eq!(clock.now().unwrap() - granted_at, SERVER_WINDOW);
+        let waits = [SERVER_WINDOW, SERVER_WINDOW - poll];
+        let recall_waits = if disconnect { &waits[..1] } else { &waits[..] };
+        assert_eq!(clock.take_return_waits(), recall_waits);
+        assert_eq!(clock.take_waits(), waits);
+        assert_eq!(file.read(&writer, READ_SIZE), b"new");
+    }
+}
+
+#[test]
+fn spec_recall_001_multiple() {
+    let fixture = Fixture::default();
+    let clock = Arc::new(TestClock::default());
+    let coordinator = fixture.start_with_clock(clock.clone()).unwrap();
+    clock.take_waits();
+    let writer = coordinator.connect().unwrap();
+    let reader = coordinator.connect().unwrap();
+    let later_reader = coordinator.connect().unwrap();
+    let unrelated_reader = coordinator.connect().unwrap();
+    let file = File::create(&writer, ROOT, "file");
+    file.write(&writer, 0, b"old");
+    let unrelated = File::create(&writer, ROOT, "unrelated");
+    let peer = File::open(&reader, file.ino, READ_WRITE);
+    let later = File::open(&later_reader, file.ino, READ_WRITE);
+    let other = File::open(&unrelated_reader, unrelated.ino, READ_WRITE);
+    grant(peer, &reader);
+    clock.advance(SERVER_WINDOW / 4);
+    grant(later, &later_reader);
+    grant(other, &unrelated_reader);
+
+    let before = fixture.journal.load().unwrap();
+    let granted_at = clock.now().unwrap();
+    let poll = SERVER_WINDOW / 8;
+    let (gate, waiting, release) = Gate::new();
+    *clock.next_wait.lock().unwrap() = Some(Wait::BlockFor(gate, poll));
+    let (next_gate, next_waiting, next_release) = Gate::new();
+    let (completed, result) = sync_channel(1);
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            completed
+                .send(writer.call(&file.write_request(0, b"new", false, false)))
+                .unwrap();
+        });
+        waiting.recv_timeout(WAIT).unwrap();
+        assert!(reader.recall_pending());
+        assert!(later_reader.recall_pending());
+        assert!(!unrelated_reader.recall_pending());
+        assert_eq!(reader.call(&Request::YieldRead), Ok(Response::Done));
+        *clock.next_wait.lock().unwrap() = Some(Wait::BlockFor(next_gate, poll));
+        release.send(()).unwrap();
+
+        next_waiting.recv_timeout(WAIT).unwrap();
+        assert!(later_reader.recall_pending());
+        assert!(!unrelated_reader.recall_pending());
+        assert_eq!(result.try_recv(), Err(TryRecvError::Empty));
+        assert_eq!(fixture.journal.load().unwrap(), before);
+        assert_eq!(later.attr(&later_reader).size, 3);
+        assert!(!later_reader.recall_pending());
+        next_release.send(()).unwrap();
+        assert_eq!(result.recv_timeout(WAIT).unwrap(), Ok(Response::Written(3)));
+    });
+
+    assert_eq!(clock.now().unwrap() - granted_at, 2 * poll);
+    let waits = [SERVER_WINDOW, SERVER_WINDOW - poll];
+    assert_eq!(clock.take_return_waits(), waits);
+    assert_eq!(clock.take_waits(), waits);
+    assert_eq!(later.read(&later_reader, READ_SIZE), b"new");
+}
+
+#[test]
+fn recall_query_does_not_wait_for_the_coordinator() {
+    let fixture = Fixture::default();
+    let coordinator = fixture.start();
+    let writer = coordinator.connect().unwrap();
+    let reader = coordinator.connect().unwrap();
+    let file = File::create(&writer, ROOT, "file");
+    let unrelated = File::create(&writer, ROOT, "unrelated");
+    let peer = File::open(&reader, file.ino, READ_WRITE);
+    grant(peer, &reader);
+
+    let (saving, journal_entered, save) = Gate::new();
+    *fixture.journal.next.lock().unwrap() = Some(Save::Block(saving));
+    let (queried, pending) = sync_channel(1);
+    thread::scope(|scope| {
+        scope.spawn(|| unrelated.write(&writer, 0, b"new"));
+        journal_entered.recv_timeout(WAIT).unwrap();
+        scope.spawn(|| queried.send(reader.recall_pending()).unwrap());
+        let result = pending.recv_timeout(WAIT / 2);
+        save.send(()).unwrap();
+        assert_eq!(result, Ok(false));
+    });
 }

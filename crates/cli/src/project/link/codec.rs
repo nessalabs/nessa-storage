@@ -9,14 +9,16 @@ use nessa_storage_project::coordinated::{
 const ID_BYTES: usize = size_of::<u64>();
 const LENGTH_BYTES: usize = size_of::<u32>();
 const HEADER_BYTES: usize = ID_BYTES + 1;
+const ATTR_BYTES: usize = 3 * ID_BYTES + 3;
 const MAX_WRITE_FRAME: usize = HEADER_BYTES + 3 * ID_BYTES + 2 + LENGTH_BYTES + MAX_IO;
 const MAX_DATA_FRAME: usize = HEADER_BYTES + 2 * ID_BYTES + 2 + LENGTH_BYTES + MAX_IO;
 const MAX_ROWS_FRAME: usize =
     HEADER_BYTES + LENGTH_BYTES + WINDOW * (ID_BYTES + 1 + LENGTH_BYTES + MAX_FILENAME_BYTES);
-pub(super) const MAX_FRAME: usize = if MAX_WRITE_FRAME > MAX_ROWS_FRAME {
+const MAX_DIRECTORY_FRAME: usize = MAX_ROWS_FRAME + ATTR_BYTES + ID_BYTES + 1;
+pub(super) const MAX_FRAME: usize = if MAX_WRITE_FRAME > MAX_DIRECTORY_FRAME {
     MAX_WRITE_FRAME
 } else {
-    MAX_ROWS_FRAME
+    MAX_DIRECTORY_FRAME
 };
 const _: () = assert!(MAX_DATA_FRAME <= MAX_FRAME);
 
@@ -38,6 +40,7 @@ mod request_tag {
     pub(super) const READ_DIR: u8 = 16;
     pub(super) const STAT: u8 = 17;
     pub(super) const READ: u8 = 18;
+    pub(super) const YIELD_READ: u8 = 19;
 }
 
 mod response_tag {
@@ -49,6 +52,7 @@ mod response_tag {
     pub(super) const ROWS: u8 = 134;
     pub(super) const STAT: u8 = 135;
     pub(super) const DATA: u8 = 136;
+    pub(super) const DIRECTORY: u8 = 137;
 }
 
 pub(super) fn encode_request(sequence: u64, value: &Request) -> io::Result<Vec<u8>> {
@@ -209,6 +213,7 @@ pub(super) fn encode_request(sequence: u64, value: &Request) -> io::Result<Vec<u
             writer.u64(*offset);
         }
         Stat => writer.byte(request_tag::STAT),
+        YieldRead => writer.byte(request_tag::YIELD_READ),
     }
     Ok(writer.0)
 }
@@ -321,6 +326,7 @@ pub(super) fn decode_request(body: &[u8]) -> io::Result<(u64, Request)> {
             offset: reader.u64()?,
         },
         request_tag::STAT => Stat,
+        request_tag::YIELD_READ => YieldRead,
         _ => return Err(invalid_frame()),
     };
     reader.finish(sequence, value)
@@ -347,6 +353,12 @@ pub(super) fn encode_response(
             writer.attr(attr)?;
             writer.id(*handle)?;
         }
+        Ok(Directory { attr, handle, rows }) => {
+            writer.byte(response_tag::DIRECTORY);
+            writer.attr(attr)?;
+            writer.id(*handle)?;
+            writer.option(rows.as_deref(), Writer::rows)?;
+        }
         Ok(Data {
             generation,
             file_size,
@@ -370,12 +382,7 @@ pub(super) fn encode_response(
         }
         Ok(Rows(rows)) => {
             writer.byte(response_tag::ROWS);
-            writer.length(rows.len(), WINDOW)?;
-            for row in rows {
-                writer.id(row.ino)?;
-                writer.kind(row.kind);
-                writer.name(&row.name, true)?;
-            }
+            writer.rows(rows)?;
         }
         Ok(Stat { entries, capacity }) => {
             writer.byte(response_tag::STAT);
@@ -396,6 +403,11 @@ pub(super) fn decode_response(body: &[u8]) -> io::Result<(u64, Result<Response, 
         response_tag::OPENED => Ok(Opened {
             attr: reader.attr()?,
             handle: reader.id()?,
+        }),
+        response_tag::DIRECTORY => Ok(Directory {
+            attr: reader.attr()?,
+            handle: reader.id()?,
+            rows: reader.option(Reader::rows)?,
         }),
         response_tag::DATA => {
             let generation = reader.u64()?;
@@ -522,6 +534,16 @@ impl Writer {
         self.flag(attr.executable);
         self.flag(attr.linked);
         self.u64(attr.generation);
+        Ok(())
+    }
+
+    fn rows(&mut self, rows: &[Row]) -> io::Result<()> {
+        self.length(rows.len(), WINDOW)?;
+        for row in rows {
+            self.id(row.ino)?;
+            self.kind(row.kind);
+            self.name(&row.name, true)?;
+        }
         Ok(())
     }
 }

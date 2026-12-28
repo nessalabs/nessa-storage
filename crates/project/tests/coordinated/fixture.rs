@@ -50,12 +50,14 @@ impl Fixture {
 pub struct TestClock {
     time: Mutex<Duration>,
     waits: Mutex<Vec<Duration>>,
+    return_waits: Mutex<Vec<Duration>>,
     pub next_wait: Mutex<Option<Wait>>,
     pub next_now: Mutex<Option<Fault>>,
 }
 
 pub enum Wait {
     Block(Gate),
+    BlockFor(Gate, Duration),
     Advance(Duration),
     Rewind(Duration),
     Reject,
@@ -68,6 +70,10 @@ impl TestClock {
 
     pub fn take_waits(&self) -> Vec<Duration> {
         std::mem::take(&mut *self.waits.lock().unwrap())
+    }
+
+    pub fn take_return_waits(&self) -> Vec<Duration> {
+        std::mem::take(&mut *self.return_waits.lock().unwrap())
     }
 }
 
@@ -84,6 +90,11 @@ impl LeaseClock for TestClock {
         let next = self.next_wait.lock().unwrap().take();
         match next {
             Some(Wait::Block(gate)) => gate.pause(),
+            Some(Wait::BlockFor(gate, elapsed)) => {
+                gate.pause();
+                self.advance(elapsed);
+                return Ok(());
+            }
             Some(Wait::Advance(elapsed)) => {
                 self.advance(elapsed);
                 return Ok(());
@@ -97,6 +108,11 @@ impl LeaseClock for TestClock {
         }
         self.advance(delay);
         Ok(())
+    }
+
+    fn wait_for_return(&self, delay: Duration) -> Result<(), Fault> {
+        self.return_waits.lock().unwrap().push(delay);
+        self.wait(delay)
     }
 }
 

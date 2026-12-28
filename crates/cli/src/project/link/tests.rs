@@ -13,6 +13,8 @@ use nessa_storage_project::{
 
 use super::{codec::MAX_FRAME, server::serve_peer, *};
 
+mod recall;
+
 const TEST_TIMEOUT: Duration = Duration::from_secs(3);
 const NO_HEARTBEAT: Duration = Duration::from_secs(300);
 
@@ -621,6 +623,28 @@ fn assert_seeded(remote: &Remote, read: &Request) {
 }
 
 #[test]
+fn failed_speculative_read_returns_io_and_next_call_uses_a_fresh_sequence() {
+    let (client, server) = UnixStream::pair().unwrap();
+    let remote =
+        Remote::from_stream(client, NO_HEARTBEAT, TEST_TIMEOUT, TEST_TIMEOUT, None).unwrap();
+    let first = read_request(0, 2);
+    let demand = read_request(2, 2);
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            expect_read(&server, 1, &first, None, false);
+            send_read(&server, 1, read_data(1, 16, b"ab"));
+            expect_read(&server, 2, &read_request(2, 4), None, false);
+            send_result(&server, 2, Err(Fault::Io));
+            expect_read(&server, 3, &demand, None, false);
+            send_read(&server, 3, read_data(1, 16, b"cd"));
+        });
+        assert_eq!(remote.call(&first), Ok(read_data(1, 16, b"ab")));
+        assert_eq!(remote.call(&demand), Err(Fault::Io));
+        assert_eq!(remote.call(&demand), Ok(read_data(1, 16, b"cd")));
+    });
+}
+
+#[test]
 fn spec_lease_003_range() {
     let read = read_request(4, 8);
     let misses = [
@@ -851,7 +875,7 @@ fn ordinary_requests_surrender_read_permission_and_close_discards_bytes() {
 
 #[test]
 fn mixed_protocols_refuse_attach_and_never_admit_requests() {
-    for incompatible in [b"".as_slice(), b"other-protocol".as_slice()] {
+    for incompatible in [b"".as_slice(), b"nessa-storage-coordinator/2".as_slice()] {
         let fixture = Fixture::private();
         let path = fixture.0.join("rpc");
         let bound = BoundSocket::bind(&path).unwrap();

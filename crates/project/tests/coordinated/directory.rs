@@ -1,18 +1,115 @@
+use std::io;
+use std::ops::Bound::{Included, Unbounded};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use nessa_storage_project::coordinated::{
-    Client, Fault, Kind, ROOT, Request, Response, Row, WINDOW,
+    Client, Coordinator, Fault, Kind, ROOT, Request, Response, Row, WINDOW,
 };
-use nessa_storage_project::{Entry, Journal, Pending, Snapshot, Tree, local_blob};
+use nessa_storage_project::{
+    Entry, IndexPublish, Journal, Pending, ProjectIndex, ProjectRoot, Publish, Snapshot, Span,
+    Store, Tree, Workspace, local_blob,
+};
 
-use super::fixture::{File, Fixture, attr, lookup, rename, unlink};
+use super::fixture::{File, Fixture, MemoryJournal, TestClock, attr, lookup, rename, unlink};
 
-fn open_directory(client: &dyn Client, ino: u64) -> File {
-    let result = client.call(&Request::OpenDir { ino }).unwrap();
-    let Response::Opened { attr, handle } = result else {
+struct DirectoryIndex {
+    tree: Tree,
+    fail_next_scan: AtomicBool,
+}
+
+impl DirectoryIndex {
+    fn start(tree: Tree) -> (Arc<Self>, Arc<Coordinator>) {
+        let index = Arc::new(Self {
+            tree,
+            fail_next_scan: AtomicBool::new(false),
+        });
+        let workspace = Workspace::open(
+            index.clone(),
+            Arc::new(MemoryJournal::default()),
+            "coordinator".into(),
+        )
+        .unwrap();
+        let coordinator =
+            Arc::new(Coordinator::new(workspace, Arc::new(TestClock::default())).unwrap());
+        (index, coordinator)
+    }
+}
+
+impl ProjectIndex for DirectoryIndex {
+    fn revision(&self) -> u64 {
+        1
+    }
+
+    fn author(&self) -> &str {
+        "seed"
+    }
+
+    fn fingerprint(&self) -> [u8; 32] {
+        [1; 32]
+    }
+
+    fn len(&self) -> usize {
+        self.tree.len()
+    }
+
+    fn get(&self, path: &str) -> io::Result<Option<Entry>> {
+        Ok(self.tree.get(path).cloned())
+    }
+
+    fn scan(&self, start: &str, limit: usize) -> io::Result<Tree> {
+        if self.fail_next_scan.swap(false, Ordering::SeqCst) {
+            return Err(io::Error::other("index scan rejected"));
+        }
+        Ok(self
+            .tree
+            .range::<str, _>((Included(start), Unbounded))
+            .take(limit)
+            .map(|(path, entry)| (path.clone(), entry.clone()))
+            .collect())
+    }
+
+    fn publish(&self, _: &Tree, _: &Snapshot) -> io::Result<IndexPublish> {
+        unreachable!()
+    }
+
+    fn matches(&self, _: &Tree, _: &Snapshot, _: &ProjectRoot) -> io::Result<bool> {
+        unreachable!()
+    }
+}
+
+impl Store for DirectoryIndex {
+    fn latest(&self) -> io::Result<Snapshot> {
+        unreachable!()
+    }
+
+    fn revision(&self, _: u64) -> io::Result<Option<Snapshot>> {
+        unreachable!()
+    }
+
+    fn open_index(self: Arc<Self>, revision: Option<u64>) -> io::Result<Option<ProjectRoot>> {
+        Ok(revision
+            .is_none_or(|revision| revision == 1)
+            .then(|| ProjectRoot::Paged(self)))
+    }
+
+    fn publish(&self, _: &Snapshot) -> io::Result<Publish> {
+        unreachable!()
+    }
+
+    fn read(&self, _: Span) -> io::Result<Arc<[u8]>> {
+        unreachable!()
+    }
+}
+
+fn open_directory(client: &dyn Client, ino: u64) -> (File, Option<Vec<Row>>) {
+    let request = Request::OpenDir { ino };
+    let result = client.call(&request).unwrap();
+    assert!(request.accepts(&result));
+    let Response::Directory { handle, rows, .. } = result else {
         panic!("expected a directory handle, got {result:?}");
     };
-    assert_eq!(attr.ino, ino);
-    assert_eq!(attr.kind, Kind::Directory);
-    File { ino, handle }
+    (File { ino, handle }, rows)
 }
 
 fn rows(client: &dyn Client, directory: File, offset: usize) -> Vec<Row> {
@@ -30,7 +127,107 @@ fn rows(client: &dyn Client, directory: File, offset: usize) -> Vec<Row> {
 }
 
 #[test]
-fn directory_handles_pin_the_original_listing_and_parent_across_windows() {
+fn spec_meta_001_page() {
+    let tree = (0..WINDOW)
+        .map(|n| (format!("entry-{n:04}"), Entry::Directory))
+        .collect();
+    let (index, coordinator) = DirectoryIndex::start(tree);
+    let primer = coordinator.connect().unwrap();
+    let client = coordinator.connect().unwrap();
+
+    index.fail_next_scan.store(true, Ordering::SeqCst);
+    let (directory, prefetched) = open_directory(&primer, ROOT);
+    assert!(prefetched.is_none());
+    assert!(index.fail_next_scan.swap(false, Ordering::SeqCst));
+    let demanded = rows(&primer, directory, 0);
+    directory.close(&primer);
+
+    index.fail_next_scan.store(true, Ordering::SeqCst);
+    let (directory, prefetched) = open_directory(&client, ROOT);
+    let first = prefetched.unwrap();
+    assert_eq!(first.len(), WINDOW);
+    assert!(
+        first
+            .iter()
+            .zip(&demanded)
+            .all(|(warm, cold)| warm.name == cold.name && warm.kind == cold.kind)
+    );
+    assert_eq!(first[2].name, "entry-0000");
+    assert_eq!(first[WINDOW - 1].name, format!("entry-{:04}", WINDOW - 3));
+
+    let first_child = attr(&client, &lookup(ROOT, &first[2].name));
+    let (other, prefetched) = open_directory(&client, first_child.ino);
+    assert!(prefetched.is_none());
+    other.close(&client);
+    assert_eq!(rows(&client, directory, 0), first);
+    assert!(index.fail_next_scan.swap(false, Ordering::SeqCst));
+    let tail = rows(&client, directory, WINDOW);
+    assert_eq!(tail.len(), 2);
+    assert_eq!(tail[0].name, format!("entry-{:04}", WINDOW - 2));
+    assert_eq!(tail[1].name, format!("entry-{:04}", WINDOW - 1));
+    directory.close(&client);
+}
+
+#[test]
+fn spec_meta_001_failure() {
+    let (index, coordinator) = DirectoryIndex::start(Tree::from([
+        ("parent".into(), Entry::Directory),
+        ("parent/dir".into(), Entry::Directory),
+        ("parent/dir/child".into(), Entry::Directory),
+    ]));
+    let client = coordinator.connect().unwrap();
+    let parent = attr(&client, &lookup(ROOT, "parent"));
+    let child = attr(&client, &lookup(parent.ino, "dir"));
+    index.fail_next_scan.store(true, Ordering::SeqCst);
+
+    let (directory, prefetched) = open_directory(&client, child.ino);
+    assert!(prefetched.is_none());
+    assert!(index.fail_next_scan.load(Ordering::SeqCst));
+    assert_eq!(
+        client.call(&Request::ReadDir {
+            ino: child.ino,
+            handle: directory.handle,
+            offset: 0,
+        }),
+        Err(Fault::Io)
+    );
+    let (other, prefetched) = open_directory(&client, child.ino);
+    assert!(prefetched.is_none());
+    other.close(&client);
+    assert_eq!(
+        client.call(&Request::Forget {
+            ino: parent.ino,
+            count: 1,
+        }),
+        Ok(Response::Done)
+    );
+    let parent_attr = Request::Attr {
+        ino: parent.ino,
+        handle: None,
+    };
+    assert_eq!(attr(&client, &parent_attr).kind, Kind::Directory);
+
+    let recovered = rows(&client, directory, 0);
+    let names: Vec<_> = recovered.iter().map(|row| row.name.as_str()).collect();
+    assert_eq!(names, [".", "..", "child"]);
+    assert_eq!(recovered[1].ino, parent.ino);
+    index.fail_next_scan.store(true, Ordering::SeqCst);
+    assert!(rows(&client, directory, recovered.len()).is_empty());
+    assert!(index.fail_next_scan.load(Ordering::SeqCst));
+    directory.close(&client);
+    assert_eq!(client.call(&parent_attr), Err(Fault::Stale));
+    assert_eq!(
+        client.call(&Request::ReadDir {
+            ino: child.ino,
+            handle: directory.handle,
+            offset: 0,
+        }),
+        Err(Fault::BadHandle)
+    );
+}
+
+#[test]
+fn spec_meta_001_snapshot() {
     let fixture = Fixture::default();
     let mut tree = Tree::from([
         ("parent".into(), Entry::Directory),
@@ -62,8 +259,12 @@ fn directory_handles_pin_the_original_listing_and_parent_across_windows() {
     let right = coordinator.connect().unwrap();
     let parent = attr(&left, &lookup(ROOT, "parent"));
     let child = attr(&left, &lookup(parent.ino, "listing"));
-    let opened = open_directory(&left, child.ino);
-    let first = rows(&left, opened, 0);
+    let (primer, prefetched) = open_directory(&left, child.ino);
+    assert!(prefetched.is_none());
+    assert_eq!(rows(&left, primer, 0).len(), WINDOW);
+    primer.close(&left);
+    let (opened, first) = open_directory(&left, child.ino);
+    let first = first.unwrap();
     assert_eq!(first.len(), WINDOW);
     assert_eq!((first[0].name.as_str(), first[0].ino), (".", child.ino));
     assert_eq!((first[1].name.as_str(), first[1].ino), ("..", parent.ino));
@@ -81,6 +282,21 @@ fn directory_handles_pin_the_original_listing_and_parent_across_windows() {
     };
     assert_eq!(attr(&left, &parent_attr).kind, Kind::Directory);
 
+    assert_eq!(
+        right.call(&unlink(child.ino, &names[0])),
+        Ok(Response::Done)
+    );
+    File::create(&right, child.ino, "added").close(&right);
+    let (changed, prefetched) = open_directory(&right, child.ino);
+    assert!(prefetched.is_none());
+    assert_eq!(rows(&right, changed, 0)[2].name, "added");
+    changed.close(&right);
+
+    assert_eq!(rows(&left, opened, 0), first);
+    let (changed, prefetched) = open_directory(&right, child.ino);
+    assert_eq!(prefetched.unwrap()[2].name, "added");
+    changed.close(&right);
+
     let new_parent = attr(&right, &lookup(ROOT, "new-parent"));
     assert_eq!(
         right.call(&rename(parent.ino, "listing", new_parent.ino, "moved")),
@@ -88,12 +304,8 @@ fn directory_handles_pin_the_original_listing_and_parent_across_windows() {
     );
     let moved = attr(&right, &lookup(new_parent.ino, "moved"));
     assert_eq!(moved.ino, child.ino);
-    assert_eq!(
-        right.call(&unlink(moved.ino, &names[0])),
-        Ok(Response::Done)
-    );
-    File::create(&right, moved.ino, "added").close(&right);
-    let new_dir = open_directory(&right, moved.ino);
+    let (new_dir, prefetched) = open_directory(&right, moved.ino);
+    assert!(prefetched.is_none());
     let fresh = rows(&right, new_dir, 0);
     assert_eq!(
         (fresh[1].name.as_str(), fresh[1].ino),
@@ -114,6 +326,7 @@ fn directory_handles_pin_the_original_listing_and_parent_across_windows() {
     assert!(rows(&left, opened, names.len() + 2).is_empty());
     assert_eq!(rows(&left, opened, 1)[..WINDOW - 1], first[1..]);
 
+    new_dir.close(&right);
     opened.close(&left);
     assert_eq!(left.call(&parent_attr), Err(Fault::Stale));
 }
