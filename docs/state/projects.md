@@ -5,7 +5,7 @@ kind: statechart
 status: implemented
 summary: A coordinator orders live file operations. Independent mounts exchange revisions. Both recover pending changes from private journals.
 parent: storage
-sourceRevision: "1344017011eadb543de08591655d1c60edd98934"
+sourceRevision: "f95d5f875281a106be6cd4995d6b56dd88d6b86a"
 sources:
   - crates/cli/src/project/clock.rs
   - crates/cli/src/project/link.rs
@@ -15,6 +15,9 @@ sources:
   - crates/cli/src/project/link/server.rs
   - crates/cli/src/project/link/socket.rs
   - crates/cli/src/project/link/tests.rs
+  - crates/cli/src/project/link/tests/recall.rs
+  - crates/project/src/coordinated/cache/tests.rs
+  - design/features/storage/metadata.md
   - crates/core/src/identity.rs
   - crates/core/tests/identity.rs
   - crates/journal/src/coordinator_identity.rs
@@ -24,6 +27,10 @@ sources:
   - crates/project/src/coordinated.rs
   - crates/project/src/coordinated/directory.rs
   - crates/project/src/coordinated/cache.rs
+  - crates/project/src/coordinated/cache/listing.rs
+  - crates/project/src/coordinated/cache/stream.rs
+  - crates/project/src/coordinated/metadata.rs
+  - crates/cli/src/project/link/recall.rs
   - crates/project/src/coordinated/engine.rs
   - crates/project/src/coordinated/files.rs
   - crates/project/src/coordinated/names.rs
@@ -136,9 +143,39 @@ A request already received can finish after a disconnect. Remount and inspect be
 
 The [scenarios](../../design/features/storage/coordination.md) cover admission, ordering, identity, locking and failure. The [kernel workflow](../../scripts/coordinated.sh) checks restart while publication is unavailable. See the [two-host measurements and limits](../design.md#measurements-with-two-linux-hosts) for differences from ext4, including POSIX record locks and post-append file positions. This review excludes automatic takeover and native macOS execution.
 
+### Live directory handles
+
+A new lookup checks the current [workspace view](../../crates/project/src/view.rs). The [metadata cache](../../crates/project/src/coordinated/metadata.rs) can reuse a name, its absence, or a file's size and executable bit within that view. The registry still owns live bindings and generations. A change in any part of the view invalidates the cached facts and first pages together.
+
+```mermaid card=lifecycle title="Directory window"
+stateDiagram-v2
+    [*] --> Opening
+    Opening --> Pinned: pin view without a cached page
+    Opening --> Covered: pin same view and return a warm first page
+    Opening --> Refused: invalid target or view budget exhausted
+    Pinned --> Fetching: first demand
+    Covered --> Covered: reuse rows or proven end on this handle
+    Covered --> Fetching: offset outside window or page evicted
+    Fetching --> Covered: checked rows on the pinned view
+    Fetching --> Pinned: storage failure permits later retry
+    Fetching --> Closed: malformed or lost reply fences the client
+    Pinned --> Closed: close or disconnect
+    Covered --> Closed: close or disconnect
+    Closed --> [*]
+    Refused --> [*]
+    class Opening start
+    class Pinned waiting
+    class Fetching working
+    class Covered done
+    class Refused refused
+    class Closed ended
+```
+
+An old handle can still list a name after a peer removes it. A fresh open sees the changed view. The first demand can populate the server's first page only if the handle still refers to the current snapshot. The client checks [page boundaries](../../crates/project/src/coordinated/cache/listing.rs) before treating a short reply as the end. See the [directory scenarios](../../crates/project/tests/coordinated/directory.rs) and [feature plan](../../design/features/storage/metadata.md).
+
 ### Read permission
 
-The [client](../../crates/project/src/coordinated/cache.rs) keeps one range in memory. It checks containment on the same inode and open handle. Only a Linux mount started with `--read-delegations` can reuse the range without contacting the server. The [wire checks](../../crates/cli/src/project/link/tests.rs) cover late replies, a change in length without a change in generation, and loss of the connection.
+The [client](../../crates/project/src/coordinated/cache.rs) keeps one range in memory. Adjacent reads can grow it up to the end of the last chunk needed by the caller. A seek, a generation change or a read failure resets prediction. The [stream scenarios](../../crates/project/src/coordinated/cache/tests.rs) cover changes at EOF, chunk boundaries and failures. It checks containment on the same inode and open handle. Only a Linux mount started with `--read-delegations` can reuse the range without contacting the server. The [wire checks](../../crates/cli/src/project/link/tests.rs) cover late replies, a change in length without a change in generation, and loss of the connection.
 
 ```mermaid card=lifecycle title="Read permission"
 stateDiagram-v2
@@ -149,7 +186,10 @@ stateDiagram-v2
     Checking --> Permitted: confirmed generation and grant within deadline
     Permitted --> Permitted: contained read before deadline
     Permitted --> Checking: missed range, expiry or faulty clock
-    Permitted --> Cached: surrender before another operation
+    Permitted --> Cached: surrender before another ordinary wire request
+    Permitted --> Returning: idle recall or recall during heartbeat
+    Returning --> Cached: server acknowledges surrender
+    Returning --> Fenced: lost or invalid reply
     Cached --> Empty: close the matching handle
     Permitted --> Empty: close the matching handle
     Checking --> Fenced: lost or invalid reply
@@ -160,6 +200,7 @@ stateDiagram-v2
     class Checking working
     class Cached waiting
     class Permitted done
+    class Returning working
     class Fenced uncertain
 ```
 
@@ -168,7 +209,7 @@ The client starts its deadline before sending. The server starts a longer protec
 ```mermaid card=lifecycle title="Writer admission"
 stateDiagram-v2
     [*] --> Inspect
-    Inspect --> Waiting: conflicting or disconnected grant
+    Inspect --> Waiting: request return of a conflicting grant or preserve orphan deadline
     Waiting --> Inspect: wake and check session, journal, live target and time again
     Waiting --> Failed: wait or clock failure
     Inspect --> Failed: session, journal or target invalid
@@ -183,6 +224,8 @@ stateDiagram-v2
     class Accepted done
     class Failed refused
 ```
+
+A [recall message](../../crates/cli/src/project/link/recall.rs) asks the holder to surrender permission. Only an ordered request after client surrender, or expiry, releases the writer. A notice can cross an ordinary request that has already surrendered the permission. A heartbeat alone never surrenders it. If a notice arrives during a heartbeat the client explicitly returns permission with its own request deadline. The [socket tests](../../crates/cli/src/project/link/tests/recall.rs) cover delayed and malformed replies.
 
 While a writer waits, the [coordinator](../../crates/project/src/coordinated/engine.rs) releases the operation lock and suppresses new grants. Validation continues. On a disconnect, it preserves the latest outstanding deadline across disconnected sessions before releasing any handles. Until then even a new inode binding is protected. The [ordering tests](../../crates/project/tests/coordinated/leases.rs) exercise wait and recovery paths from the [delegation plan](../../design/features/storage/delegation.md). The [two-mount test](../../scripts/coordinated.py) verifies bytes through open descriptors and after restart.
 

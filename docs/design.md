@@ -77,11 +77,11 @@ With `project attach --read-delegations` on Linux, a confirmed repeat can grant 
 
 A read begun after a successful write must see the new data or a later change, or fail. An overlapping read may finish with the earlier data. Another ordinary request surrenders permission before it goes on the wire. A heartbeat cannot renew it. A disconnect leaves the server protecting all byte changes until the last outstanding disconnected grant expires, even if a file is reopened with a different inode number. After restart the server holds its exclusive journal lock for a full protection interval before binding the socket. Both peers check the protocol before allowing operations. Upgrade both ends together and follow the [shutdown instructions](../README.md#coordinate-live-edits-on-linux) before any downgrade.
 
-Writes, appends, size changes and truncating opens or creates wait for conflicting grants. During the wait, the server releases the operation lock and temporarily issues no new grants. Other clients can still validate reads. On waking it checks the session, journal, target and grants again. This keeps the existing journal and publication order. The [feature plan](../design/features/storage/delegation.md) explains why a short protected interval avoids a callback channel or another persistent log.
+Writes, appends, size changes and truncating opens or creates can request [early return](#directory-opens-sequential-reads-and-early-recall) of conflicting grants. They still wait for surrender or expiry. During the wait, the server releases the operation lock and temporarily issues no new grants. Other clients can still validate reads. On waking it checks the session, journal, target and grants again. This keeps the existing journal and publication order. The [original plan](../design/features/storage/delegation.md) explains the protection interval. The newer protocol uses the same connection for recall and keeps the expiry fallback.
 
 #### Measurements on a source checkout
 
-Two Linux machines used an authenticated encrypted relay, a single coordinator and loopback Floci. The checkout held 14,387 regular files in 2,167 directories, totaling 182,631,278 bytes. We omitted Git metadata and three symlinks. The native ext4 and local mount runs were on the coordinator host. These numbers describe individual runs with variable relay latency.
+These measurements predate early return and sequential read-ahead. Two Linux machines used an authenticated encrypted relay, a single coordinator and loopback Floci. The checkout held 14,387 regular files in 2,167 directories, totaling 182,631,278 bytes. We omitted Git metadata and three symlinks. The native ext4 and local mount runs were on the coordinator host. These numbers describe individual runs with variable relay latency.
 
 | Operation | Native ext4 | Previous coordinator | Validation | Delegation enabled |
 | --- | ---: | ---: | ---: | ---: |
@@ -98,6 +98,54 @@ The local scan verified every directory, file path, executable bit and Git blob 
 The remote reader checked each of 24 acknowledged peer overwrites. Writer latency was 121 ms median and 174 ms maximum. Suspending the reader process across a write, shrinking and regrowing the file, renaming, replacing and reusing its name all preserved the expected bytes on open handles. A separate crash exercise paused Floci and killed the coordinator after it acknowledged a 4,000-byte overwrite. The reader reported an I/O error, the published revision still held the earlier bytes and both mounts saw the acknowledged bytes after journal recovery and reattachment. File sync then confirmed publication.
 
 In a three-mount experiment, holding the operation lock during a conflict delayed an unrelated read issued 20 ms later by a median of 142 ms. Releasing it while waiting reduced this to 0.23 ms over 12 trials. The conflicting write still took 161 ms. Run `just bench coordinated` for a separate, synthetic single-host comparison that warms a reader before each peer overwrite and checks the next read. Production S3 latency, host disk loss and arbitrary VM time jumps remain untested.
+
+### Directory opens, sequential reads and early recall
+
+The [metadata plan](../design/features/storage/metadata.md) covers the constraints and tests. These operations require coordinator protocol 3 on both ends. The journal and object formats are unchanged.
+
+**Directory opens.** A new lookup always asks the coordinator. It caches up to 256 paths, including misses, and 32 first pages keyed by directory path. A weak reference to the immutable view invalidates both tables when the index, projection base or working tree changes. Inode bindings, reference counts and generations always come from the live registry. A cache limit bounds memory and never limits directory length.
+
+The coordinator returns a warm page together with the directory handle. Cold opens avoid speculative storage scans. The first listing fills the cache only if that handle's view is still current. Each client retains at most one 256-row window per connection. Old directory handles continue to list their original snapshots. New opens observe peer changes. A short page at a window boundary establishes the end. A nonempty suffix inside a page may still have a successor. Close and connection failure discard the affected client state.
+
+**Sequential reads.** After adjacent demand, a miss can double the previous extra byte count, starting with one demand length. Expansion stops at the observed file length, the 1 MiB request bound or the last 64 KiB chunk that demand already touches. This uses bytes from a chunk that the server must verify anyway. It never shortens demand to an old file size. A seek or changed generation resets growth. The client returns a failed read directly because a smaller request would require the same storage chunks.
+
+**Early return.** When a writer encounters a live read grant, the coordinator marks it for recall. During the grant window the connection worker checks for this signal without waiting for the operation lock. It can send one advisory frame on the existing connection. The reader stops local reuse before sending an ordered return. An ordinary request crossing the notice already surrenders permission. A heartbeat crossing it needs a separate return with a fresh operation deadline. If the reader stalls, the coordinator still protects the full grant interval. Writers recheck the target, remaining grants and journal health before each admission.
+
+#### Repeated operations on Linux
+
+We compared `ebe4098` with `f95d5f8`, both using delegated reads on two independent, identically seeded project prefixes. Each held the same source tree of 14,387 regular files and 2,167 directories totaling 182,631,278 bytes. Three symlinks and Git metadata were excluded. The coordinator used local Floci. Each byte range was checked against the original file. Directory checks compared the complete set of names and the count.
+
+The first attempts suffered background filesystem traffic. We moved mounts out of the watched tree and checked idle read counters before timing. The server, client and benchmark ran on separate fixed virtual CPUs. After a warm-up, ten rounds alternated the order of native ext4 and the two mounted builds. These are medians of round medians for individual operations, or medians of the sum of the timed reads per round. Timing excludes validation of results.
+
+| Operation | Native ext4 | Previous | Current |
+| --- | ---: | ---: | ---: |
+| Open and list 68 names, 14 samples per round | 0.014 ms | 0.618 ms | 0.407 ms |
+| Relist those names on one handle, 12 samples | 0.014 ms | 0.229 ms | 0.138 ms |
+| Open and list 435 names, 14 samples | 0.109 ms | 0.888 ms | 0.758 ms |
+| Relative file stat, 24 samples | 0.0008 ms | 0.214 ms | 0.206 ms |
+| Read 512 KiB in 128 consecutive 4 KiB calls | 0.113 ms | 10.12 ms | 6.04 ms |
+| Read 48 disjoint 4 KiB ranges | 0.062 ms | 3.93 ms | 3.91 ms |
+
+A separate frame counter showed why the timings differ. Fourteen warm opens of the smaller directory needed 28 separate listing requests before and zero after. The wider directory needed 42 before and 14 after. Open, attribute and close requests still travel to the coordinator. The stat workload issued the same 24 lookups and 48 attribute requests in both versions. The sequential read used 44 read requests instead of 128 and returned exactly 524,288 file bytes on the wire. Random reads used 48 in both versions. A stream interrupted before consuming a window can transfer unused bytes.
+
+#### Whole-tree and cross-host measurements
+
+Two passes over the same tree, in opposite orders, verified the full set of names, file modes and Git blob IDs. A separate `git grep --no-index -l` with two threads over two source subtrees returned the same 40 matching paths each time. Each cell gives both elapsed times in execution order for that build. These checks include filesystem traversal and data processing.
+
+| Operation | Native ext4 | Previous | Current |
+| --- | ---: | ---: | ---: |
+| Verify tree | 1.23 / 1.31 s | 57.23 / 54.67 s | 47.77 / 49.52 s |
+| Git search | 70 / 73 ms | 18.30 / 20.68 s | 17.73 / 17.36 s |
+
+We also moved the client to a second Linux host and connected it to the same coordinator host over an authenticated relay. One run per build measured a median of 289 to 224 ms to open and list the smaller directory, and 124 to 43 ms to relist it. Sequential reads took 5.44 s before and 2.12 s after. Disjoint reads took 2.20 s and 2.19 s. Median relative stat time rose from 124 to 132 ms. Network delay varies. Fresh per-path checks still dominate many operations, especially on distant hosts.
+
+#### Writers, disconnected readers and recovery
+
+The prior build waited for a live grant to expire. In the three-mount test the median conflicting write fell from 161.1 ms to 3.5 ms across 12 samples. A separate two-host trial measured 42.5 ms median and 50.2 ms maximum over 24 overwrites. After every acknowledgment the remote reader checked all bytes. With the reader process suspended across an overwrite the writer took 122.8 ms and the resumed reader saw the new data. Longer stalls can increase write latency.
+
+Across the two hosts we checked negative lookups, growth, chmod, rename, unlink, replacement, old file and directory descriptors, fresh opens and 12 consecutive replacements with changing sizes and modes. We then paused Floci, renamed a file, made it executable, truncated it, wrote 4,476 bytes and killed the coordinator after acknowledgment. Both name probes returned I/O errors on the disconnected client. The emulator still had the previous name and contents. Recovery with the original journal restored the new name, mode, size and bytes on both hosts. Directory sync confirmed publication and an independent read verified the published bytes.
+
+Run `just test coordinated` for synthetic kernel and recovery scenarios and `just bench coordinated` for the single-host measurements. The source checkout and two-host relay were separate experiments. These Linux tests used an emulator, one surviving coordinator disk and well-behaved elapsed clocks. They do not establish behavior after disk loss, clock rollback or failure of a production object store.
 
 ### Measurements with two Linux hosts
 
