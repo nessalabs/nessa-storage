@@ -22,6 +22,8 @@ RECOVERED = b"\x00journal\xff"
 RECOVERY_BASE = b"0" * len(RECOVERED)
 REPLACEMENT = b"\xffreplacement\x00"
 RECORDS_PER_WRITER = 32
+READ_SIZE = 4096
+DELEGATED_FILE = "delegated.bin"
 
 
 @contextmanager
@@ -254,14 +256,73 @@ def report(label, operation, samples):
           flush=True)
 
 
+def warm_read(fd, expected, size=READ_SIZE, offset=0):
+    for _ in range(3):
+        assert os.pread(fd, size, offset) == expected
+
+
+def delegated_reads(alice, bob):
+    peer = bob / DELEGATED_FILE
+    with descriptor(peer, os.O_CREAT | os.O_EXCL | os.O_RDWR) as writer:
+        write_at(writer, SEED, 0)
+        with (descriptor(alice / peer.name, os.O_RDONLY) as reader,
+              descriptor(peer, os.O_WRONLY | os.O_APPEND) as appender):
+            warm_read(reader, SEED)
+            write_at(writer, EDITED, 0)
+            warm_read(reader, EDITED)
+            os.ftruncate(writer, 8)
+            warm_read(reader, EDITED[:8])
+            warm_read(reader, b"", offset=8)
+            assert os.write(appender, OVERWRITE) == len(OVERWRITE)
+            warm_read(reader, OVERWRITE, offset=8)
+            replacement = bob / "lease-replacement.bin"
+            with descriptor(replacement, os.O_CREAT | os.O_EXCL | os.O_WRONLY) as fd:
+                write_at(fd, REPLACEMENT, 0)
+                warm_read(reader, EDITED[:8] + OVERWRITE)
+                replacement.replace(peer)
+                warm_read(reader, EDITED[:8] + OVERWRITE)
+                with descriptor(alice / peer.name, os.O_RDONLY) as rebound:
+                    warm_read(rebound, REPLACEMENT)
+                    warm_read(reader, EDITED[:8] + OVERWRITE)
+                os.fsync(fd)
+
+
+def hot_read_timings(path, label, data):
+    samples = []
+    with descriptor(path, os.O_RDONLY) as fd:
+        warm_read(fd, data)
+        for _ in range(128):
+            start = time.perf_counter_ns()
+            observed = os.pread(fd, READ_SIZE, 0)
+            samples.append(time.perf_counter_ns() - start)
+            assert observed == data
+    report(label, "4 KiB repeated pread on one descriptor", samples)
+
+
+def conflict_write_timings(reader_path, writer_path, label, data):
+    samples = []
+    with (descriptor(writer_path, os.O_WRONLY) as writer,
+          descriptor(reader_path, os.O_RDONLY) as reader):
+        for sequence in range(12):
+            updated = bytes([sequence]) * READ_SIZE
+            warm_read(reader, data)
+            start = time.perf_counter_ns()
+            write_at(writer, updated, 0)
+            samples.append(time.perf_counter_ns() - start)
+            assert os.pread(reader, READ_SIZE, 0) == updated
+            data = updated
+    report(label, "4 KiB peer pwrite after repeated pread", samples)
+
+
 def timings(alice, bob, label, append_samples):
     writes, reads, syncs = [], [], []
-    with descriptor(alice / "timing.bin", os.O_CREAT | os.O_EXCL | os.O_RDWR) as writer:
-        write_at(writer, bytes(4096), 0)
+    path = alice / "timing.bin"
+    with descriptor(path, os.O_CREAT | os.O_EXCL | os.O_RDWR) as writer:
+        write_at(writer, bytes(READ_SIZE), 0)
         os.fsync(writer)
-        with descriptor(bob / "timing.bin", os.O_RDONLY) as peer:
+        with descriptor(bob / path.name, os.O_RDONLY) as peer:
             for sequence in range(1, 33):
-                data = bytes([sequence]) * 4096
+                data = bytes([sequence]) * READ_SIZE
                 start = time.perf_counter_ns()
                 write_at(writer, data, 0)
                 writes.append(time.perf_counter_ns() - start)
@@ -276,6 +337,11 @@ def timings(alice, bob, label, append_samples):
     report(label, "4 KiB peer pread after write", reads)
     report(label, "4 KiB fsync after write", syncs)
     report(label, "32-byte concurrent O_APPEND write", append_samples)
+    if alice != bob:
+        hot_read_timings(bob / path.name, f"{label} (validating)", data)
+        label = f"{label} (delegated)"
+    hot_read_timings(path, label, data)
+    conflict_write_timings(path, bob / path.name, label, data)
 
 
 def exercise(alice, bob, label=None, project=None):
@@ -327,6 +393,37 @@ def verify_restart(alice, bob, binary, uri, first_revision):
     assert revisions == sorted(set(revisions), reverse=True) and revisions[0] > int(first_revision)
 
 
+def disconnect_delegation(alice, coordinator):
+    disconnected = {errno.EIO, errno.ENOTCONN}
+    reader = os.open(alice / DELEGATED_FILE, os.O_RDONLY)
+    try:
+        warm_read(reader, REPLACEMENT)
+        os.kill(coordinator, signal.SIGKILL)
+        while True:
+            try:
+                assert os.pread(reader, READ_SIZE, 0) == REPLACEMENT
+            except OSError as error:
+                if error.errno not in disconnected:
+                    raise
+                break
+            time.sleep(0.01)
+        expect_error(disconnected, os.pread, reader, READ_SIZE, 0)
+    finally:
+        try:
+            os.close(reader)
+        except OSError as error:
+            if error.errno not in disconnected:
+                raise
+
+
+def verify_delegation_restart(alice, bob):
+    with descriptor(bob / DELEGATED_FILE, os.O_RDWR) as writer:
+        assert os.pread(writer, READ_SIZE, 0) == REPLACEMENT
+        write_at(writer, OVERWRITE, 0)
+    with descriptor(alice / DELEGATED_FILE, os.O_RDONLY) as reader:
+        warm_read(reader, OVERWRITE + REPLACEMENT[len(OVERWRITE):])
+
+
 if __name__ == "__main__":
     phase, *args = sys.argv[1:]
     if phase == "init":
@@ -351,5 +448,11 @@ if __name__ == "__main__":
                 expect_error({errno.EIO, errno.ENOTCONN}, (bob / "offsets.bin").read_bytes)
             case "verify":
                 verify_restart(alice, bob, *args[2:])
+            case "delegated-reads":
+                delegated_reads(alice, bob)
+            case "disconnect-delegation":
+                disconnect_delegation(alice, int(args[2]))
+            case "verify-delegation-restart":
+                verify_delegation_restart(alice, bob)
             case _:
                 raise ValueError(f"Unknown phase {phase!r}")

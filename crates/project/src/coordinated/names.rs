@@ -40,7 +40,7 @@ impl State {
         check_access(access)?;
         let (parent, name) = target;
         let view = workspace.view();
-        let path = child(self.directory_path(&view, parent)?, name)?;
+        let path = self.create_path(&view, parent, name)?;
         let before = view.get(&path)?;
         if before.is_some() && exclusive {
             return Err(Fault::Exists);
@@ -68,6 +68,15 @@ impl State {
             );
         }
         self.open_file(session, ino, access, &entry)
+    }
+
+    pub(super) fn create_path(
+        &self,
+        view: &ProjectView,
+        parent: u64,
+        name: &str,
+    ) -> Result<String, Fault> {
+        child(self.directory_path(view, parent)?, name)
     }
 
     pub(super) fn mkdir(

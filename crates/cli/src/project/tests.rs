@@ -1,5 +1,6 @@
 use std::{cell::RefCell, collections::BTreeMap, sync::Mutex};
 
+use nessa_storage_project::coordinated::{Fault, SERVER_WINDOW};
 use nessa_storage_project::{
     CHUNK_BYTES, IndexPublish, Pending, ProjectIndex, ProjectRoot, Publish, Snapshot, Span, Tree,
     chunks_blob, digest,
@@ -44,7 +45,8 @@ enum Request {
     OpenCoordinatorJournal(ObjectLocation, PathBuf, PathBuf),
     Claim(Option<[u8; 32]>),
     Serve(PathBuf),
-    Attach(PathBuf, PathBuf),
+    Attach(PathBuf, PathBuf, bool),
+    Wait(Duration),
     Latest,
     Revision(u64),
     OpenIndex(Option<u64>),
@@ -226,6 +228,31 @@ impl Journal for TestJournal {
     }
 }
 
+struct FakeClock {
+    store: Arc<ProjectStore>,
+    elapsed: Mutex<Duration>,
+    refuse_wait: bool,
+}
+
+impl LeaseClock for FakeClock {
+    fn now(&self) -> Result<Duration, Fault> {
+        Ok(*self.elapsed.lock().unwrap())
+    }
+
+    fn wait(&self, delay: Duration) -> Result<(), Fault> {
+        self.store
+            .requests
+            .lock()
+            .unwrap()
+            .push(Request::Wait(delay));
+        if self.refuse_wait {
+            return Err(Fault::Io);
+        }
+        *self.elapsed.lock().unwrap() += delay;
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 struct Fixture {
     store: Arc<ProjectStore>,
@@ -235,6 +262,7 @@ struct Fixture {
     refuse_journal: bool,
     refuse_recovery: bool,
     refuse_bind: bool,
+    refuse_wait: bool,
     paged: bool,
 }
 
@@ -328,12 +356,30 @@ impl Effects for Fixture {
         }))
     }
 
-    fn attach(&self, socket: &Path, mountpoint: &Path) -> io::Result<()> {
-        self.store
-            .requests
-            .lock()
-            .unwrap()
-            .push(Request::Attach(socket.into(), mountpoint.into()));
+    fn server_clock(&self) -> Arc<dyn LeaseClock> {
+        Arc::new(FakeClock {
+            store: Arc::clone(&self.store),
+            elapsed: Mutex::default(),
+            refuse_wait: self.refuse_wait,
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn client_clock(&self) -> Arc<dyn LeaseClock> {
+        self.server_clock()
+    }
+
+    fn attach(
+        &self,
+        socket: &Path,
+        mountpoint: &Path,
+        clock: Option<Arc<dyn LeaseClock>>,
+    ) -> io::Result<()> {
+        self.store.requests.lock().unwrap().push(Request::Attach(
+            socket.into(),
+            mountpoint.into(),
+            clock.is_some(),
+        ));
         Ok(())
     }
 }
@@ -803,7 +849,7 @@ fn project_mount_stops_after_a_journal_failure() {
 }
 
 #[test]
-fn project_serve_recovers_and_binds_before_claiming_with_the_journal_owner_id() {
+fn project_serve_recovers_waits_and_binds_before_claiming_with_the_journal_owner_id() {
     assert!(parse(&["serve", URI, SOCKET, "--agent", "alice"]).is_err());
     assert!(parse(&["serve", URI, SOCKET, "--journal", JOURNAL]).is_err());
 
@@ -816,6 +862,7 @@ fn project_serve_recovers_and_binds_before_claiming_with_the_journal_owner_id() 
         [
             Request::OpenCoordinatorJournal(URI.parse().unwrap(), JOURNAL.into(), SOCKET.into()),
             Request::Latest,
+            Request::Wait(SERVER_WINDOW),
             Request::Bind(SOCKET.into()),
             Request::Claim(Some(OWNER_ID)),
             Request::Serve(SOCKET.into()),
@@ -861,7 +908,27 @@ fn project_serve_stops_before_claim_on_bind_failure() {
         [
             Request::OpenCoordinatorJournal(URI.parse().unwrap(), JOURNAL.into(), SOCKET.into()),
             Request::Latest,
+            Request::Wait(SERVER_WINDOW),
             Request::Bind(SOCKET.into()),
+        ],
+    );
+}
+
+#[test]
+fn project_serve_stops_before_binding_or_claiming_when_startup_grace_fails() {
+    let fixture = Fixture {
+        refuse_wait: true,
+        ..Fixture::default()
+    };
+    let (result, stdout) = fixture.run(SERVE_ARGS);
+    assert_eq!(result.unwrap_err().kind(), ErrorKind::Other);
+    assert!(stdout.is_empty());
+    assert_eq!(
+        *fixture.store.requests.lock().unwrap(),
+        [
+            Request::OpenCoordinatorJournal(URI.parse().unwrap(), JOURNAL.into(), SOCKET.into()),
+            Request::Latest,
+            Request::Wait(SERVER_WINDOW),
         ],
     );
 }
@@ -883,6 +950,7 @@ fn project_serve_drops_bound_listener_on_claim_failure() {
         [
             Request::OpenCoordinatorJournal(URI.parse().unwrap(), JOURNAL.into(), SOCKET.into()),
             Request::Latest,
+            Request::Wait(SERVER_WINDOW),
             Request::Bind(SOCKET.into()),
             Request::Claim(Some(OWNER_ID)),
             Request::DropListener(SOCKET.into()),
@@ -917,8 +985,27 @@ fn project_attach_uses_only_socket_and_mountpoint() {
     assert!(stdout.is_empty());
     assert_eq!(
         *fixture.store.requests.lock().unwrap(),
-        [Request::Attach(SOCKET.into(), "/mount".into())],
+        [Request::Attach(SOCKET.into(), "/mount".into(), false)],
     );
     assert!(fixture.store_locations.borrow().is_empty());
     assert!(fixture.journal_attempts.borrow().is_empty());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn project_attach_injects_the_client_clock_when_read_delegations_are_enabled() {
+    let fixture = Fixture::default();
+    let (result, stdout) = fixture.run(&["attach", SOCKET, "/mount", "--read-delegations"]);
+    result.unwrap();
+    assert!(stdout.is_empty());
+    assert_eq!(
+        *fixture.store.requests.lock().unwrap(),
+        [Request::Attach(SOCKET.into(), "/mount".into(), true)],
+    );
+}
+
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn project_attach_rejects_read_delegations_on_other_platforms() {
+    assert!(parse(&["attach", SOCKET, "/mount", "--read-delegations"]).is_err());
 }

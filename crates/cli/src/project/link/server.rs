@@ -19,7 +19,7 @@ use signal_hook::{
 };
 
 use super::{
-    FRAME_TIMEOUT, IDLE_TIMEOUT, codec, frame,
+    FRAME_TIMEOUT, IDLE_TIMEOUT, PROTOCOL_VERSION, codec, frame, require_protocol,
     socket::{BoundSocket, check_peer},
 };
 
@@ -170,6 +170,13 @@ pub(super) fn serve_peer(
     stopped: &AtomicBool,
     idle_timeout: Duration,
 ) -> io::Result<()> {
+    let hello = frame::read_incoming(stream, idle_timeout, FRAME_TIMEOUT)?;
+    if stopped.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    require_protocol(&hello)?;
+    frame::write_frame(stream, PROTOCOL_VERSION, Instant::now() + FRAME_TIMEOUT)?;
+
     let mut expected = 1_u64;
     loop {
         let body = frame::read_incoming(stream, idle_timeout, FRAME_TIMEOUT)?;

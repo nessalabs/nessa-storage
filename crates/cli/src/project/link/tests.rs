@@ -8,7 +8,7 @@ use std::{
 
 use nessa_storage_project::{
     Journal, Pending, Publish, Snapshot, Span, Store, Workspace,
-    coordinated::{Access, Coordinator, Lock, MAX_IO, ROOT},
+    coordinated::{Access, CLIENT_WINDOW, Coordinator, Lock, MAX_IO, ROOT},
 };
 
 use super::{codec::MAX_FRAME, server::serve_peer, *};
@@ -102,10 +102,12 @@ fn spec_coord_005_roundtrip() {
                     handle: 3,
                     offset: 4,
                     size,
+                    known: None,
+                    delegate: false,
                 } => {
                     let bytes: Vec<u8> = data.lock().unwrap().take().unwrap();
                     assert_eq!(*size as usize, bytes.len());
-                    Ok(Response::Data(bytes))
+                    Ok(read_data(1, 4 + MAX_IO as u64, bytes))
                 }
                 Request::Stat => Err(Fault::Denied),
                 _ => panic!("unexpected request: {request:?}"),
@@ -114,7 +116,7 @@ fn spec_coord_005_roundtrip() {
                 serve_peer(&stream, &peer, &AtomicBool::new(false), TEST_TIMEOUT).unwrap_err();
             assert_eq!(error.kind(), ErrorKind::UnexpectedEof);
         });
-        let remote = Remote::connect(&path).unwrap();
+        let remote = Remote::connect(&path, None).unwrap();
         assert_eq!(remote.call(&Request::Stat), Err(Fault::Denied));
         let data = (0..=255).cycle().take(MAX_IO).collect::<Vec<_>>();
         assert_eq!(
@@ -127,8 +129,10 @@ fn spec_coord_005_roundtrip() {
                 handle: 3,
                 offset: 4,
                 size: MAX_IO as u32,
+                known: None,
+                delegate: false,
             }),
-            Ok(Response::Data(data))
+            Ok(read_data(1, 4 + MAX_IO as u64, data))
         );
         drop(remote);
         server.join().unwrap();
@@ -156,7 +160,8 @@ fn spec_coord_005_malformed() {
     ];
     for reply in replies {
         let (client, mut server) = UnixStream::pair().unwrap();
-        let remote = Remote::from_stream(client, NO_HEARTBEAT, TEST_TIMEOUT, TEST_TIMEOUT).unwrap();
+        let remote =
+            Remote::from_stream(client, NO_HEARTBEAT, TEST_TIMEOUT, TEST_TIMEOUT, None).unwrap();
         thread::scope(|scope| {
             let server = scope.spawn(move || {
                 receive_stat(&server);
@@ -170,19 +175,22 @@ fn spec_coord_005_malformed() {
     }
 
     let (client, server) = UnixStream::pair().unwrap();
-    frame::write_frame(
-        &client,
-        &codec::encode_request(2, &Request::Stat).unwrap(),
-        test_deadline(),
-    )
-    .unwrap();
-    let peer = Peer(|_: &Request| panic!("invalid sequence reached application"));
-    assert_eq!(
-        serve_peer(&server, &peer, &AtomicBool::new(false), TEST_TIMEOUT)
-            .unwrap_err()
-            .kind(),
-        ErrorKind::InvalidData,
-    );
+    thread::scope(|scope| {
+        let worker = scope.spawn(|| {
+            let peer = Peer(|_: &Request| panic!("invalid sequence reached application"));
+            serve_peer(&server, &peer, &AtomicBool::new(false), TEST_TIMEOUT)
+                .unwrap_err()
+                .kind()
+        });
+        handshake(&client, test_deadline()).unwrap();
+        frame::write_frame(
+            &client,
+            &codec::encode_request(2, &Request::Stat).unwrap(),
+            test_deadline(),
+        )
+        .unwrap();
+        assert_eq!(worker.join().unwrap(), ErrorKind::InvalidData);
+    });
 
     let (client, mut server) = UnixStream::pair().unwrap();
     thread::scope(|scope| {
@@ -215,12 +223,7 @@ fn spec_coord_005_lost() {
     thread::scope(|scope| {
         let worker = scope.spawn(|| {
             let (server, _) = bound.listener.accept().unwrap();
-            assert!(
-                frame::read_frame(&server, test_deadline())
-                    .unwrap()
-                    .is_empty()
-            );
-            frame::write_frame(&server, &[], test_deadline()).unwrap();
+            reply_to_handshake(&server);
             let body = frame::read_frame(&server, test_deadline()).unwrap();
             let (sequence, request) = codec::decode_request(&body).unwrap();
             assert_eq!(sequence, 1);
@@ -232,7 +235,7 @@ fn spec_coord_005_lost() {
             server.shutdown(Shutdown::Write).unwrap();
             assert_closed(&server);
         });
-        let remote = Remote::connect(&path).unwrap();
+        let remote = Remote::connect(&path, None).unwrap();
         assert_eq!(
             remote.call(&write_request(data.clone())),
             Err(Fault::Disconnected)
@@ -268,13 +271,15 @@ fn malformed_stat_releases_a_remote_lock_before_mount_teardown() {
         "test".into(),
     )
     .unwrap();
-    let coordinator = Arc::new(Coordinator::new(workspace));
+    let coordinator =
+        Arc::new(Coordinator::new(workspace, Arc::new(FakeClock::default())).unwrap());
     let contender = coordinator.connect().unwrap();
 
     thread::scope(|scope| {
         let worker = scope.spawn(|| {
             let (stream, _) = bound.listener.accept().unwrap();
             let session = coordinator.connect().unwrap();
+            reply_to_handshake(&stream);
             loop {
                 let body = frame::read_frame(&stream, test_deadline()).unwrap();
                 if body.is_empty() {
@@ -301,7 +306,7 @@ fn malformed_stat_releases_a_remote_lock_before_mount_teardown() {
                 frame::write_frame(&stream, &reply, test_deadline()).unwrap();
             }
         });
-        let remote = Remote::connect(&path).unwrap();
+        let remote = Remote::connect(&path, None).unwrap();
         let Ok(Response::Opened { attr, handle }) = remote.call(&Request::Create {
             parent: ROOT,
             name: "locked".into(),
@@ -382,7 +387,6 @@ fn idle_heartbeats_retain_a_session_and_fence_a_partition() {
     let (client, server) = UnixStream::pair().unwrap();
     let interval = Duration::from_millis(20);
     let idle = Duration::from_millis(500);
-    let remote = Remote::from_stream(client, interval, TEST_TIMEOUT, TEST_TIMEOUT).unwrap();
     thread::scope(|scope| {
         let worker = scope.spawn(|| {
             let peer = Peer(|request: &Request| {
@@ -399,6 +403,9 @@ fn idle_heartbeats_retain_a_session_and_fence_a_partition() {
                 ErrorKind::UnexpectedEof,
             );
         });
+        handshake(&client, test_deadline()).unwrap();
+        let remote =
+            Remote::from_stream(client, interval, TEST_TIMEOUT, TEST_TIMEOUT, None).unwrap();
         thread::sleep(2 * idle);
         assert_eq!(
             remote.call(&Request::Stat),
@@ -412,8 +419,14 @@ fn idle_heartbeats_retain_a_session_and_fence_a_partition() {
     });
 
     let (client, server) = UnixStream::pair().unwrap();
-    let remote =
-        Remote::from_stream(client, interval, Duration::from_millis(100), TEST_TIMEOUT).unwrap();
+    let remote = Remote::from_stream(
+        client,
+        interval,
+        Duration::from_millis(100),
+        TEST_TIMEOUT,
+        None,
+    )
+    .unwrap();
     assert!(
         frame::read_frame(&server, test_deadline())
             .unwrap()
@@ -484,6 +497,14 @@ fn packet(body: &[u8]) -> Vec<u8> {
     [length.to_be_bytes().as_slice(), body].concat()
 }
 
+fn reply_to_handshake(stream: &UnixStream) {
+    assert_eq!(
+        frame::read_frame(stream, test_deadline()).unwrap(),
+        PROTOCOL_VERSION
+    );
+    frame::write_frame(stream, PROTOCOL_VERSION, test_deadline()).unwrap();
+}
+
 fn receive_stat(stream: &UnixStream) {
     let body = frame::read_frame(stream, test_deadline()).unwrap();
     assert_eq!(codec::decode_request(&body).unwrap(), (1, Request::Stat));
@@ -492,4 +513,420 @@ fn receive_stat(stream: &UnixStream) {
 fn assert_closed(mut stream: &UnixStream) {
     stream.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
     assert_eq!(stream.read(&mut [0]).unwrap(), 0);
+}
+
+struct FakeClock(Mutex<Option<Duration>>);
+
+impl Default for FakeClock {
+    fn default() -> Self {
+        Self(Mutex::new(Some(Duration::ZERO)))
+    }
+}
+
+impl FakeClock {
+    fn set(&self, time: Option<Duration>) {
+        *self.0.lock().unwrap() = time;
+    }
+}
+
+impl LeaseClock for FakeClock {
+    fn now(&self) -> Result<Duration, Fault> {
+        self.0.lock().unwrap().ok_or(Fault::Io)
+    }
+
+    fn wait(&self, delay: Duration) -> Result<(), Fault> {
+        let mut time = self.0.lock().unwrap();
+        *time = Some(time.unwrap_or_default() + delay);
+        Ok(())
+    }
+}
+
+fn read_request(offset: u64, size: u32) -> Request {
+    Request::Read {
+        ino: 2,
+        handle: 3,
+        offset,
+        size,
+        known: None,
+        delegate: false,
+    }
+}
+
+fn read_data(generation: u64, file_size: u64, bytes: impl Into<Vec<u8>>) -> Response {
+    Response::Data {
+        generation,
+        file_size,
+        bytes: Some(bytes.into()),
+        delegated: false,
+    }
+}
+
+fn read_match(generation: u64, file_size: u64, delegated: bool) -> Response {
+    Response::Data {
+        generation,
+        file_size,
+        bytes: None,
+        delegated,
+    }
+}
+
+fn expect_read(
+    stream: &UnixStream,
+    sequence: u64,
+    expected: &Request,
+    generation: Option<u64>,
+    delegation: bool,
+) {
+    let body = loop {
+        let body = frame::read_frame(stream, test_deadline()).unwrap();
+        if !body.is_empty() {
+            break body;
+        }
+        frame::write_frame(stream, &[], test_deadline()).unwrap();
+    };
+    let mut wire_request = expected.clone();
+    let Request::Read {
+        known, delegate, ..
+    } = &mut wire_request
+    else {
+        panic!("test expected a read");
+    };
+    *known = generation;
+    *delegate = delegation;
+    assert_eq!(
+        codec::decode_request(&body).unwrap(),
+        (sequence, wire_request)
+    );
+}
+
+fn send_result(stream: &UnixStream, sequence: u64, response: Result<Response, Fault>) {
+    let body = codec::encode_response(sequence, &response).unwrap();
+    frame::write_frame(stream, &body, test_deadline()).unwrap();
+}
+
+fn send_read(stream: &UnixStream, sequence: u64, response: Response) {
+    send_result(stream, sequence, Ok(response));
+}
+
+fn seed_grant(stream: &UnixStream, read: &Request) {
+    expect_read(stream, 1, read, None, false);
+    send_read(stream, 1, read_data(1, 7, b"abc"));
+    expect_read(stream, 2, read, Some(1), true);
+    send_read(stream, 2, read_match(1, 7, true));
+}
+
+fn assert_seeded(remote: &Remote, read: &Request) {
+    assert_eq!(remote.call(read), Ok(read_data(1, 7, b"abc")));
+    assert_eq!(remote.call(read), Ok(read_data(1, 7, b"abc")));
+}
+
+#[test]
+fn spec_lease_003_range() {
+    let read = read_request(4, 8);
+    let misses = [
+        read_request(3, 2),
+        read_request(10, 3),
+        read_request(u64::MAX, 1),
+        Request::Read {
+            ino: 5,
+            handle: 3,
+            offset: 4,
+            size: 8,
+            known: None,
+            delegate: false,
+        },
+        Request::Read {
+            ino: 2,
+            handle: 6,
+            offset: 4,
+            size: 8,
+            known: None,
+            delegate: false,
+        },
+    ];
+    for miss in misses {
+        let (client, server) = UnixStream::pair().unwrap();
+        let clock = Arc::new(FakeClock::default());
+        let remote = Remote::from_stream(
+            client,
+            NO_HEARTBEAT,
+            TEST_TIMEOUT,
+            TEST_TIMEOUT,
+            Some(clock),
+        )
+        .unwrap();
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                seed_grant(&server, &read);
+                expect_read(&server, 3, &miss, None, false);
+                send_read(&server, 3, read_data(2, 0, b""));
+            });
+            assert_seeded(&remote, &read);
+            assert_eq!(remote.call(&read_request(5, 4)), Ok(read_data(1, 7, b"bc")));
+            assert_eq!(remote.call(&read_request(8, 4)), Ok(read_data(1, 7, b"")));
+            assert_eq!(remote.call(&miss), Ok(read_data(2, 0, b"")));
+        });
+    }
+}
+
+#[test]
+fn spec_lease_003_expiry() {
+    let (client, server) = UnixStream::pair().unwrap();
+    let clock = Arc::new(FakeClock::default());
+    let remote = Remote::from_stream(
+        client,
+        NO_HEARTBEAT,
+        TEST_TIMEOUT,
+        TEST_TIMEOUT,
+        Some(clock.clone()),
+    )
+    .unwrap();
+    let read = read_request(4, 8);
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            seed_grant(&server, &read);
+            expect_read(&server, 3, &read, Some(1), true);
+            send_read(&server, 3, read_data(2, 7, b"def"));
+        });
+        assert_seeded(&remote, &read);
+        clock.set(Some(CLIENT_WINDOW - Duration::from_millis(1)));
+        assert_eq!(remote.call(&read), Ok(read_data(1, 7, b"abc")));
+        clock.set(Some(CLIENT_WINDOW));
+        assert_eq!(remote.call(&read), Ok(read_data(2, 7, b"def")));
+    });
+}
+
+#[test]
+fn spec_lease_003_delayed() {
+    let (client, server) = UnixStream::pair().unwrap();
+    let clock = Arc::new(FakeClock::default());
+    let remote = Remote::from_stream(
+        client,
+        NO_HEARTBEAT,
+        TEST_TIMEOUT,
+        TEST_TIMEOUT,
+        Some(clock.clone()),
+    )
+    .unwrap();
+    let read = read_request(4, 8);
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            expect_read(&server, 1, &read, None, false);
+            send_read(&server, 1, read_data(1, 7, b"abc"));
+            expect_read(&server, 2, &read, Some(1), true);
+            clock.set(Some(CLIENT_WINDOW + Duration::from_millis(1)));
+            send_read(&server, 2, read_match(1, 7, true));
+            expect_read(&server, 3, &read, Some(1), true);
+            send_read(&server, 3, read_data(2, 7, b"def"));
+        });
+        assert_seeded(&remote, &read);
+        assert_eq!(remote.call(&read), Ok(read_data(2, 7, b"def")));
+    });
+}
+
+#[test]
+fn spec_lease_003_clock() {
+    let started = Duration::from_millis(5);
+    for invalid in [None, Some(started - Duration::from_millis(1))] {
+        let (client, server) = UnixStream::pair().unwrap();
+        let clock = Arc::new(FakeClock::default());
+        clock.set(Some(started));
+        let remote = Remote::from_stream(
+            client,
+            NO_HEARTBEAT,
+            TEST_TIMEOUT,
+            TEST_TIMEOUT,
+            Some(clock.clone()),
+        )
+        .unwrap();
+        let read = read_request(4, 8);
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                seed_grant(&server, &read);
+                expect_read(&server, 3, &read, Some(1), false);
+                send_read(&server, 3, read_data(2, 7, b"def"));
+                expect_read(&server, 4, &read, Some(2), false);
+                send_read(&server, 4, read_match(2, 7, false));
+            });
+            assert_seeded(&remote, &read);
+            clock.set(invalid);
+            assert_eq!(remote.call(&read), Ok(read_data(2, 7, b"def")));
+            clock.set(Some(started));
+            assert_eq!(remote.call(&read), Ok(read_data(2, 7, b"def")));
+        });
+    }
+}
+
+#[test]
+fn spec_lease_003_fence() {
+    let (client, server) = UnixStream::pair().unwrap();
+    let clock = Arc::new(FakeClock::default());
+    let remote = Remote::from_stream(
+        client,
+        Duration::from_millis(20),
+        Duration::from_millis(100),
+        TEST_TIMEOUT,
+        Some(clock),
+    )
+    .unwrap();
+    let read = read_request(4, 8);
+    thread::scope(|scope| {
+        let peer = scope.spawn(|| {
+            seed_grant(&server, &read);
+            assert!(
+                frame::read_frame(&server, test_deadline())
+                    .unwrap()
+                    .is_empty()
+            );
+            server.shutdown(Shutdown::Write).unwrap();
+            assert_closed(&server);
+        });
+        assert_seeded(&remote, &read);
+        peer.join().unwrap();
+        assert_eq!(remote.call(&read), Err(Fault::Disconnected));
+    });
+}
+
+#[test]
+fn spec_lease_004_lost() {
+    let (client, server) = UnixStream::pair().unwrap();
+    let remote =
+        Remote::from_stream(client, NO_HEARTBEAT, TEST_TIMEOUT, TEST_TIMEOUT, None).unwrap();
+    let read = read_request(4, 8);
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            expect_read(&server, 1, &read, None, false);
+            send_read(&server, 1, read_data(1, 7, b"abc"));
+            expect_read(&server, 2, &read, Some(1), false);
+            send_read(&server, 2, read_match(1, 7, false));
+            expect_read(&server, 3, &read, Some(1), false);
+            server.shutdown(Shutdown::Write).unwrap();
+            assert_closed(&server);
+        });
+        assert_eq!(remote.call(&read), Ok(read_data(1, 7, b"abc")));
+        assert_eq!(remote.call(&read), Ok(read_data(1, 7, b"abc")));
+        assert_eq!(remote.call(&read), Err(Fault::Disconnected));
+        assert_eq!(remote.call(&read), Err(Fault::Disconnected));
+    });
+}
+
+#[test]
+fn ordinary_requests_surrender_read_permission_and_close_discards_bytes() {
+    let (client, server) = UnixStream::pair().unwrap();
+    let remote = Remote::from_stream(
+        client,
+        NO_HEARTBEAT,
+        TEST_TIMEOUT,
+        TEST_TIMEOUT,
+        Some(Arc::new(FakeClock::default())),
+    )
+    .unwrap();
+    let read = read_request(4, 8);
+    let close = Request::Close { ino: 2, handle: 3 };
+    let stat = Response::Stat {
+        entries: 0,
+        capacity: 1,
+    };
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            seed_grant(&server, &read);
+            let body = frame::read_frame(&server, test_deadline()).unwrap();
+            assert_eq!(codec::decode_request(&body).unwrap(), (3, Request::Stat));
+            send_result(&server, 3, Ok(stat.clone()));
+            expect_read(&server, 4, &read, Some(1), true);
+            send_read(&server, 4, read_match(1, 7, true));
+            let body = frame::read_frame(&server, test_deadline()).unwrap();
+            assert_eq!(codec::decode_request(&body).unwrap(), (5, close.clone()));
+            send_result(&server, 5, Ok(Response::Done));
+            expect_read(&server, 6, &read, None, false);
+            send_result(&server, 6, Err(Fault::BadHandle));
+        });
+        assert_seeded(&remote, &read);
+        assert_eq!(remote.call(&Request::Stat), Ok(stat.clone()));
+        assert_eq!(remote.call(&read), Ok(read_data(1, 7, b"abc")));
+        assert_eq!(remote.call(&close), Ok(Response::Done));
+        assert_eq!(remote.call(&read), Err(Fault::BadHandle));
+    });
+}
+
+#[test]
+fn mixed_protocols_refuse_attach_and_never_admit_requests() {
+    for incompatible in [b"".as_slice(), b"other-protocol".as_slice()] {
+        let fixture = Fixture::private();
+        let path = fixture.0.join("rpc");
+        let bound = BoundSocket::bind(&path).unwrap();
+        bound.listener.set_nonblocking(false).unwrap();
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                let (stream, _) = bound.listener.accept().unwrap();
+                assert_eq!(
+                    frame::read_frame(&stream, test_deadline()).unwrap(),
+                    PROTOCOL_VERSION
+                );
+                frame::write_frame(&stream, incompatible, test_deadline()).unwrap();
+                assert_closed(&stream);
+            });
+            assert!(matches!(
+                Remote::connect(&path, None),
+                Err(error) if error.kind() == ErrorKind::InvalidData
+            ));
+        });
+
+        let (client, server) = UnixStream::pair().unwrap();
+        frame::write_frame(&client, incompatible, test_deadline()).unwrap();
+        let requests = [
+            write_request(b"must not reach the application".to_vec()),
+            Request::Lock {
+                ino: 2,
+                handle: 3,
+                lock: Lock::Exclusive,
+            },
+        ];
+        for (index, request) in requests.iter().enumerate() {
+            let body = codec::encode_request(index as u64 + 1, request).unwrap();
+            frame::write_frame(&client, &body, test_deadline()).unwrap();
+        }
+        let peer = Peer(|request: &Request| {
+            panic!("unnegotiated request reached application: {request:?}")
+        });
+        assert_eq!(
+            serve_peer(&server, &peer, &AtomicBool::new(false), TEST_TIMEOUT)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidData,
+        );
+        drop(server);
+        assert!(matches!(
+            frame::read_frame(&client, test_deadline())
+                .unwrap_err()
+                .kind(),
+            ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset
+        ));
+    }
+}
+
+#[test]
+fn inconsistent_conditional_file_size_fences_connection() {
+    let (client, server) = UnixStream::pair().unwrap();
+    let remote = Remote::from_stream(
+        client,
+        NO_HEARTBEAT,
+        TEST_TIMEOUT,
+        TEST_TIMEOUT,
+        Some(Arc::new(FakeClock::default())),
+    )
+    .unwrap();
+    let read = read_request(4, 8);
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            expect_read(&server, 1, &read, None, false);
+            send_read(&server, 1, read_data(1, 7, b"abc"));
+            expect_read(&server, 2, &read, Some(1), true);
+            send_read(&server, 2, read_match(1, 8, true));
+            assert_closed(&server);
+        });
+        assert_eq!(remote.call(&read), Ok(read_data(1, 7, b"abc")));
+        assert_eq!(remote.call(&read), Err(Fault::Disconnected));
+        assert_eq!(remote.call(&read), Err(Fault::Disconnected));
+    });
 }

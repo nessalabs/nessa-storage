@@ -1,3 +1,5 @@
+use nessa_storage_core::project::MAX_FILE_BYTES;
+
 use super::*;
 
 const ID: u64 = 0x0123_4567_89ab_cdef;
@@ -55,6 +57,8 @@ fn request_operations_roundtrip_exactly() {
             handle: 5,
             offset: u64::MAX - 1,
             size: 50,
+            known: None,
+            delegate: false,
         },
         Write {
             ino: 3,
@@ -136,8 +140,18 @@ fn responses_and_faults_roundtrip_exactly() {
             attr: FILE,
             handle: 5,
         }),
-        Ok(Data(vec![0, 255, 42])),
-        Ok(Data(Vec::new())),
+        Ok(Data {
+            generation: 6,
+            file_size: 3,
+            bytes: Some(vec![0, 255, 42]),
+            delegated: false,
+        }),
+        Ok(Data {
+            generation: 6,
+            file_size: 0,
+            bytes: Some(Vec::new()),
+            delegated: false,
+        }),
         Ok(Written(11)),
         Ok(Rows(vec![Row {
             ino: 2,
@@ -195,6 +209,32 @@ fn enforces_frame_and_field_bounds() {
     }
     assert!(encode_request(ID, &request).is_err());
 
+    let response = Ok(Response::Data {
+        generation: 6,
+        file_size: MAX_IO as u64,
+        bytes: Some(vec![42; MAX_IO]),
+        delegated: false,
+    });
+    let mut encoded = encode_response(ID, &response).unwrap();
+    assert_eq!(encoded.len(), MAX_DATA_FRAME);
+    assert_eq!(decode_response(&encoded).unwrap(), (ID, response));
+    let length = HEADER_BYTES + 2 * ID_BYTES + 2;
+    encoded[length..length + LENGTH_BYTES].copy_from_slice(&((MAX_IO + 1) as u32).to_be_bytes());
+    encoded.push(0);
+    assert!(decode_response(&encoded).is_err());
+    assert!(
+        encode_response(
+            ID,
+            &Ok(Response::Data {
+                generation: 6,
+                file_size: MAX_IO as u64 + 1,
+                bytes: Some(vec![42; MAX_IO + 1]),
+                delegated: false,
+            })
+        )
+        .is_err()
+    );
+
     let row = Row {
         ino: 3,
         name: "a".repeat(MAX_FILENAME_BYTES),
@@ -210,11 +250,7 @@ fn enforces_frame_and_field_bounds() {
     assert!(decode_request(&oversized).is_err());
     assert!(decode_response(&oversized).is_err());
 
-    for response in [
-        Ok(Response::Data(Vec::new())),
-        Ok(Response::Rows(Vec::new())),
-        Ok(Response::Written(0)),
-    ] {
+    for response in [Ok(Response::Rows(Vec::new())), Ok(Response::Written(0))] {
         let mut encoded = encode_response(ID, &response).unwrap();
         encoded[HEADER_BYTES..].copy_from_slice(&u32::MAX.to_be_bytes());
         assert!(decode_response(&encoded).is_err());
@@ -338,9 +374,21 @@ fn validates_reply_against_request() {
         handle: 5,
         offset: 0,
         size: 2,
+        known: None,
+        delegate: false,
     };
-    assert!(read.accepts(&Data(vec![7])));
-    assert!(!read.accepts(&Data(vec![7; 3])));
+    assert!(read.accepts(&Data {
+        generation: 6,
+        file_size: 1,
+        bytes: Some(vec![7]),
+        delegated: false,
+    }));
+    assert!(!read.accepts(&Data {
+        generation: 6,
+        file_size: 3,
+        bytes: Some(vec![7; 3]),
+        delegated: false,
+    }));
     assert!(!read.accepts(&Done));
 
     let write = Write {
@@ -423,4 +471,132 @@ fn validates_reply_against_request() {
     };
     assert!(tail.accepts(&Rows(Vec::new())));
     assert!(!tail.accepts(&Rows(vec![entry])));
+}
+
+#[test]
+fn spec_lease_004_roundtrip() {
+    for (known, delegate, generation, file_size, bytes, delegated) in [
+        (None, false, 0, 11, Some(vec![0, 255]), false),
+        (None, false, 0, 10, Some(vec![255]), false),
+        (None, false, 0, 9, Some(Vec::new()), false),
+        (Some(0), true, u64::MAX, 8, Some(Vec::new()), false),
+        (
+            Some(u64::MAX),
+            false,
+            u64::MAX,
+            MAX_FILE_BYTES as u64,
+            None,
+            false,
+        ),
+        (Some(0), true, 0, 11, None, true),
+        (Some(0), true, 0, 11, None, false),
+    ] {
+        let request = Request::Read {
+            ino: 3,
+            handle: 5,
+            offset: 9,
+            size: 2,
+            known,
+            delegate,
+        };
+        let mut encoded = encode_request(ID, &request).unwrap();
+        assert_eq!(decode_request(&encoded).unwrap(), (ID, request.clone()));
+        for end in 0..encoded.len() {
+            assert!(decode_request(&encoded[..end]).is_err(), "{end}");
+        }
+        encoded.push(0);
+        assert!(decode_request(&encoded).is_err());
+
+        let response = Response::Data {
+            generation,
+            file_size,
+            bytes,
+            delegated,
+        };
+        assert!(request.accepts(&response));
+        let mut encoded = encode_response(ID, &Ok(response.clone())).unwrap();
+        assert_eq!(decode_response(&encoded).unwrap(), (ID, Ok(response)));
+        for end in 0..encoded.len() {
+            assert!(decode_response(&encoded[..end]).is_err(), "{end}");
+        }
+        encoded.push(0);
+        assert!(decode_response(&encoded).is_err());
+    }
+}
+
+#[test]
+fn spec_lease_004_invalid() {
+    let read = |known, delegate| Request::Read {
+        ino: 3,
+        handle: 5,
+        offset: 9,
+        size: 2,
+        known,
+        delegate,
+    };
+    let data = |file_size, bytes, delegated| Response::Data {
+        generation: 6,
+        file_size,
+        bytes,
+        delegated,
+    };
+    for (request, response) in [
+        (read(None, false), data(11, None, false)),
+        (read(Some(7), true), data(11, None, false)),
+        (read(Some(6), false), data(11, None, true)),
+        (read(Some(6), true), data(9, Some(Vec::new()), false)),
+        (read(Some(7), true), data(12, Some(vec![0; 3]), false)),
+        (read(None, true), data(9, Some(Vec::new()), false)),
+        (read(None, false), data(11, Some(vec![0]), false)),
+        (read(None, false), data(9, Some(vec![0]), false)),
+        (
+            read(Some(6), true),
+            data(MAX_FILE_BYTES as u64 + 1, None, true),
+        ),
+        (
+            Request::Read {
+                ino: 3,
+                handle: 5,
+                offset: 9,
+                size: MAX_IO as u32 + 1,
+                known: None,
+                delegate: false,
+            },
+            data(9, Some(Vec::new()), false),
+        ),
+    ] {
+        let (_, decoded) = decode_response(&encode_response(ID, &Ok(response)).unwrap()).unwrap();
+        assert!(!request.accepts(&decoded.unwrap()));
+    }
+
+    assert!(encode_request(ID, &read(None, true)).is_err());
+    let mut encoded = encode_request(ID, &read(None, false)).unwrap();
+    let known_flag = HEADER_BYTES + 3 * ID_BYTES + LENGTH_BYTES;
+    let delegate_flag = known_flag + 1;
+    for flag in [1, 2] {
+        encoded[delegate_flag] = flag;
+        assert!(decode_request(&encoded).is_err());
+    }
+    encoded[delegate_flag] = 0;
+    encoded[known_flag] = 2;
+    assert!(decode_request(&encoded).is_err());
+    encoded.truncate(known_flag);
+    encoded[ID_BYTES] = 7;
+    assert!(decode_request(&encoded).is_err());
+
+    assert!(encode_response(ID, &Ok(data(9, Some(Vec::new()), true))).is_err());
+    let mut encoded = encode_response(ID, &Ok(data(9, Some(Vec::new()), false))).unwrap();
+    let delegated_flag = HEADER_BYTES + 2 * ID_BYTES;
+    let bytes_flag = delegated_flag + 1;
+    for flag in [1, 2] {
+        encoded[delegated_flag] = flag;
+        assert!(decode_response(&encoded).is_err());
+    }
+    encoded[delegated_flag] = 0;
+    encoded[bytes_flag] = 2;
+    assert!(decode_response(&encoded).is_err());
+    encoded.truncate(HEADER_BYTES);
+    encoded[ID_BYTES] = 132;
+    encoded.extend_from_slice(&0u32.to_be_bytes());
+    assert!(decode_response(&encoded).is_err());
 }

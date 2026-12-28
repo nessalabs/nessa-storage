@@ -40,6 +40,16 @@ mkdir -p "$HOME/live-project"
 ./target/release/nessa-storage project attach "$HOME/.nessa-live/project.sock" "$HOME/live-project"
 ```
 
+By default, a repeat read asks the coordinator whether the saved bytes still match the file. This saves bandwidth. On Linux, for bursts of reads on the same open file, you can use this attach command instead.
+
+```sh
+./target/release/nessa-storage project attach --read-delegations "$HOME/.nessa-live/project.sock" "$HOME/live-project"
+```
+
+The second matching read can earn brief permission to reuse the range locally. A peer editing the file may wait for the 160 ms protection interval to expire. Leave this option off for contended files or if the client's elapsed clock could freeze, roll back or advance at less than half the server's rate, including during VM suspension or migration. See [timing assumptions and measurements](docs/design.md#delegated-reads-on-a-live-checkout).
+
+Upgrade both ends together. Attach checks the protocol before mounting. Before any downgrade, unmount every client, stop the coordinator and allow at least 160 ms for outstanding permissions to expire. Never restart an older coordinator while clients could still be using grants.
+
 On a second host, forward the socket privately with OpenSSH. Replace the SSH destination and absolute server path. Leave the tunnel open, then run the same attach command in a second terminal there.
 
 ```sh
@@ -152,8 +162,8 @@ just test unit
 | `just bench scale` | Compare 10,000 generated files on native disk and FUSE, including verified traversal, writes, sync and remount |
 | `just bench projects` | Compare release-mode FUSE with native disk using the same 8 MiB file and 4 KiB edits on Linux with Floci |
 | `just test projects` | Run the two-writer FUSE test with isolated Floci |
-| `just test coordinated` | Exercise two local Linux mounts, claim refusal, disconnection and crash recovery against isolated Floci |
-| `just bench coordinated` | Compare two local coordinated mounts with native ext4 using a release build |
+| `just test coordinated` | Check peer reads and writes, claim refusal, disconnection and crash recovery with two Linux mounts and isolated Floci |
+| `just bench coordinated` | Compare validated and delegated reads, competing writes and syncs with native ext4 on Linux |
 | `just test integration` | Run kernel, S3, media and project tests |
 | `just test all` | Combine the Rust CI and Linux integration checks |
 | `just test swift` | Check Swift boundaries and run the launcher domain and application scenarios with Swift 6 |
@@ -163,4 +173,4 @@ Use `just up` for interactive experiments with Docker Engine 28 or newer. Earlie
 
 Run `NESSA_SCALE_FILES=1000000 just bench scale` on Linux to test one million eight-byte files in one directory. The native copy alone needs about five GiB of temporary space and one million free inodes. Allow additional room for the build, Docker and Floci. Use a disposable disk with enough space. See [scale measurements and limitations](docs/design.md#lazy-traversal-benchmark-on-linux).
 
-The Swift suite runs separately on Linux and macOS. The desktop executable requires macOS. See [contributor guidance](AGENTS.md), [the module map](docs/ARCHITECTURE.md) and the [read](design/features/storage/reads.md), [project](design/features/storage/projects.md), [chunk](design/features/storage/chunks.md), [page and group commit](design/features/storage/pages.md), [lazy traversal](design/features/storage/lazy.md) and [coordination](design/features/storage/coordination.md) specifications before changing behavior.
+The Swift suite runs separately on Linux and macOS. The desktop executable requires macOS. See [contributor guidance](AGENTS.md), [the module map](docs/ARCHITECTURE.md) and the [read](design/features/storage/reads.md), [project](design/features/storage/projects.md), [chunk](design/features/storage/chunks.md), [page and group commit](design/features/storage/pages.md), [lazy traversal](design/features/storage/lazy.md), [coordination](design/features/storage/coordination.md) and [read delegation](design/features/storage/delegation.md) specifications before changing behavior.

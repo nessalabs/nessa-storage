@@ -1,8 +1,12 @@
+pub mod cache;
 mod directory;
 mod engine;
 mod files;
 mod names;
 
+use std::time::Duration;
+
+use nessa_storage_core::project::MAX_FILE_BYTES;
 use nessa_storage_core::validate_filename;
 
 pub use nessa_storage_core::identity::{Lock, ROOT};
@@ -11,6 +15,13 @@ pub use engine::{Coordinator, Session};
 
 pub const MAX_IO: usize = 1_048_576;
 pub const WINDOW: usize = 256;
+pub const CLIENT_WINDOW: Duration = Duration::from_millis(80);
+pub const SERVER_WINDOW: Duration = Duration::from_millis(160);
+
+pub trait LeaseClock: Send + Sync {
+    fn now(&self) -> Result<Duration, Fault>;
+    fn wait(&self, delay: Duration) -> Result<(), Fault>;
+}
 
 pub trait Client: Send + Sync {
     fn call(&self, request: &Request) -> Result<Response, Fault>;
@@ -92,6 +103,8 @@ pub enum Request {
         handle: u64,
         offset: u64,
         size: u32,
+        known: Option<u64>,
+        delegate: bool,
     },
     Write {
         ino: u64,
@@ -154,11 +167,22 @@ pub struct Row {
 pub enum Response {
     Done,
     Attr(Attr),
-    Opened { attr: Attr, handle: u64 },
-    Data(Vec<u8>),
+    Opened {
+        attr: Attr,
+        handle: u64,
+    },
+    Data {
+        generation: u64,
+        file_size: u64,
+        bytes: Option<Vec<u8>>,
+        delegated: bool,
+    },
     Written(u32),
     Rows(Vec<Row>),
-    Stat { entries: u64, capacity: u64 },
+    Stat {
+        entries: u64,
+        capacity: u64,
+    },
 }
 
 impl Request {
@@ -216,7 +240,32 @@ impl Request {
             (OpenDir { ino, .. }, Response::Opened { attr, .. }) => {
                 *ino == attr.ino && attr.kind == Kind::Directory
             }
-            (Read { size, .. }, Response::Data(data)) => data.len() <= *size as usize,
+            (
+                Read {
+                    offset,
+                    size,
+                    known,
+                    delegate,
+                    ..
+                },
+                Response::Data {
+                    generation,
+                    file_size,
+                    bytes,
+                    delegated,
+                },
+            ) => {
+                let matched = *known == Some(*generation);
+                let expected = u64::from(*size).min(file_size.saturating_sub(*offset));
+                *size as usize <= MAX_IO
+                    && *file_size <= MAX_FILE_BYTES as u64
+                    && (!*delegate || known.is_some())
+                    && (!*delegated || (*delegate && matched))
+                    && match bytes {
+                        Some(bytes) => !matched && bytes.len() as u64 == expected,
+                        None => matched,
+                    }
+            }
             (Write { data, .. }, Response::Written(written)) => *written as usize == data.len(),
             (ReadDir { ino, offset, .. }, Response::Rows(rows)) => valid_rows(*ino, *offset, rows),
             (Stat, Response::Stat { entries, capacity }) => entries <= capacity,

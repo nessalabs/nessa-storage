@@ -1,5 +1,7 @@
+use std::collections::BTreeMap;
 use std::io::{self, ErrorKind};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use nessa_storage_core::identity::{IdentityError, Registry};
 
@@ -7,7 +9,7 @@ use crate::{Entry, Workspace};
 
 use super::directory::Directory;
 use super::files::Detached;
-use super::{Access, Attr, Client, Fault, Kind, Request, Response};
+use super::{Access, Attr, Client, Fault, Kind, LeaseClock, Request, Response, SERVER_WINDOW};
 
 pub struct Coordinator {
     workspace: Workspace,
@@ -20,10 +22,28 @@ pub struct Session {
 }
 
 #[derive(Default)]
+struct Draining<'a> {
+    coordinator: Option<&'a Coordinator>,
+}
+
 pub(super) struct State {
     pub(super) registry: Registry<Handle, Detached>,
+    leases: Leases,
     generation: u64,
     fenced: bool,
+}
+
+struct Grant {
+    ino: u64,
+    until: Duration,
+}
+
+struct Leases {
+    clock: Arc<dyn LeaseClock>,
+    observed: Duration,
+    active: BTreeMap<u64, Grant>,
+    orphaned_until: Option<Duration>,
+    draining: usize,
 }
 
 pub(super) enum Handle {
@@ -32,11 +52,17 @@ pub(super) enum Handle {
 }
 
 impl Coordinator {
-    pub fn new(workspace: Workspace) -> Self {
-        Self {
+    pub fn new(workspace: Workspace, clock: Arc<dyn LeaseClock>) -> Result<Self, Fault> {
+        let leases = Leases::new(clock)?;
+        Ok(Self {
             workspace,
-            state: Mutex::default(),
-        }
+            state: Mutex::new(State {
+                registry: Registry::new(),
+                leases,
+                generation: 0,
+                fenced: false,
+            }),
+        })
     }
 
     pub fn connect(self: &Arc<Self>) -> Result<Session, Fault> {
@@ -63,10 +89,28 @@ impl Coordinator {
 
 impl Client for Session {
     fn call(&self, request: &Request) -> Result<Response, Fault> {
+        let mut draining = Draining::default();
         let mut state = self.coordinator.state();
         let workspace = &self.coordinator.workspace;
         state.ready(workspace)?;
         state.registry.check_session(self.id)?;
+        state.leases.active.remove(&self.id);
+        while let Some(until) = state.content_barrier(workspace, request)?
+            && let Some(delay) = state.leases.delay(until)?
+        {
+            draining.enter(&self.coordinator, &mut state)?;
+            let before_wait = state.leases.observed;
+            let clock = Arc::clone(&state.leases.clock);
+            drop(state);
+            clock.wait(delay)?;
+            state = self.coordinator.state();
+            state.ready(workspace)?;
+            state.registry.check_session(self.id)?;
+            if state.leases.now()? <= before_wait {
+                return Err(Fault::Io);
+            }
+        }
+        draining.leave(&mut state);
         let result = state.call(workspace, self.id, request);
         state.ready(workspace)?;
         result
@@ -75,11 +119,137 @@ impl Client for Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        self.coordinator.state().registry.disconnect(self.id);
+        self.coordinator.state().disconnect(self.id);
+    }
+}
+
+impl<'a> Draining<'a> {
+    fn enter(&mut self, coordinator: &'a Coordinator, state: &mut State) -> Result<(), Fault> {
+        if self.coordinator.is_none() {
+            state.leases.draining = state.leases.draining.checked_add(1).ok_or(Fault::Full)?;
+            self.coordinator = Some(coordinator);
+        }
+        Ok(())
+    }
+
+    fn leave(&mut self, state: &mut State) {
+        if self.coordinator.take().is_some() {
+            state.leases.draining -= 1;
+        }
+    }
+}
+
+impl Drop for Draining<'_> {
+    fn drop(&mut self) {
+        if let Some(coordinator) = self.coordinator {
+            self.leave(&mut coordinator.state());
+        }
+    }
+}
+
+impl Leases {
+    fn new(clock: Arc<dyn LeaseClock>) -> Result<Self, Fault> {
+        let mut leases = Self {
+            clock,
+            observed: Duration::ZERO,
+            active: BTreeMap::new(),
+            orphaned_until: None,
+            draining: 0,
+        };
+        let deadline = leases.deadline()?;
+        leases.wait_until(deadline)?;
+        Ok(leases)
+    }
+
+    fn now(&mut self) -> Result<Duration, Fault> {
+        let now = self.clock.now()?;
+        if now < self.observed {
+            return Err(Fault::Io);
+        }
+        self.observed = now;
+        Ok(now)
+    }
+
+    fn deadline(&mut self) -> Result<Duration, Fault> {
+        self.now()?.checked_add(SERVER_WINDOW).ok_or(Fault::Io)
+    }
+
+    fn delay(&mut self, until: Duration) -> Result<Option<Duration>, Fault> {
+        let now = self.now()?;
+        self.active.retain(|_, grant| grant.until > now);
+        self.orphaned_until = self.orphaned_until.filter(|until| *until > now);
+        Ok(until.checked_sub(now).filter(|delay| !delay.is_zero()))
+    }
+
+    fn wait_until(&mut self, deadline: Duration) -> Result<(), Fault> {
+        let mut now = self.now()?;
+        while now < deadline {
+            self.clock.wait(deadline - now)?;
+            let next = self.now()?;
+            if next == now {
+                return Err(Fault::Io);
+            }
+            now = next;
+        }
+        Ok(())
     }
 }
 
 impl State {
+    pub(super) fn disconnect(&mut self, session: u64) {
+        if let Some(grant) = self.leases.active.remove(&session)
+            && grant.until > self.leases.observed
+        {
+            self.leases.orphaned_until = self.leases.orphaned_until.max(Some(grant.until));
+        }
+        self.registry.disconnect(session);
+    }
+
+    pub(super) fn grant(&mut self, session: u64, ino: u64) -> Result<bool, Fault> {
+        if self.leases.draining > 0 {
+            return Ok(false);
+        }
+        let until = self.leases.deadline()?;
+        self.leases.active.insert(session, Grant { ino, until });
+        Ok(true)
+    }
+
+    fn content_barrier(
+        &self,
+        workspace: &Workspace,
+        request: &Request,
+    ) -> Result<Option<Duration>, Fault> {
+        if self.leases.active.is_empty() && self.leases.orphaned_until.is_none() {
+            return Ok(None);
+        }
+        let ino = match request {
+            Request::Write { ino, data, .. } if !data.is_empty() => Some(*ino),
+            Request::SetAttr {
+                ino, size: Some(_), ..
+            } => Some(*ino),
+            Request::Open { ino, access } if access.truncate && access.write => Some(*ino),
+            Request::Create {
+                parent,
+                name,
+                access,
+                exclusive: false,
+                ..
+            } if access.truncate && access.write => {
+                let path = self.create_path(&workspace.view(), *parent, name)?;
+                self.registry.ino(&path)
+            }
+            _ => return Ok(None),
+        };
+        Ok(self
+            .leases
+            .active
+            .values()
+            .filter(|grant| Some(grant.ino) == ino)
+            .map(|grant| grant.until)
+            .chain(self.leases.orphaned_until)
+            .max())
+    }
+
     fn ready(&self, workspace: &Workspace) -> Result<(), Fault> {
         if self.fenced || workspace.journal_failed() {
             return Err(Fault::Disconnected);
@@ -140,7 +310,15 @@ impl State {
                 handle,
                 offset,
                 size,
-            } => self.read(workspace, session, ino, handle, offset, size),
+                known,
+                delegate,
+            } => self.read(
+                workspace,
+                (session, ino, handle),
+                (offset, size),
+                known,
+                delegate,
+            ),
             Request::Write {
                 ino,
                 handle,

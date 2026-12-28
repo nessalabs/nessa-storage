@@ -198,9 +198,15 @@ impl Coordinated {
                 handle: handle.0,
                 offset,
                 size,
+                known: None,
+                delegate: false,
             },
             |response| match response {
-                Response::Data(bytes) => Some(bytes),
+                Response::Data {
+                    bytes: Some(bytes),
+                    delegated: false,
+                    ..
+                } => Some(bytes),
                 _ => None,
             },
         )

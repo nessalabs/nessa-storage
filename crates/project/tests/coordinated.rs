@@ -4,6 +4,8 @@ mod directory;
 mod durability;
 #[path = "coordinated/fixture.rs"]
 mod fixture;
+#[path = "coordinated/leases.rs"]
+mod leases;
 #[path = "coordinated/locks.rs"]
 mod locks;
 #[path = "coordinated/names.rs"]

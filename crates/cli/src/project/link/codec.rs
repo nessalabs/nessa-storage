@@ -10,6 +10,7 @@ const ID_BYTES: usize = size_of::<u64>();
 const LENGTH_BYTES: usize = size_of::<u32>();
 const HEADER_BYTES: usize = ID_BYTES + 1;
 const MAX_WRITE_FRAME: usize = HEADER_BYTES + 3 * ID_BYTES + 2 + LENGTH_BYTES + MAX_IO;
+const MAX_DATA_FRAME: usize = HEADER_BYTES + 2 * ID_BYTES + 2 + LENGTH_BYTES + MAX_IO;
 const MAX_ROWS_FRAME: usize =
     HEADER_BYTES + LENGTH_BYTES + WINDOW * (ID_BYTES + 1 + LENGTH_BYTES + MAX_FILENAME_BYTES);
 pub(super) const MAX_FRAME: usize = if MAX_WRITE_FRAME > MAX_ROWS_FRAME {
@@ -17,6 +18,7 @@ pub(super) const MAX_FRAME: usize = if MAX_WRITE_FRAME > MAX_ROWS_FRAME {
 } else {
     MAX_ROWS_FRAME
 };
+const _: () = assert!(MAX_DATA_FRAME <= MAX_FRAME);
 
 mod request_tag {
     pub(super) const LOOKUP: u8 = 1;
@@ -25,7 +27,6 @@ mod request_tag {
     pub(super) const CREATE: u8 = 4;
     pub(super) const MKDIR: u8 = 5;
     pub(super) const OPEN: u8 = 6;
-    pub(super) const READ: u8 = 7;
     pub(super) const WRITE: u8 = 8;
     pub(super) const SET_ATTR: u8 = 9;
     pub(super) const REMOVE: u8 = 10;
@@ -36,6 +37,7 @@ mod request_tag {
     pub(super) const OPEN_DIR: u8 = 15;
     pub(super) const READ_DIR: u8 = 16;
     pub(super) const STAT: u8 = 17;
+    pub(super) const READ: u8 = 18;
 }
 
 mod response_tag {
@@ -43,10 +45,10 @@ mod response_tag {
     pub(super) const DONE: u8 = 129;
     pub(super) const ATTR: u8 = 130;
     pub(super) const OPENED: u8 = 131;
-    pub(super) const DATA: u8 = 132;
     pub(super) const WRITTEN: u8 = 133;
     pub(super) const ROWS: u8 = 134;
     pub(super) const STAT: u8 = 135;
+    pub(super) const DATA: u8 = 136;
 }
 
 pub(super) fn encode_request(sequence: u64, value: &Request) -> io::Result<Vec<u8>> {
@@ -97,12 +99,22 @@ pub(super) fn encode_request(sequence: u64, value: &Request) -> io::Result<Vec<u
             handle,
             offset,
             size,
+            known,
+            delegate,
         } => {
+            if *delegate && known.is_none() {
+                return Err(invalid_message());
+            }
             writer.byte(request_tag::READ);
             writer.id(*ino)?;
             writer.id(*handle)?;
             writer.u64(*offset);
             writer.length(*size as usize, MAX_IO)?;
+            writer.option(*known, |writer, generation| {
+                writer.u64(generation);
+                Ok(())
+            })?;
+            writer.flag(*delegate);
         }
         Write {
             ino,
@@ -232,12 +244,25 @@ pub(super) fn decode_request(body: &[u8]) -> io::Result<(u64, Request)> {
             ino: reader.id()?,
             access: reader.access()?,
         },
-        request_tag::READ => Read {
-            ino: reader.id()?,
-            handle: reader.id()?,
-            offset: reader.u64()?,
-            size: reader.length(MAX_IO)? as u32,
-        },
+        request_tag::READ => {
+            let ino = reader.id()?;
+            let handle = reader.id()?;
+            let offset = reader.u64()?;
+            let size = reader.length(MAX_IO)? as u32;
+            let known = reader.option(Reader::u64)?;
+            let delegate = reader.flag()?;
+            if delegate && known.is_none() {
+                return Err(invalid_frame());
+            }
+            Read {
+                ino,
+                handle,
+                offset,
+                size,
+                known,
+                delegate,
+            }
+        }
         request_tag::WRITE => {
             let ino = reader.id()?;
             let handle = reader.id()?;
@@ -322,9 +347,22 @@ pub(super) fn encode_response(
             writer.attr(attr)?;
             writer.id(*handle)?;
         }
-        Ok(Data(data)) => {
+        Ok(Data {
+            generation,
+            file_size,
+            bytes,
+            delegated,
+        }) => {
+            if *delegated && bytes.is_some() {
+                return Err(invalid_message());
+            }
             writer.byte(response_tag::DATA);
-            writer.bytes(data, MAX_IO)?;
+            writer.u64(*generation);
+            writer.u64(*file_size);
+            writer.flag(*delegated);
+            writer.option(bytes.as_deref(), |writer, bytes| {
+                writer.bytes(bytes, MAX_IO)
+            })?;
         }
         Ok(Written(count)) => {
             writer.byte(response_tag::WRITTEN);
@@ -359,7 +397,21 @@ pub(super) fn decode_response(body: &[u8]) -> io::Result<(u64, Result<Response, 
             attr: reader.attr()?,
             handle: reader.id()?,
         }),
-        response_tag::DATA => Ok(Data(reader.bytes(MAX_IO)?.to_vec())),
+        response_tag::DATA => {
+            let generation = reader.u64()?;
+            let file_size = reader.u64()?;
+            let delegated = reader.flag()?;
+            let bytes = reader.option(|reader| reader.bytes(MAX_IO))?;
+            if delegated && bytes.is_some() {
+                return Err(invalid_frame());
+            }
+            Ok(Data {
+                generation,
+                file_size,
+                bytes: bytes.map(<[u8]>::to_vec),
+                delegated,
+            })
+        }
         response_tag::WRITTEN => Ok(Written(reader.length(MAX_IO)? as u32)),
         response_tag::ROWS => Ok(Rows(reader.rows()?)),
         response_tag::STAT => Ok(Stat {

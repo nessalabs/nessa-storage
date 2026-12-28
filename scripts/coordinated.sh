@@ -140,12 +140,16 @@ stop_coordinator() {
 
 start_mount() {
     local name=$1 attempt pid
+    local flags=()
+    if [[ $name = alice ]]; then
+        flags+=(--read-delegations)
+    fi
     (
         local variable
         for variable in "${!AWS_@}"; do
             unset "$variable"
         done
-        exec timeout --kill-after=5s 300s "$NESSA_BIN" project attach "$socket" "$work/$name"
+        exec timeout --kill-after=5s 300s "$NESSA_BIN" project attach "$socket" "$work/$name" "${flags[@]}"
     ) >> "$work/$name.log" 2>&1 &
     pid=$!
     mounts[$name]=$pid
@@ -177,6 +181,13 @@ stop_mount() {
         sleep 0.1
     done
     fail "$name mount did not exit after unmount."
+}
+
+wait_for_crash() {
+    local result=0
+    wait "$coordinator" 2>/dev/null || result=$?
+    coordinator=
+    [[ $result -eq 137 ]] || fail "Expected coordinator SIGKILL, got status $result."
 }
 
 reject() {
@@ -221,10 +232,7 @@ if is_mounted "$work/ordinary"; then
 fi
 
 workload checkpoint "$coordinator" "$(< "$cidfile")"
-result=0
-wait "$coordinator" 2>/dev/null || result=$?
-coordinator=
-[[ $result -eq 137 ]] || fail "Expected coordinator SIGKILL, got status $result."
+wait_for_crash
 timeout 10s docker unpause "$(< "$cidfile")" >/dev/null
 workload published "$NESSA_BIN" "$uri"
 workload fenced
@@ -236,7 +244,19 @@ start_coordinator
 start_mount alice
 start_mount bob
 workload verify "$NESSA_BIN" "$uri" "$(< "$work/first-revision")"
+workload delegated-reads
+workload disconnect-delegation "$coordinator"
+wait_for_crash
+workload fenced
+stop_mount alice 1
+stop_mount bob 1
+rm -- "$socket"
+
+start_coordinator
+start_mount alice
+start_mount bob
+workload verify-delegation-restart
 stop_mount alice
 stop_mount bob
 stop_coordinator
-printf 'Coordinated mounts passed byte, lock, restart and history checks.\n'
+printf 'Coordinated mounts passed byte, lock, restart, history and read delegation checks.\n'

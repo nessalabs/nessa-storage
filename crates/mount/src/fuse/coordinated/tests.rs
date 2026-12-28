@@ -116,8 +116,15 @@ fn spec_coord_007_flags() {
                 handle: ID.0,
                 offset: 12,
                 size: 2,
+                known: None,
+                delegate: false,
             },
-            Ok(Response::Data(vec![2, 3])),
+            Ok(Response::Data {
+                generation: 1,
+                file_size: 22,
+                bytes: Some(vec![2, 3]),
+                delegated: false,
+            }),
         ),
         (
             Request::Read {
@@ -125,8 +132,15 @@ fn spec_coord_007_flags() {
                 handle: ID.0,
                 offset: 12,
                 size: 2,
+                known: None,
+                delegate: false,
             },
-            Ok(Response::Data(vec![4, 5])),
+            Ok(Response::Data {
+                generation: 2,
+                file_size: 14,
+                bytes: Some(vec![4, 5]),
+                delegated: false,
+            }),
         ),
         (
             Request::SetAttr {
@@ -199,6 +213,29 @@ fn spec_coord_007_flags() {
             .mount_options
             .contains(&MountOption::DefaultPermissions)
     );
+    assert!(script.0.lock().unwrap().is_empty());
+}
+
+#[test]
+fn coordinated_read_rejects_short_bytes_before_eof() {
+    let read = Request::Read {
+        ino: FILE.0,
+        handle: ID.0,
+        offset: 12,
+        size: 2,
+        known: None,
+        delegate: false,
+    };
+    let reply = |file_size| Response::Data {
+        generation: 1,
+        file_size,
+        bytes: Some(vec![2]),
+        delegated: false,
+    };
+    let (fs, script) = mount([(read.clone(), Ok(reply(13))), (read, Ok(reply(14)))]);
+    assert_eq!(fs.read(FILE, ID, 12, 2), Ok(vec![2]));
+    assert_eq!(fs.read(FILE, ID, 12, 2), Err(Errno::EIO));
+    assert_eq!(fs.read(FILE, ID, 12, 2), Err(Errno::EIO));
     assert!(script.0.lock().unwrap().is_empty());
 }
 

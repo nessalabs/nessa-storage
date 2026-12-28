@@ -9,12 +9,12 @@ use std::{
 use nessa_storage_core::ObjectLocation;
 use nessa_storage_journal::FileJournal;
 use nessa_storage_mount::{mount_coordinated, mount_project, prepare_mountpoint};
-use nessa_storage_project::coordinated::Coordinator;
+use nessa_storage_project::coordinated::{Coordinator, LeaseClock};
 use nessa_storage_project::{Journal, Store, Workspace, digest};
 use nessa_storage_s3::{S3Project, S3Settings};
 use serde_json::json;
 
-use super::{Effects, Listener, link};
+use super::{Effects, Listener, clock, link};
 use crate::S3Opener;
 
 pub(crate) struct Native<'a>(pub(crate) &'a S3Opener);
@@ -65,9 +65,23 @@ impl Effects for Native<'_> {
         Ok(Box::new(link::BoundSocket::bind(socket)?))
     }
 
-    fn attach(&self, socket: &Path, mountpoint: &Path) -> io::Result<()> {
+    fn server_clock(&self) -> Arc<dyn LeaseClock> {
+        Arc::new(clock::ServerClock::default())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn client_clock(&self) -> Arc<dyn LeaseClock> {
+        Arc::new(clock::ClientClock)
+    }
+
+    fn attach(
+        &self,
+        socket: &Path,
+        mountpoint: &Path,
+        clock: Option<Arc<dyn LeaseClock>>,
+    ) -> io::Result<()> {
         let mountpoint = prepare_mountpoint(mountpoint)?;
-        mount_coordinated(Arc::new(link::Remote::connect(socket)?), &mountpoint)
+        mount_coordinated(Arc::new(link::Remote::connect(socket, clock)?), &mountpoint)
     }
 }
 
@@ -151,7 +165,7 @@ mod tests {
         fs::create_dir(&mount).unwrap();
         let opener = S3Opener(Err(io::ErrorKind::PermissionDenied.into()));
         let error = Native(&opener)
-            .attach(&fixture.0.join("missing.sock"), &mount)
+            .attach(&fixture.0.join("missing.sock"), &mount, None)
             .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::NotFound);
     }

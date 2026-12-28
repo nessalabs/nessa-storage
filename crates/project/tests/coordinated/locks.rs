@@ -119,6 +119,8 @@ fn spec_coord_003_disconnect() {
             handle: shared.handle,
             offset: 0,
             size: 32,
+            known: None,
+            delegate: false,
         }),
         Err(Fault::BadHandle)
     );

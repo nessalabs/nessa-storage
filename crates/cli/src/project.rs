@@ -7,7 +7,7 @@ use std::{
 
 use clap::Subcommand;
 use nessa_storage_core::ObjectLocation;
-use nessa_storage_project::coordinated::Coordinator;
+use nessa_storage_project::coordinated::{Coordinator, LeaseClock};
 use nessa_storage_project::{
     Blob, Entry, Journal, ProjectRoot, Store, Workspace, read_range, validate_author,
     validate_blob, validate_path,
@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 
 use super::commands::{invalid_location, write_json};
 
+mod clock;
 pub(super) mod link;
 pub(super) mod native;
 
@@ -60,6 +61,11 @@ pub(super) enum ProjectCommand {
         socket: PathBuf,
         #[arg(value_name = "EMPTY_DIR")]
         mountpoint: PathBuf,
+        /// Reuse repeated reads locally when the client clock advances at least half as fast
+        /// as the server clock, including across pauses, migration and suspend.
+        #[cfg(target_os = "linux")]
+        #[arg(long)]
+        read_delegations: bool,
     },
     /// Write the latest revisions and their authors as a JSON array.
     Log {
@@ -104,7 +110,15 @@ pub(super) trait Effects {
 
     fn bind(&self, socket: &Path) -> io::Result<Box<dyn Listener>>;
 
-    fn attach(&self, socket: &Path, mountpoint: &Path) -> io::Result<()>;
+    fn server_clock(&self) -> Arc<dyn LeaseClock>;
+    #[cfg(target_os = "linux")]
+    fn client_clock(&self) -> Arc<dyn LeaseClock>;
+    fn attach(
+        &self,
+        socket: &Path,
+        mountpoint: &Path,
+        clock: Option<Arc<dyn LeaseClock>>,
+    ) -> io::Result<()>;
 }
 
 pub(super) trait Listener {
@@ -151,11 +165,26 @@ pub(super) fn execute(
                 effects.open_coordinator_journal(&location, &journal, &socket)?;
             let store = effects.open_store(&location)?;
             let workspace = Workspace::open(Arc::clone(&store), journal, agent)?;
+            let coordinator =
+                Coordinator::new(workspace, effects.server_clock()).map_err(|fault| {
+                    io::Error::other(format!("coordinator startup grace failed: {fault:?}"))
+                })?;
             let listener = effects.bind(&socket)?;
             store.claim(Some(owner_id))?;
-            listener.serve(Arc::new(Coordinator::new(workspace)))
+            listener.serve(Arc::new(coordinator))
         }
-        ProjectCommand::Attach { socket, mountpoint } => effects.attach(&socket, &mountpoint),
+        ProjectCommand::Attach {
+            socket,
+            mountpoint,
+            #[cfg(target_os = "linux")]
+            read_delegations,
+        } => {
+            #[cfg(target_os = "linux")]
+            let clock = read_delegations.then(|| effects.client_clock());
+            #[cfg(not(target_os = "linux"))]
+            let clock = None;
+            effects.attach(&socket, &mountpoint, clock)
+        }
         ProjectCommand::Log { project, limit } => {
             let location = project_location(&project)?;
             let history = if limit == 0 {

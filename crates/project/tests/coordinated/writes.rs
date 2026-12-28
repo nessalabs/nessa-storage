@@ -2,7 +2,7 @@ use std::sync::Barrier;
 use std::thread;
 
 use nessa_storage_project::CHUNK_BYTES;
-use nessa_storage_project::coordinated::{Access, Client, ROOT, Request, Response};
+use nessa_storage_project::coordinated::{Access, ROOT, Request};
 
 use super::fixture::{File, Fixture, READ_WRITE, attr};
 
@@ -27,15 +27,9 @@ fn spec_coord_001_offsets() {
     let expected = b"\0\0left\0\0right";
     assert_eq!(first.read(&left, 32), expected);
     assert_eq!(second.read(&right, 32), expected);
-    assert_eq!(
-        right.call(&Request::Read {
-            ino: second.ino,
-            handle: second.handle,
-            offset: 4,
-            size: 6,
-        }),
-        Ok(Response::Data(b"ft\0\0ri".to_vec()))
-    );
+    let (_, file_size, bytes) = second.read_data(&right, 4, 6);
+    assert_eq!(file_size, expected.len() as u64);
+    assert_eq!(bytes, b"ft\0\0ri");
 }
 
 #[test]

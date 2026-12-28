@@ -5,7 +5,9 @@ use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use nessa_storage_project::coordinated::{Access, Attr, Client, Coordinator, Request, Response};
+use nessa_storage_project::coordinated::{
+    Access, Attr, Client, Coordinator, Fault, LeaseClock, Request, Response,
+};
 use nessa_storage_project::{
     Blob, Entry, Journal, Pending, Publish, Snapshot, Span, Store, Workspace, chunks_blob,
     local_blob,
@@ -26,14 +28,75 @@ pub struct Fixture {
 
 impl Fixture {
     pub fn start(&self) -> Arc<Coordinator> {
-        Arc::new(Coordinator::new(
+        self.start_with_clock(Arc::new(TestClock::default()))
+            .unwrap()
+    }
+
+    pub fn start_with_clock(&self, clock: Arc<dyn LeaseClock>) -> Result<Arc<Coordinator>, Fault> {
+        Coordinator::new(
             Workspace::open(
                 self.store.clone(),
                 self.journal.clone(),
                 "coordinator".into(),
             )
             .unwrap(),
-        ))
+            clock,
+        )
+        .map(Arc::new)
+    }
+}
+
+#[derive(Default)]
+pub struct TestClock {
+    time: Mutex<Duration>,
+    waits: Mutex<Vec<Duration>>,
+    pub next_wait: Mutex<Option<Wait>>,
+    pub next_now: Mutex<Option<Fault>>,
+}
+
+pub enum Wait {
+    Block(Gate),
+    Advance(Duration),
+    Rewind(Duration),
+    Reject,
+}
+
+impl TestClock {
+    pub fn advance(&self, elapsed: Duration) {
+        *self.time.lock().unwrap() += elapsed;
+    }
+
+    pub fn take_waits(&self) -> Vec<Duration> {
+        std::mem::take(&mut *self.waits.lock().unwrap())
+    }
+}
+
+impl LeaseClock for TestClock {
+    fn now(&self) -> Result<Duration, Fault> {
+        if let Some(error) = self.next_now.lock().unwrap().take() {
+            return Err(error);
+        }
+        Ok(*self.time.lock().unwrap())
+    }
+
+    fn wait(&self, delay: Duration) -> Result<(), Fault> {
+        self.waits.lock().unwrap().push(delay);
+        let next = self.next_wait.lock().unwrap().take();
+        match next {
+            Some(Wait::Block(gate)) => gate.pause(),
+            Some(Wait::Advance(elapsed)) => {
+                self.advance(elapsed);
+                return Ok(());
+            }
+            Some(Wait::Rewind(elapsed)) => {
+                *self.time.lock().unwrap() -= elapsed;
+                return Ok(());
+            }
+            Some(Wait::Reject) => return Err(Fault::Io),
+            None => {}
+        }
+        self.advance(delay);
+        Ok(())
     }
 }
 
@@ -285,20 +348,44 @@ impl File {
     }
 
     pub fn read_request(self, size: u32) -> Request {
+        self.conditional_read(0, size, None, false)
+    }
+
+    pub fn conditional_read(
+        self,
+        offset: u64,
+        size: u32,
+        known: Option<u64>,
+        delegate: bool,
+    ) -> Request {
         Request::Read {
             ino: self.ino,
             handle: self.handle,
-            offset: 0,
+            offset,
             size,
+            known,
+            delegate,
         }
     }
 
     pub fn read(self, client: &dyn Client, size: u32) -> Vec<u8> {
-        let result = client.call(&self.read_request(size)).unwrap();
-        let Response::Data(bytes) = result else {
+        self.read_data(client, 0, size).2
+    }
+
+    pub fn read_data(self, client: &dyn Client, offset: u64, size: u32) -> (u64, u64, Vec<u8>) {
+        let result = client
+            .call(&self.conditional_read(offset, size, None, false))
+            .unwrap();
+        let Response::Data {
+            generation,
+            file_size,
+            bytes: Some(bytes),
+            delegated: false,
+        } = result
+        else {
             panic!("expected file data, got {result:?}");
         };
-        bytes
+        (generation, file_size, bytes)
     }
 
     pub fn attr(self, client: &dyn Client) -> Attr {

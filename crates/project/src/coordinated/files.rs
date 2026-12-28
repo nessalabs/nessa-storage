@@ -35,6 +35,27 @@ impl Detached {
             descriptors,
         }
     }
+
+    fn prepare<'a>(
+        retained: impl Iterator<Item = &'a Self>,
+        before: Option<&Self>,
+        entry: Entry,
+    ) -> Result<Self, Fault> {
+        let next = Self::new(entry);
+        let before_bytes = before.map_or(0, |file| file.payload_bytes);
+        let before_descriptors = before.map_or(0, |file| file.descriptors);
+        if next.payload_bytes > before_bytes || next.descriptors > before_descriptors {
+            let (bytes, descriptors) = retained.fold((0, 0), |(bytes, descriptors), file| {
+                (bytes + file.payload_bytes, descriptors + file.descriptors)
+            });
+            if bytes - before_bytes + next.payload_bytes > MAX_DETACHED_BYTES
+                || descriptors - before_descriptors + next.descriptors > MAX_CHUNKS
+            {
+                return Err(Fault::Full);
+            }
+        }
+        Ok(next)
+    }
 }
 
 impl State {
@@ -96,24 +117,42 @@ impl State {
     }
 
     pub(super) fn read(
-        &self,
+        &mut self,
         workspace: &Workspace,
-        session: u64,
-        ino: u64,
-        handle: u64,
-        offset: u64,
-        size: u32,
+        key: (u64, u64, u64),
+        range: (u64, u32),
+        known: Option<u64>,
+        delegate: bool,
     ) -> Result<Response, Fault> {
+        let (session, ino, handle) = key;
+        let (offset, size) = range;
         let size = size as usize;
         if size > MAX_IO {
             return Err(Fault::TooLarge);
+        }
+        if delegate && known.is_none() {
+            return Err(Fault::Invalid);
         }
         if !self.file_access(session, ino, handle)?.read {
             return Err(Fault::BadHandle);
         }
         let entry = self.entry(workspace, ino)?;
         let (blob, _) = file(&entry)?;
-        Ok(Response::Data(workspace.read_range(blob, offset, size)?))
+        let file_size = blob.size();
+        let generation = self.registry.generation(ino)?;
+        let matched = known == Some(generation);
+        let delegated = matched && delegate && self.grant(session, ino)?;
+        let bytes = if matched {
+            None
+        } else {
+            Some(workspace.read_range(blob, offset, size)?)
+        };
+        Ok(Response::Data {
+            generation,
+            file_size,
+            bytes,
+            delegated,
+        })
     }
 
     pub(super) fn write(
@@ -148,7 +187,7 @@ impl State {
         if sync {
             let published = self.publish(workspace);
             if published.is_err() && !data.is_empty() {
-                self.registry.disconnect(session);
+                self.disconnect(session);
                 return Err(Fault::Disconnected);
             }
             published?;
@@ -215,23 +254,7 @@ impl State {
         before: Option<&Detached>,
         entry: Entry,
     ) -> Result<Detached, Fault> {
-        let next = Detached::new(entry);
-        let before_bytes = before.map_or(0, |file| file.payload_bytes);
-        let before_descriptors = before.map_or(0, |file| file.descriptors);
-        if next.payload_bytes > before_bytes || next.descriptors > before_descriptors {
-            let (bytes, descriptors) =
-                self.registry
-                    .detached_values()
-                    .fold((0, 0), |(bytes, descriptors), file| {
-                        (bytes + file.payload_bytes, descriptors + file.descriptors)
-                    });
-            if bytes - before_bytes + next.payload_bytes > MAX_DETACHED_BYTES
-                || descriptors - before_descriptors + next.descriptors > MAX_CHUNKS
-            {
-                return Err(Fault::Full);
-            }
-        }
-        Ok(next)
+        Detached::prepare(self.registry.detached_values(), before, entry)
     }
 }
 
@@ -262,14 +285,16 @@ fn file(entry: &Entry) -> Result<(&Blob, bool), Fault> {
 
 #[cfg(test)]
 mod tests {
+    use nessa_storage_core::identity::Registry;
+
     use crate::{CHUNK_BYTES, MAX_PENDING_BYTES, chunks_blob, local_blob};
 
     use super::*;
 
     #[test]
     fn detached_local_bytes_are_bounded_and_released_at_close() {
-        let mut state = State::default();
-        let session = state.registry.connect().unwrap();
+        let mut registry = Registry::new();
+        let session = registry.connect().unwrap();
         let access = Access {
             read: true,
             write: true,
@@ -284,13 +309,11 @@ mod tests {
         let mut handles = Vec::new();
         for index in 0..MAX_DETACHED_BYTES / MAX_PENDING_BYTES {
             let path = format!("file-{index}");
-            let ino = state.registry.bind(session, &path).unwrap();
-            let handle = state
-                .registry
-                .open(session, ino, Handle::File(access))
-                .unwrap();
-            let detached = state.prepare_detached(None, entry.clone()).unwrap();
-            state.registry.detach(&path, Some(detached));
+            let ino = registry.bind(session, &path).unwrap();
+            let handle = registry.open(session, ino, Handle::File(access)).unwrap();
+            let detached =
+                Detached::prepare(registry.detached_values(), None, entry.clone()).unwrap();
+            registry.detach(&path, Some(detached));
             handles.push((ino, handle));
         }
         let additional = Entry::File {
@@ -298,11 +321,11 @@ mod tests {
             executable: false,
         };
         assert!(matches!(
-            state.prepare_detached(None, additional.clone()),
+            Detached::prepare(registry.detached_values(), None, additional.clone()),
             Err(Fault::Full)
         ));
         let (ino, handle) = handles[0];
-        state.registry.close(session, ino, handle).unwrap();
-        assert!(state.prepare_detached(None, additional).is_ok());
+        registry.close(session, ino, handle).unwrap();
+        assert!(Detached::prepare(registry.detached_values(), None, additional).is_ok());
     }
 }

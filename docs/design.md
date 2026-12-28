@@ -67,11 +67,41 @@ The first writer conditionally creates a 33-byte marker. It contains the indepen
 
 The server acknowledges linked edits after journal persistence. Publication runs about every 500 ms plus work time. File or directory `fsync` waits for publication. Avoid relying on `syncfs` for this. A journal failure stops the authority until replay. A synchronous write that reaches the journal and then fails publication ends that session. Other clients can inspect the staged bytes. A dropped connection releases advisory locks when detected. An exclusive-create lock file stays linked until deletion.
 
-Direct I/O and zero cache timeouts keep client state simple. Every request waits on a shared operation lock, even during storage access. A slow publication can stall unrelated calls. One connection handles one request at a time. Heartbeats run every three seconds and an idle connection expires after twelve. The server admits up to 32 connections, 1,024 simultaneous handles and eight distinct pinned directory snapshots. Limits protect server memory and thread counts. A full directory can be streamed in windows of 256 rows. The [feature plan](../design/features/storage/coordination.md) lists costs and failure cases.
+Direct I/O and zero metadata timeouts keep the kernel out of read validation. Server operations share an operation lock, including during storage access. A slow publication can stall unrelated calls. One connection handles one request at a time. Heartbeats run every three seconds and an idle connection expires after twelve. The server admits up to 32 connections, 1,024 simultaneous handles and eight distinct pinned directory snapshots. Limits protect server memory and thread counts. A full directory can be streamed in windows of 256 rows. The [feature plan](../design/features/storage/coordination.md) lists costs and failure cases.
+
+### Delegated reads on a live checkout
+
+A mount retains one range of at most 1 MiB in memory. The first read gets the bytes, generation and file length together. Repeating a read within that range on the same handle normally asks the coordinator to check access and generation. An unchanged file needs only a confirmation. The client checks the exact expected length through EOF before keeping any reply. A short payload inside the file, an inconsistent length for a generation or an invalid sequence closes the connection.
+
+With `project attach --read-delegations` on Linux, a confirmed repeat can grant permission for further reads within that range. The client starts an 80 ms deadline **before** requesting permission. Time in transit counts against it. The coordinator protects the inode for 160 ms **from** the grant. This covers a client clock advancing at half the server rate. The client uses `CLOCK_BOOTTIME` and disables local reuse on a clock error or observed regression. Leave delegation off if pauses, migration or snapshot restoration could violate the rate bound. The default validation path has no cross-host clock requirement.
+
+A read begun after a successful write must see the new data or a later change, or fail. An overlapping read may finish with the earlier data. Another ordinary request surrenders permission before it goes on the wire. A heartbeat cannot renew it. A disconnect leaves the server protecting all byte changes until the last outstanding disconnected grant expires, even if a file is reopened with a different inode number. After restart the server holds its exclusive journal lock for a full protection interval before binding the socket. Both peers check the protocol before allowing operations. Upgrade both ends together and follow the [shutdown instructions](../README.md#coordinate-live-edits-on-linux) before any downgrade.
+
+Writes, appends, size changes and truncating opens or creates wait for conflicting grants. During the wait, the server releases the operation lock and temporarily issues no new grants. Other clients can still validate reads. On waking it checks the session, journal, target and grants again. This keeps the existing journal and publication order. The [feature plan](../design/features/storage/delegation.md) explains why a short protected interval avoids a callback channel or another persistent log.
+
+#### Measurements on a source checkout
+
+Two Linux machines used an authenticated encrypted relay, a single coordinator and loopback Floci. The checkout held 14,387 regular files in 2,167 directories, totaling 182,631,278 bytes. We omitted Git metadata and three symlinks. The native ext4 and local mount runs were on the coordinator host. These numbers describe individual runs with variable relay latency.
+
+| Operation | Native ext4 | Previous coordinator | Validation | Delegation enabled |
+| --- | ---: | ---: | ---: | ---: |
+| Local repeated 4 KiB read, median | 0.25 µs | 73.58 µs | 67.35 µs | 20.00 µs |
+| Remote repeated 4 KiB read, median | — | 45.08 ms | 44.88 ms | 6.54 µs |
+| Remote repeated 4 KiB read, p95 | — | 89.40 ms | 102.24 ms | 16.46 µs |
+| Local full tree verification, second pass | 1.07 s | 42.53 s | Unmeasured | 42.94 s |
+| Local Git search, second pass | 0.091 s | 18.22 s | Unmeasured | 17.20 s |
+
+We read 16 KiB twice on each of eight open files, cycled through four 4 KiB subranges 48 times and repeated the first 4 KiB another 24 times. The table uses the final 192 calls. First remote reads with delegation enabled took a median of 44.54 ms, confirmation 43.86 ms and opening a path 586 ms. With a 20 ms pause before each of 48 further reads on one descriptor, half took over 10 ms and p95 reached 48.08 ms. Across the burst and paced runs, server replies including metadata and heartbeats fell from 2,862,313 bytes to 171,703 with validation and 141,535 with delegation. Counts exclude relay framing and encryption.
+
+The local scan verified every directory, file path, executable bit and Git blob ID. A two-thread `git grep --no-index -l` across two source subtrees returned the same 40 paths. Neither run establishes a speedup for one-pass scans. Traversal and open still contact the coordinator, and the next file replaces the saved range.
+
+The remote reader checked each of 24 acknowledged peer overwrites. Writer latency was 121 ms median and 174 ms maximum. Suspending the reader process across a write, shrinking and regrowing the file, renaming, replacing and reusing its name all preserved the expected bytes on open handles. A separate crash exercise paused Floci and killed the coordinator after it acknowledged a 4,000-byte overwrite. The reader reported an I/O error, the published revision still held the earlier bytes and both mounts saw the acknowledged bytes after journal recovery and reattachment. File sync then confirmed publication.
+
+In a three-mount experiment, holding the operation lock during a conflict delayed an unrelated read issued 20 ms later by a median of 142 ms. Releasing it while waiting reduced this to 0.23 ms over 12 trials. The conflicting write still took 161 ms. Run `just bench coordinated` for a separate, synthetic single-host comparison that warms a reader before each peer overwrite and checks the next read. Production S3 latency, host disk loss and arbitrary VM time jumps remain untested.
 
 ### Measurements with two Linux hosts
 
-Two real FUSE mounts shared one coordinator and loopback Floci. The second machine used a temporary authenticated, encrypted relay between private sockets. The native comparison used two processes on the same ext4 volume. Neither mount client had bucket credentials. These are synthetic filesystem calls on virtual disks. Real S3 durability and wide-area latency need separate tests.
+The following measurements predate the read cache. Two real FUSE mounts shared one coordinator and loopback Floci. The second machine used a temporary authenticated, encrypted relay between private sockets. The native comparison used two processes on the same ext4 volume. Neither mount client had bucket credentials. These are synthetic filesystem calls on virtual disks. Real S3 durability and wide-area latency need separate tests.
 
 Each cell gives p50 / p95 in milliseconds on an open descriptor. We timed the syscall on its own machine. Reads and overwrites used 80 samples each, syncs used 24 and each append writer issued 128 records. Background publication was enabled.
 
@@ -344,4 +374,4 @@ The first two-machine run, before removing redundant polling requests and an ext
 
 Follow the [dependency review standard](../CODING_STANDARDS.md#dependency-review) for additions and upgrades.
 
-The S3 client uses the official AWS SDK for Rust and Smithy libraries. The mount uses [fuser](https://github.com/cberner/fuser) 0.19 for compatibility with the macFUSE interface on macOS 14. The CLI uses the same locked nix and signal-hook crates as the mount for kernel peer checks, socket polling and shutdown. The journal uses the existing libc binding for private file handling. No new third-party package was added for coordination. The Swift launcher uses system frameworks. Floci, FFmpeg and boto3 are test tools.
+The S3 client uses the official AWS SDK for Rust and Smithy libraries. The mount uses [fuser](https://github.com/cberner/fuser) 0.19 for compatibility with the macFUSE interface on macOS 14. The CLI uses the same locked nix and signal-hook crates as the mount for kernel peer checks, socket polling, elapsed time and shutdown. The journal uses the existing libc binding for private file handling. No new third-party package was added for coordination. The Swift launcher uses system frameworks. Floci, FFmpeg and boto3 are test tools.
