@@ -336,14 +336,14 @@ fn empty_file(mode: u32) -> Entry {
     }
 }
 
-fn empty(reply: ReplyEmpty, result: io::Result<()>) {
+pub(super) fn empty(reply: ReplyEmpty, result: io::Result<()>) {
     match result {
         Ok(()) => reply.ok(),
         Err(error) => reply.error(errno(error)),
     }
 }
 
-fn errno(error: io::Error) -> Errno {
+pub(super) fn errno(error: io::Error) -> Errno {
     if let Some(errno) = error.raw_os_error() {
         return Errno::from_i32(errno);
     }

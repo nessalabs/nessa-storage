@@ -1,3 +1,4 @@
+use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -10,7 +11,7 @@ use nessa_storage_project::{
 
 use super::directory::{Directory, INODE_HINT_BIT};
 use super::flush::{FlushKey, FlushResult};
-use super::{Project, checked_entry, os, parent_of, under};
+use super::{Attributes, Project, checked_entry, file_attr, os, parent_of, under};
 
 type Handle = Arc<Mutex<File>>;
 
@@ -51,6 +52,14 @@ impl State {
         };
         state.intern("", FileType::Directory);
         state
+    }
+
+    pub(super) fn file(&self, ino: INodeNo, id: FileHandle) -> io::Result<Handle> {
+        let handle = self.files.get(&id).ok_or_else(|| os(libc::EBADF))?;
+        if handle.lock().unwrap().ino != ino {
+            return Err(os(libc::EBADF));
+        }
+        Ok(Arc::clone(handle))
     }
 
     pub(super) fn name(&self, ino: INodeNo) -> io::Result<&str> {
@@ -165,7 +174,7 @@ impl State {
         self.collect(ino);
     }
 
-    fn close_file(&mut self, id: FileHandle, ino: INodeNo) {
+    pub(super) fn close_file(&mut self, id: FileHandle, ino: INodeNo) {
         let binding = self.files.remove(&id).unwrap().lock().unwrap().binding;
         if binding != ino {
             self.close_inode(binding);
@@ -398,12 +407,18 @@ impl State {
         self.stored_revision = revision;
     }
 
-    fn open_directory(&mut self, view: ProjectView, path: String, ino: INodeNo) -> FileHandle {
+    pub(super) fn open_directory(
+        &mut self,
+        view: ProjectView,
+        path: String,
+        ino: INodeNo,
+        inode_hints: RandomState,
+    ) -> FileHandle {
         let parent = self.intern(parent_of(&path), FileType::Directory);
         self.nodes.get_mut(&ino).unwrap().opens += 1;
         self.nodes.get_mut(&parent).unwrap().opens += 1;
         let id = self.next_handle();
-        let directory = Directory::new(view, path, ino, parent);
+        let directory = Directory::new(view, path, ino, parent, inode_hints);
         self.dirs.insert(id, Arc::new(directory));
         id
     }
@@ -488,9 +503,10 @@ impl File {
         self.working_blob().size()
     }
 
-    pub(super) fn attr(&self, project: &Project, ino: INodeNo) -> FileAttr {
+    pub(super) fn attr(&self, attributes: Attributes, ino: INodeNo) -> FileAttr {
         let mode = if self.executable { 0o755 } else { 0o644 };
-        let mut attr = project.attributes(
+        let mut attr = file_attr(
+            attributes,
             ino,
             self.size(),
             mode,
@@ -579,7 +595,7 @@ impl File {
         self.edited.as_ref().unwrap_or(&self.blob)
     }
 
-    fn read_view(&mut self) -> io::Result<Arc<ReadView>> {
+    pub(super) fn read_view(&mut self) -> io::Result<Arc<ReadView>> {
         if let Some(view) = &self.read_view {
             return Ok(Arc::clone(view));
         }
@@ -666,12 +682,7 @@ impl Project {
     }
 
     fn file(&self, ino: INodeNo, id: FileHandle) -> io::Result<Handle> {
-        let state = self.state.lock().unwrap();
-        let handle = state.files.get(&id).ok_or_else(|| os(libc::EBADF))?;
-        if handle.lock().unwrap().ino != ino {
-            return Err(os(libc::EBADF));
-        }
-        Ok(Arc::clone(handle))
+        self.state.lock().unwrap().file(ino, id)
     }
 
     pub(super) fn read(
@@ -763,7 +774,7 @@ impl Project {
             if !matches!(entry, Entry::Directory) {
                 return Err(os(libc::ENOTDIR));
             }
-            Ok(state.open_directory(view, path, ino))
+            Ok(state.open_directory(view, path, ino, RandomState::new()))
         })
     }
 
@@ -808,7 +819,7 @@ impl Project {
         }
         edited.modified = next_time(edited.modified, (self.clock)());
         if handle.is_some() {
-            return Ok(edited.attr(self, ino));
+            return Ok(edited.attr(self.attributes, ino));
         }
         drop(edited);
         let state = self.state.lock().unwrap();
@@ -817,6 +828,6 @@ impl Project {
             return Err(os(libc::ENOENT));
         }
         file.stage(&self.workspace)?;
-        Ok(file.attr(self, ino))
+        Ok(file.attr(self.attributes, ino))
     }
 }

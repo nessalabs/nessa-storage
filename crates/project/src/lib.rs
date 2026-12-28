@@ -10,7 +10,7 @@ mod workspace;
 
 pub use content::{ReadView, chunks_blob, digest, local_blob, read_range, verify_span};
 pub use view::{IndexPin, IndexPublish, ProjectIndex, ProjectRoot, ProjectView};
-pub use workspace::Workspace;
+pub use workspace::{PublishedView, Workspace};
 
 pub trait Store: Send + Sync {
     fn claim(&self, _owner_id: Option<[u8; 32]>) -> io::Result<()> {

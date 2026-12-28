@@ -4,9 +4,11 @@ use std::sync::mpsc::{TryRecvError, sync_channel};
 use std::thread;
 
 use nessa_storage_project::coordinated::{Client, Fault, Lock, ROOT, Request, Response};
-use nessa_storage_project::{Journal, Store};
+use nessa_storage_project::{Entry, Journal, Publish, Store, local_blob};
 
-use super::fixture::{File, Fixture, Gate, READ_WRITE, Save, WAIT, attr, lookup, rename};
+use super::fixture::{
+    File, Fixture, Gate, READ_WRITE, Save, TestClock, WAIT, attr, lookup, rename,
+};
 
 #[test]
 fn spec_coord_004_failure() {
@@ -217,4 +219,95 @@ fn failed_sync_append_fences_writer_and_preserves_one_record_for_peer_sync() {
         File::open(&fresh, entry.ino, READ_WRITE).read(&fresh, 64),
         b"base\nrecord\n"
     );
+}
+
+#[test]
+fn spec_parallel_007_collision() {
+    for matching_attempt in [false, true] {
+        let fixture = Fixture::default();
+        let coordinator = fixture.start();
+        let writer = coordinator.connect().unwrap();
+        let file = File::create(&writer, ROOT, "file");
+        file.write(&writer, 0, b"first");
+
+        fixture.store.reject_publish.store(true, Ordering::SeqCst);
+        assert_eq!(coordinator.publish(), Err(Fault::Io));
+        let pending = fixture.journal.load().unwrap().unwrap();
+        let mut foreign = pending.attempt.clone().unwrap();
+        fixture.store.reject_publish.store(false, Ordering::SeqCst);
+        if matching_attempt {
+            assert!(matches!(
+                fixture.store.publish(&foreign),
+                Ok(Publish::Created(_))
+            ));
+            foreign.revision += 1;
+        }
+        foreign.tree.insert(
+            "file".into(),
+            Entry::File {
+                blob: local_blob(b"wrong".to_vec()),
+                executable: false,
+            },
+        );
+        assert!(matches!(
+            fixture.store.publish(&foreign),
+            Ok(Publish::Created(_))
+        ));
+        if matching_attempt {
+            fixture
+                .store
+                .reject_next_latest
+                .store(true, Ordering::SeqCst);
+            assert_eq!(coordinator.publish(), Err(Fault::Io));
+            assert_eq!(fixture.journal.load().unwrap(), Some(pending.clone()));
+        }
+        assert_eq!(coordinator.publish(), Err(Fault::Disconnected));
+        drop((writer, coordinator));
+
+        let recovered = fixture.start_with_clock(Arc::new(TestClock::default()));
+        assert!(matches!(recovered, Err(Fault::Disconnected)));
+        assert_eq!(fixture.journal.load().unwrap(), Some(pending));
+        assert_eq!(fixture.store.latest().unwrap(), foreign);
+    }
+}
+
+#[test]
+fn spec_parallel_007_retry() {
+    for matching_attempt in [false, true] {
+        let fixture = Fixture::default();
+        let coordinator = fixture.start();
+        let writer = coordinator.connect().unwrap();
+        let file = File::create(&writer, ROOT, "file");
+        file.write(&writer, 0, b"first");
+
+        fixture
+            .store
+            .reject_publish
+            .store(!matching_attempt, Ordering::SeqCst);
+        fixture
+            .store
+            .lose_publish_reply
+            .store(matching_attempt, Ordering::SeqCst);
+        assert_eq!(coordinator.publish(), Err(Fault::Io));
+        let pending = fixture.journal.load().unwrap().unwrap();
+        let head = fixture.store.latest().unwrap();
+        assert_eq!(head.revision, u64::from(matching_attempt));
+        drop((writer, coordinator));
+
+        fixture.store.reject_publish.store(true, Ordering::SeqCst);
+        let recovered = fixture.start();
+        let reader = recovered.connect().unwrap();
+        let live = attr(&reader, &lookup(ROOT, "file"));
+        assert_eq!(
+            File::open(&reader, live.ino, READ_WRITE).read(&reader, 32),
+            b"first"
+        );
+        assert_eq!(fixture.journal.load().unwrap(), Some(pending.clone()));
+        assert_eq!(fixture.store.latest().unwrap(), head);
+
+        fixture.store.reject_publish.store(false, Ordering::SeqCst);
+        assert_eq!(recovered.publish(), Ok(()));
+        assert_eq!(fixture.store.latest().unwrap(), pending.attempt.unwrap());
+        assert!(fixture.journal.load().unwrap().is_none());
+    }
 }

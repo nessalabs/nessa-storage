@@ -223,10 +223,19 @@ impl History {
     }
 }
 
+pub enum Read {
+    Block(Gate),
+    Reject,
+}
+
 #[derive(Default)]
 pub struct MemoryStore {
     pub gate: Mutex<Option<Gate>>,
     pub reject_publish: AtomicBool,
+    pub lose_publish_reply: AtomicBool,
+    pub reject_next_latest: AtomicBool,
+    pub next_read: Mutex<Option<Read>>,
+    reject_next_revision: AtomicBool,
     history: Mutex<History>,
 }
 
@@ -258,6 +267,9 @@ impl MemoryStore {
 
 impl Store for MemoryStore {
     fn latest(&self) -> io::Result<Snapshot> {
+        if self.reject_next_latest.swap(false, Ordering::SeqCst) {
+            return Err(io::Error::other("latest revision unavailable"));
+        }
         Ok(self
             .history
             .lock()
@@ -268,6 +280,9 @@ impl Store for MemoryStore {
     }
 
     fn revision(&self, revision: u64) -> io::Result<Option<Snapshot>> {
+        if self.reject_next_revision.swap(false, Ordering::SeqCst) {
+            return Err(io::Error::other("revision unavailable"));
+        }
         Ok(self
             .history
             .lock()
@@ -289,10 +304,21 @@ impl Store for MemoryStore {
         if history.revisions.contains_key(&candidate.revision) {
             return Ok(Publish::Occupied);
         }
-        Ok(Publish::Created(history.insert(candidate)))
+        let created = history.insert(candidate);
+        if self.lose_publish_reply.swap(false, Ordering::SeqCst) {
+            self.reject_next_revision.store(true, Ordering::SeqCst);
+            return Err(io::Error::other("publication response lost"));
+        }
+        Ok(Publish::Created(created))
     }
 
     fn read(&self, span: Span) -> io::Result<Arc<[u8]>> {
+        let next = self.next_read.lock().unwrap().take();
+        match next {
+            Some(Read::Block(gate)) => gate.pause(),
+            Some(Read::Reject) => return Err(io::Error::other("payload unavailable")),
+            None => {}
+        }
         self.history
             .lock()
             .unwrap()

@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::io::{self, ErrorKind};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use nessa_storage_core::identity::{IdentityError, Registry};
@@ -8,12 +8,13 @@ use nessa_storage_core::identity::{IdentityError, Registry};
 use crate::{Entry, Workspace};
 
 use super::directory::Directory;
-use super::files::Detached;
+use super::files::{Detached, SelectedRead};
 use super::metadata::Metadata;
 use super::{Access, Attr, Client, Fault, Kind, LeaseClock, Request, Response, SERVER_WINDOW};
 
 pub struct Coordinator {
     workspace: Workspace,
+    publisher: Mutex<()>,
     state: Mutex<State>,
 }
 
@@ -25,6 +26,13 @@ pub struct Session {
 #[derive(Default)]
 struct Draining<'a> {
     coordinator: Option<&'a Coordinator>,
+}
+
+struct FenceOnPanic<'a>(&'a Coordinator);
+
+pub(super) enum Dispatch {
+    Reply(Response),
+    Read(SelectedRead),
 }
 
 pub(super) struct State {
@@ -64,8 +72,12 @@ pub(super) enum Handle {
 impl Coordinator {
     pub fn new(workspace: Workspace, clock: Arc<dyn LeaseClock>) -> Result<Self, Fault> {
         let leases = Leases::new(clock)?;
+        if !workspace.verify_recovered_attempt()? {
+            return Err(Fault::Disconnected);
+        }
         Ok(Self {
             workspace,
+            publisher: Mutex::new(()),
             state: Mutex::new(State {
                 registry: Registry::new(),
                 metadata: Metadata::default(),
@@ -86,15 +98,63 @@ impl Coordinator {
     }
 
     pub fn publish(&self) -> Result<(), Fault> {
-        self.state().publish(&self.workspace)
+        self.publish_through(true)
+    }
+
+    pub fn publish_pending(&self) -> Result<(), Fault> {
+        self.publish_through(false)
+    }
+
+    fn publish_through(&self, drain: bool) -> Result<(), Fault> {
+        let _ticket = self.publication_ticket()?;
+        self.publish_admitted(self.state(), drain)
+    }
+
+    fn publish_admitted<'a>(
+        &'a self,
+        mut state: MutexGuard<'a, State>,
+        drain: bool,
+    ) -> Result<(), Fault> {
+        let workspace = &self.workspace;
+        state.ready(workspace)?;
+        let target = drain.then(|| workspace.publication_generation());
+        loop {
+            let attempt = workspace.prepare_exclusive();
+            state.ready(workspace)?;
+            let Some(attempt) = attempt? else {
+                return Ok(());
+            };
+            let generation = attempt.generation();
+            drop(state);
+
+            let commit = workspace.upload_exclusive(attempt);
+            state = self.state();
+            state.ready(workspace)?;
+            let Some(commit) = commit? else {
+                state.fenced = true;
+                return Err(Fault::Disconnected);
+            };
+            let installed = workspace.install_exclusive(commit);
+            state.ready(workspace)?;
+            installed?;
+            if target.is_none_or(|target| generation >= target) {
+                return Ok(());
+            }
+        }
+    }
+
+    fn publication_ticket(&self) -> Result<MutexGuard<'_, ()>, Fault> {
+        self.publisher.lock().map_err(|_| Fault::Disconnected)
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(|poison| {
-            let mut state = poison.into_inner();
+        let lock = self.state.lock();
+        let failed = lock.is_err() || self.publisher.is_poisoned();
+        let mut state = lock.unwrap_or_else(PoisonError::into_inner);
+        if failed {
             state.fenced = true;
-            state
-        })
+        }
+        state
     }
 }
 
@@ -106,6 +166,27 @@ impl Client for Session {
         state.ready(workspace)?;
         state.registry.check_session(self.id)?;
         state.leases.active.remove(&self.id);
+        let synchronous_write =
+            matches!(request, Request::Write { sync: true, data, .. } if !data.is_empty());
+        let ticket = if matches!(
+            request,
+            Request::Sync { .. } | Request::Write { sync: true, .. }
+        ) {
+            drop(state);
+            let ticket = self.coordinator.publication_ticket()?;
+            state = self.coordinator.state();
+            state.ready(workspace)?;
+            state.registry.check_session(self.id)?;
+            if synchronous_write && workspace.has_pending_attempt() {
+                self.coordinator.publish_admitted(state, false)?;
+                state = self.coordinator.state();
+                state.ready(workspace)?;
+                state.registry.check_session(self.id)?;
+            }
+            Some(ticket)
+        } else {
+            None
+        };
         while let Some((delay, recallable)) = state.request_barrier(workspace, request)? {
             draining.enter(&self.coordinator, &mut state)?;
             let before_wait = state.leases.observed;
@@ -124,14 +205,52 @@ impl Client for Session {
             }
         }
         draining.leave(&mut state);
-        let result = state.call(workspace, self.id, request);
+        let (operation, browse) = match request {
+            Request::Browse(inner) if inner.browsable() => (inner.as_ref(), true),
+            Request::Browse(_) => return Err(Fault::Invalid),
+            _ => (request, false),
+        };
+        let result = state.call(workspace, self.id, operation);
         state.ready(workspace)?;
-        result
+        match result? {
+            Dispatch::Reply(reply) if ticket.is_some() => {
+                let published = self.coordinator.publish_admitted(state, true);
+                if published.is_err() && synchronous_write {
+                    self.coordinator.state().disconnect(self.id);
+                    return Err(Fault::Disconnected);
+                }
+                published.map(|()| reply)
+            }
+            Dispatch::Reply(reply) if browse => {
+                let delegated = state
+                    .leases
+                    .grant(self.id, GrantScope::Directory)
+                    .unwrap_or(false);
+                Ok(Response::Browsed {
+                    epoch: state.generation,
+                    delegated,
+                    reply: Box::new(reply),
+                })
+            }
+            Dispatch::Reply(reply) => Ok(reply),
+            Dispatch::Read(read) => {
+                drop(state);
+                let result = {
+                    let _fence = FenceOnPanic(&self.coordinator);
+                    read.fetch(workspace)
+                };
+                let mut state = self.coordinator.state();
+                state.ready(workspace)?;
+                state.registry.check_session(self.id)?;
+                result?.finish(&mut state)
+            }
+        }
     }
 
     fn recall_pending(&self) -> bool {
         self.coordinator.state.try_lock().is_ok_and(|state| {
             !state.fenced
+                && !self.coordinator.publisher.is_poisoned()
                 && state
                     .leases
                     .active
@@ -144,6 +263,14 @@ impl Client for Session {
 impl Drop for Session {
     fn drop(&mut self) {
         self.coordinator.state().disconnect(self.id);
+    }
+}
+
+impl Drop for FenceOnPanic<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.state().fenced = true;
+        }
     }
 }
 
@@ -354,41 +481,14 @@ impl State {
         Ok(())
     }
 
-    pub(super) fn publish(&mut self, workspace: &Workspace) -> Result<(), Fault> {
-        self.ready(workspace)?;
-        if workspace.dirty() {
-            let result = workspace.sync_exclusive();
-            self.ready(workspace)?;
-            if !result? {
-                self.fenced = true;
-                return Err(Fault::Disconnected);
-            }
-        }
-        Ok(())
-    }
-
     fn call(
         &mut self,
         workspace: &Workspace,
         session: u64,
         request: &Request,
-    ) -> Result<Response, Fault> {
-        match *request {
-            Request::Browse(ref inner) => {
-                if !inner.browsable() {
-                    return Err(Fault::Invalid);
-                }
-                let reply = self.call(workspace, session, inner)?;
-                let delegated = self
-                    .leases
-                    .grant(session, GrantScope::Directory)
-                    .unwrap_or(false);
-                Ok(Response::Browsed {
-                    epoch: self.generation,
-                    delegated,
-                    reply: Box::new(reply),
-                })
-            }
+    ) -> Result<Dispatch, Fault> {
+        let reply = match *request {
+            Request::Browse(_) => Err(Fault::Invalid),
             Request::Lookup { parent, ref name } => self.lookup(workspace, session, parent, name),
             Request::Forget { ino, count } => {
                 self.registry.forget(session, ino, count)?;
@@ -423,28 +523,23 @@ impl State {
                 size,
                 known,
                 delegate,
-            } => self.read(
-                workspace,
-                (session, ino, handle),
-                (offset, size),
-                known,
-                delegate,
-            ),
+            } => {
+                return self.select_read(
+                    workspace,
+                    (session, ino, handle),
+                    (offset, size),
+                    known,
+                    delegate,
+                );
+            }
             Request::Write {
                 ino,
                 handle,
                 offset,
                 ref data,
                 append,
-                sync,
-            } => self.write(
-                workspace,
-                (session, ino, handle),
-                offset,
-                data,
-                append,
-                sync,
-            ),
+                ..
+            } => self.write(workspace, (session, ino, handle), offset, data, append),
             Request::SetAttr {
                 ino,
                 handle,
@@ -469,7 +564,6 @@ impl State {
             }
             Request::Sync { ino, handle } => {
                 self.registry.handle(session, ino, handle)?;
-                self.publish(workspace)?;
                 Ok(Response::Done)
             }
             Request::Close { ino, handle } => {
@@ -490,7 +584,8 @@ impl State {
                     capacity: view.capacity() as u64,
                 })
             }
-        }
+        };
+        reply.map(Dispatch::Reply)
     }
 
     pub(super) fn entry(&self, workspace: &Workspace, ino: u64) -> Result<Entry, Fault> {

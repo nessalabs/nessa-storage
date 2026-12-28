@@ -1,6 +1,8 @@
 use super::*;
 use nessa_storage_project::{CHUNK_BYTES, MAX_FILE_BYTES, Span, chunks_blob, local_blob};
 
+mod locality;
+
 fn fixture(len: usize) -> Snapshot {
     Snapshot {
         revision: 1,

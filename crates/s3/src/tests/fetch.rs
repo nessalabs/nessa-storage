@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     future::Future,
     io::{self, ErrorKind},
     pin::Pin,
@@ -24,7 +24,7 @@ use nessa_storage_project::{Blob, CHUNK_BYTES, Store, chunks_blob, local_blob, r
 use tokio::sync::oneshot;
 
 use super::{
-    ETAG, ProjectGet, assert_project_revision_key, chunked_file, chunked_record, project_requests,
+    ProjectGet, assert_project_revision_key, chunked_file, chunked_record, project_requests,
     record_get, suffix_get, transport,
 };
 use crate::S3Project;
@@ -33,8 +33,8 @@ const GATE_TIMEOUT: Duration = Duration::from_secs(10);
 const INDEPENDENT: [usize; 5] = [0, 2, 4, 6, 8];
 
 #[derive(Debug)]
-enum Event {
-    Started(usize, oneshot::Sender<()>),
+pub(super) enum Event {
+    Started(usize, oneshot::Sender<io::Result<()>>),
     Finished(usize),
     Read(io::Result<Vec<u8>>),
 }
@@ -42,10 +42,17 @@ enum Event {
 #[derive(Debug)]
 struct GatedGets {
     origin: Mutex<Option<HttpResponse>>,
-    reads: Mutex<HashMap<String, (usize, HttpResponse)>>,
+    reads: Mutex<HashMap<String, VecDeque<GatedReply>>>,
     events: Sender<Event>,
     active: Arc<AtomicUsize>,
     peak: Arc<AtomicUsize>,
+}
+
+#[derive(Debug)]
+struct GatedReply {
+    index: usize,
+    etag: Option<&'static str>,
+    reply: HttpResponse,
 }
 
 impl HttpConnector for GatedGets {
@@ -57,8 +64,19 @@ impl HttpConnector for GatedGets {
             assert_eq!(request.headers().get("if-match"), None);
             return HttpConnectorFuture::ready(Ok(self.origin.lock().unwrap().take().unwrap()));
         }
-        assert_eq!(request.headers().get("if-match"), Some(ETAG));
-        let (index, mut reply) = self.reads.lock().unwrap().remove(range).unwrap();
+        let GatedReply {
+            index,
+            etag,
+            mut reply,
+        } = self
+            .reads
+            .lock()
+            .unwrap()
+            .get_mut(range)
+            .unwrap()
+            .pop_front()
+            .unwrap();
+        assert_eq!(request.headers().get("if-match"), etag);
         let (release, ready) = oneshot::channel();
         let bytes = Bytes::copy_from_slice(reply.body().bytes().unwrap());
         *reply.body_mut() = SdkBody::from_body_1_x(HeldBody {
@@ -80,8 +98,8 @@ struct HeldBody {
     events: Sender<Event>,
     active: Arc<AtomicUsize>,
     peak: Arc<AtomicUsize>,
-    release: Option<oneshot::Sender<()>>,
-    ready: oneshot::Receiver<()>,
+    release: Option<oneshot::Sender<io::Result<()>>>,
+    ready: oneshot::Receiver<io::Result<()>>,
     bytes: Option<Bytes>,
     finished: bool,
 }
@@ -103,43 +121,77 @@ impl Body for HeldBody {
                 .send(Event::Started(self.index, release))
                 .unwrap();
         }
-        if self.bytes.is_none() {
-            if !self.finished {
-                self.active.fetch_sub(1, Ordering::SeqCst);
-                self.events.send(Event::Finished(self.index)).unwrap();
-                self.finished = true;
+        if self.bytes.is_some() {
+            let release = std::task::ready!(Pin::new(&mut self.ready).poll(context))
+                .unwrap_or_else(|_| Err(io::Error::other("held S3 response canceled")));
+            match release {
+                Ok(()) => return Poll::Ready(self.bytes.take().map(Frame::data).map(Ok)),
+                Err(error) => {
+                    self.bytes = None;
+                    self.finish();
+                    return Poll::Ready(Some(Err(error)));
+                }
             }
-            return Poll::Ready(None);
         }
-        std::task::ready!(Pin::new(&mut self.ready).poll(context)).unwrap();
-        Poll::Ready(self.bytes.take().map(Frame::data).map(Ok))
+        self.finish();
+        Poll::Ready(None)
     }
 }
 
-struct GatedProject {
-    project: S3Project,
+impl HeldBody {
+    fn finish(&mut self) {
+        if !self.finished {
+            self.active.fetch_sub(1, Ordering::SeqCst);
+            self.events.send(Event::Finished(self.index)).unwrap();
+            self.finished = true;
+        }
+    }
+}
+
+pub(super) struct GatedProject {
+    pub(super) project: S3Project,
     events: Sender<Event>,
-    incoming: Receiver<Event>,
-    peak: Arc<AtomicUsize>,
+    pub(super) incoming: Receiver<Event>,
+    pub(super) peak: Arc<AtomicUsize>,
 }
 
 fn gated_project(record: &[u8], indices: &[usize], corrupt: bool) -> GatedProject {
-    let reads = indices
-        .iter()
-        .map(|&index| {
-            let start = index * CHUNK_BYTES;
-            let mut bytes = record[start..start + CHUNK_BYTES].to_vec();
-            if corrupt && index == 0 {
-                bytes[0] ^= 1;
-            }
-            let ProjectGet { range, reply, .. } = record_get(record.len(), start, &bytes);
-            (range, (index, reply))
-        })
-        .collect();
+    let reads = indices.iter().map(|&index| {
+        let start = index * CHUNK_BYTES;
+        let mut bytes = record[start..start + CHUNK_BYTES].to_vec();
+        if corrupt && index == 0 {
+            bytes[0] ^= 1;
+        }
+        (index, record_get(record.len(), start, &bytes))
+    });
+    gated_responses(suffix_get(record), reads)
+}
+
+pub(super) fn gated_responses(
+    suffix: ProjectGet,
+    payloads: impl IntoIterator<Item = (usize, ProjectGet)>,
+) -> GatedProject {
+    let mut reads: HashMap<_, VecDeque<_>> = HashMap::new();
+    for (
+        index,
+        ProjectGet {
+            range,
+            reply,
+            if_match,
+            ..
+        },
+    ) in payloads
+    {
+        reads.entry(range).or_default().push_back(GatedReply {
+            index,
+            etag: if_match,
+            reply,
+        });
+    }
     let (events, incoming) = mpsc::channel();
     let peak = Arc::new(AtomicUsize::new(0));
     let connector = GatedGets {
-        origin: Mutex::new(Some(suffix_get(record).reply)),
+        origin: Mutex::new(Some(suffix.reply)),
         reads: Mutex::new(reads),
         events: events.clone(),
         active: Arc::new(AtomicUsize::new(0)),
@@ -184,11 +236,14 @@ fn gated_read(corrupt: bool, read: impl FnOnce(Receiver<Event>, Arc<AtomicUsize>
     });
 }
 
-fn next_event(events: &Receiver<Event>) -> Event {
+pub(super) fn next_event(events: &Receiver<Event>) -> Event {
     events.recv_timeout(GATE_TIMEOUT).unwrap()
 }
 
-fn first_wave(events: &Receiver<Event>, expected: &[usize]) -> HashMap<usize, oneshot::Sender<()>> {
+pub(super) fn first_wave(
+    events: &Receiver<Event>,
+    expected: &[usize],
+) -> HashMap<usize, oneshot::Sender<io::Result<()>>> {
     let releases: HashMap<_, _> = expected
         .iter()
         .map(|_| match next_event(events) {
@@ -200,8 +255,21 @@ fn first_wave(events: &Receiver<Event>, expected: &[usize]) -> HashMap<usize, on
     releases
 }
 
-fn finish(events: &Receiver<Event>, index: usize, release: oneshot::Sender<()>) {
-    release.send(()).unwrap();
+pub(super) fn finish(
+    events: &Receiver<Event>,
+    index: usize,
+    release: oneshot::Sender<io::Result<()>>,
+) {
+    complete(events, index, release, Ok(()));
+}
+
+pub(super) fn complete(
+    events: &Receiver<Event>,
+    index: usize,
+    release: oneshot::Sender<io::Result<()>>,
+    body: io::Result<()>,
+) {
+    release.send(body).unwrap();
     assert!(matches!(next_event(events), Event::Finished(actual) if actual == index));
 }
 
@@ -328,25 +396,20 @@ fn spec_fetch_001_concurrent() {
     } = gated_project(&record, &indices, false);
     thread::scope(|scope| {
         let first = scope.spawn(|| read_range(&project, &blobs[0], 0, usize::MAX));
-        let mut releases = first_wave(&incoming, &groups[0]);
-        let (started, starting) = mpsc::channel();
-        let project = &project;
-        let blob = &blobs[1];
-        let second = scope.spawn(move || {
-            started.send(()).unwrap();
-            read_range(project, blob, 0, usize::MAX)
-        });
-        starting.recv_timeout(GATE_TIMEOUT).unwrap();
-        assert!(matches!(
-            incoming.recv_timeout(Duration::from_millis(100)),
-            Err(mpsc::RecvTimeoutError::Timeout)
-        ));
-        for &index in &groups[0] {
+        let mut first_releases = first_wave(&incoming, &groups[0]);
+        let second = scope.spawn(|| read_range(&project, &blobs[1], 0, usize::MAX));
+        let [released, remaining @ ..] = groups[0];
+        finish(
+            &incoming,
+            released,
+            first_releases.remove(&released).unwrap(),
+        );
+        for index in groups[1] {
+            let mut releases = first_wave(&incoming, &[index]);
             finish(&incoming, index, releases.remove(&index).unwrap());
         }
-        let mut releases = first_wave(&incoming, &groups[1]);
-        for &index in &groups[1] {
-            finish(&incoming, index, releases.remove(&index).unwrap());
+        for index in remaining {
+            finish(&incoming, index, first_releases.remove(&index).unwrap());
         }
         for (worker, indices) in [first, second].into_iter().zip(groups) {
             let expected = indices
@@ -356,6 +419,147 @@ fn spec_fetch_001_concurrent() {
         }
     });
     assert_eq!(peak.load(Ordering::SeqCst), 4);
+}
+
+#[test]
+fn spec_parallel_003_bound() {
+    let first_indices = [0, 2, 4];
+    let single = 6;
+    let second_indices = [8, 10, 12, 14];
+    let indices = [
+        first_indices.as_slice(),
+        &[single],
+        second_indices.as_slice(),
+    ]
+    .concat();
+    let (record, stored) = chunked_record(17, CHUNK_BYTES);
+    let parts = chunked_file(&stored).parts();
+    let first_blob = chunks_blob(first_indices.map(|index| parts[index].clone()).to_vec()).unwrap();
+    let second_blob =
+        chunks_blob(second_indices.map(|index| parts[index].clone()).to_vec()).unwrap();
+    let GatedProject {
+        project,
+        incoming,
+        peak,
+        ..
+    } = gated_project(&record, &indices, false);
+    let expected = |indices: &[usize]| {
+        indices
+            .iter()
+            .flat_map(|&index| &record[index * CHUNK_BYTES..(index + 1) * CHUNK_BYTES])
+            .copied()
+            .collect::<Vec<_>>()
+    };
+    thread::scope(|scope| {
+        let first = scope.spawn(|| read_range(&project, &first_blob, 0, usize::MAX));
+        let mut first_releases = first_wave(&incoming, &first_indices);
+        let one = scope.spawn(|| read_range(&project, &parts[single], 0, usize::MAX));
+        let mut single_release = first_wave(&incoming, &[single]);
+        let second = scope.spawn(|| read_range(&project, &second_blob, 0, usize::MAX));
+
+        finish(&incoming, single, single_release.remove(&single).unwrap());
+        for index in second_indices {
+            let mut releases = first_wave(&incoming, &[index]);
+            finish(&incoming, index, releases.remove(&index).unwrap());
+        }
+        assert_eq!(second.join().unwrap().unwrap(), expected(&second_indices));
+        assert_eq!(one.join().unwrap().unwrap(), expected(&[single]));
+        for index in first_indices {
+            finish(&incoming, index, first_releases.remove(&index).unwrap());
+        }
+        assert_eq!(first.join().unwrap().unwrap(), expected(&first_indices));
+    });
+    assert_eq!(peak.load(Ordering::SeqCst), 4);
+}
+
+#[test]
+fn spec_parallel_003_distinct() {
+    let groups = [[0, 2], [4, 6]];
+    let (record, stored) = chunked_record(9, CHUNK_BYTES);
+    let parts = chunked_file(&stored).parts();
+    let blobs = groups
+        .map(|indices| chunks_blob(indices.map(|index| parts[index].clone()).to_vec()).unwrap());
+    let GatedProject {
+        project,
+        incoming,
+        peak,
+        ..
+    } = gated_project(&record, &groups.concat(), false);
+    thread::scope(|scope| {
+        let first = scope.spawn(|| read_range(&project, &blobs[0], 0, usize::MAX));
+        let mut releases = first_wave(&incoming, &groups[0]);
+        let second = scope.spawn(|| read_range(&project, &blobs[1], 0, usize::MAX));
+        releases.extend(first_wave(&incoming, &groups[1]));
+
+        for (worker, indices) in [second, first].into_iter().zip(groups.into_iter().rev()) {
+            for index in indices {
+                finish(&incoming, index, releases.remove(&index).unwrap());
+            }
+            let expected = indices
+                .map(|index| &record[index * CHUNK_BYTES..(index + 1) * CHUNK_BYTES])
+                .concat();
+            assert_eq!(worker.join().unwrap().unwrap(), expected);
+        }
+    });
+    assert_eq!(peak.load(Ordering::SeqCst), 4);
+}
+
+#[test]
+fn spec_locality_004_duplicate() {
+    let window = 1024 * 1024;
+    let distinct_start = 2 + window / CHUNK_BYTES;
+    let (record, stored) = chunked_record(distinct_start + 5, CHUNK_BYTES);
+    let parts = chunked_file(&stored).parts();
+    let first = chunks_blob(parts[1..3].to_vec()).unwrap();
+    let overlap =
+        chunks_blob([&parts[1..3], &parts[distinct_start..distinct_start + 2]].concat()).unwrap();
+    let warm = &record[..CHUNK_BYTES];
+    let shared = &record[CHUNK_BYTES..3 * CHUNK_BYTES];
+    let prefetched = &record[CHUNK_BYTES..CHUNK_BYTES + window];
+    let distinct = &record[distinct_start * CHUNK_BYTES..(distinct_start + 2) * CHUNK_BYTES];
+    let GatedProject {
+        project,
+        incoming,
+        peak,
+        ..
+    } = gated_responses(
+        suffix_get(&record),
+        [
+            (0, record_get(record.len(), 0, warm)),
+            (1, record_get(record.len(), CHUNK_BYTES, prefetched)),
+            (
+                2,
+                record_get(record.len(), distinct_start * CHUNK_BYTES, distinct),
+            ),
+        ],
+    );
+
+    thread::scope(|scope| {
+        let warmup = scope.spawn(|| read_range(&project, &parts[0], 0, usize::MAX));
+        let mut initial = first_wave(&incoming, &[0]);
+        finish(&incoming, 0, initial.remove(&0).unwrap());
+        assert_eq!(warmup.join().unwrap().unwrap(), warm);
+
+        let leader = scope.spawn(|| read_range(&project, &first, 0, usize::MAX));
+        let mut common = first_wave(&incoming, &[1]);
+        let duplicate = scope.spawn(|| read_range(&project, &first, 0, usize::MAX));
+        let follower = scope.spawn(|| read_range(&project, &overlap, 0, usize::MAX));
+        let mut unrelated = first_wave(&incoming, &[2]);
+        finish(&incoming, 2, unrelated.remove(&2).unwrap());
+        finish(&incoming, 1, common.remove(&1).unwrap());
+
+        assert_eq!(leader.join().unwrap().unwrap(), shared);
+        assert_eq!(duplicate.join().unwrap().unwrap(), shared);
+        assert_eq!(
+            follower.join().unwrap().unwrap(),
+            [shared, distinct].concat()
+        );
+    });
+    assert!(matches!(
+        incoming.try_recv(),
+        Err(mpsc::TryRecvError::Empty)
+    ));
+    assert_eq!(peak.load(Ordering::SeqCst), 2);
 }
 
 #[test]

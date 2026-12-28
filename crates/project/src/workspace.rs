@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::io::{self, ErrorKind};
+use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
@@ -10,11 +11,12 @@ use crate::{
 };
 use crate::{IndexPin, MAX_PAGED_ENTRIES, MergeError, merge_file_with_occupancy};
 
+mod exclusive;
 mod pins;
 mod projection;
 
 use pins::Pins;
-use projection::{affected, matches_flat, rebase};
+use projection::{matches_flat, rebase};
 
 const MAX_PUBLICATION_COLLISIONS: usize = 4;
 
@@ -26,6 +28,45 @@ pub struct Workspace {
     state: Mutex<State>,
     syncing: Mutex<PollState>,
     pins: Pins,
+}
+
+pub struct PublishedView {
+    store: Arc<dyn Store>,
+    view: ProjectView,
+    revision: NonZeroU64,
+}
+
+impl PublishedView {
+    pub fn open(store: Arc<dyn Store>, revision: NonZeroU64) -> io::Result<Self> {
+        let root = find_revision(&store, revision.get())?.ok_or_else(|| {
+            io::Error::new(
+                ErrorKind::NotFound,
+                format!("project revision {revision} does not exist"),
+            )
+        })?;
+        let stored = match root {
+            ProjectRoot::Flat(snapshot) => StoredSnapshot::flat(snapshot),
+            ProjectRoot::Paged(_) => StoredSnapshot::open(root)?,
+        };
+        let view = ProjectView::new(stored.index, stored.tree.clone(), stored.tree);
+        Ok(Self {
+            store,
+            view,
+            revision,
+        })
+    }
+
+    pub fn view(&self) -> &ProjectView {
+        &self.view
+    }
+
+    pub fn store(&self) -> &dyn Store {
+        self.store.as_ref()
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision.get()
+    }
 }
 
 #[derive(Default)]
@@ -105,6 +146,11 @@ impl StoredSnapshot {
 struct Attempt {
     snapshot: Arc<Snapshot>,
     generation: u64,
+}
+
+enum HeadLookup {
+    BestEffort,
+    Required,
 }
 
 enum Resolution {
@@ -444,21 +490,6 @@ impl Workspace {
         self.journal_failed.load(Ordering::Relaxed)
     }
 
-    pub(super) fn sync_exclusive(&self) -> io::Result<bool> {
-        let _syncing = self
-            .syncing
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        while let Some((base, attempt, new)) = self.capture()? {
-            let resolution = self.publish(&base, &attempt, new)?;
-            if !matches!(resolution, Resolution::Committed { head: None, .. }) {
-                return Ok(false);
-            }
-            self.adopt(resolution)?;
-        }
-        Ok(true)
-    }
-
     pub fn sync(&self) -> io::Result<u64> {
         self.sync_reporting_conflicts(|_| {})
     }
@@ -484,7 +515,7 @@ impl Workspace {
             };
             polling.observed_next = false;
             publishing = true;
-            let resolution = self.publish(&base, &attempt, new)?;
+            let resolution = self.publish(&base, &attempt, new, HeadLookup::BestEffort)?;
             let committed = matches!(&resolution, Resolution::Committed { .. });
             let (revision, conflicts) = self.adopt(resolution)?;
             if !conflicts.is_empty() {
@@ -522,11 +553,20 @@ impl Workspace {
         Ok(())
     }
 
-    fn replace(&self, state: &mut State, mut next: State) -> io::Result<()> {
+    fn replace(&self, state: &mut State, next: State) -> io::Result<()> {
+        self.replace_state(state, next, true)
+    }
+
+    fn replace_state(
+        &self,
+        state: &mut State,
+        mut next: State,
+        prepare_pins: bool,
+    ) -> io::Result<()> {
         next.deferred = false;
         next.compact();
         next.check_projection(&next.local)?;
-        let pins = if next.base.revision != state.base.revision {
+        let pins = if prepare_pins && next.base.revision != state.base.revision {
             self.pins.prepare(&next.view())?
         } else {
             Vec::new()
@@ -587,10 +627,11 @@ impl Workspace {
         base: &StoredSnapshot,
         attempt: &Attempt,
         new: bool,
+        head_lookup: HeadLookup,
     ) -> io::Result<Resolution> {
         let candidate = &*attempt.snapshot;
         if !new && let Some(observed) = self.find_revision(candidate.revision)? {
-            return self.reconcile(base, candidate, observed);
+            return self.reconcile(base, candidate, observed, head_lookup);
         }
         let publication = match &base.index {
             Some(index) => index.publish(&base.tree, candidate),
@@ -635,7 +676,7 @@ impl Workspace {
                 resolve(base, candidate, observed, Some(head))
             }
             Err(error) => match self.find_revision(candidate.revision) {
-                Ok(Some(observed)) => self.reconcile(base, candidate, observed),
+                Ok(Some(observed)) => self.reconcile(base, candidate, observed, head_lookup),
                 Ok(None) | Err(_) => Err(error),
             },
         }
@@ -646,8 +687,13 @@ impl Workspace {
         base: &StoredSnapshot,
         candidate: &Snapshot,
         observed: ProjectRoot,
+        head_lookup: HeadLookup,
     ) -> io::Result<Resolution> {
-        resolve(base, candidate, observed, self.available_head()?)
+        let head = match head_lookup {
+            HeadLookup::BestEffort => self.available_head()?,
+            HeadLookup::Required => Some(latest(&self.store)?),
+        };
+        resolve(base, candidate, observed, head)
     }
 
     fn available_head(&self) -> io::Result<Option<ProjectRoot>> {
@@ -673,23 +719,11 @@ impl Workspace {
                     .attempt
                     .as_ref()
                     .ok_or_else(|| invalid_data("missing attempt"))?;
-                let mut accepted = StoredSnapshot::open(snapshot)?;
-                if state.base.index.is_some() || accepted.index.is_some() {
-                    let published = affected(&state.base.tree, [&attempt.snapshot.tree]);
-                    let projected = projection::collect(&accepted, &published)?;
-                    if published
-                        .iter()
-                        .any(|path| projected.get(path) != attempt.snapshot.tree.get(path))
-                    {
-                        return Err(invalid_data(
-                            "published snapshot differs from attempted revision",
-                        ));
-                    }
-                    if accepted.index.is_some() {
-                        accepted = accepted.with_tree(projected);
-                    }
-                }
-                let accepted = Arc::new(accepted);
+                let accepted = Arc::new(projection::accept(
+                    &state.base,
+                    &attempt.snapshot,
+                    snapshot,
+                )?);
                 let target = match head {
                     Some(head) => Arc::new(StoredSnapshot::open(head)?),
                     None => accepted.clone(),

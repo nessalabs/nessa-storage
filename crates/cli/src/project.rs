@@ -1,5 +1,6 @@
 use std::{
     io::{self, ErrorKind, Write},
+    num::NonZeroU64,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -9,8 +10,8 @@ use clap::Subcommand;
 use nessa_storage_core::ObjectLocation;
 use nessa_storage_project::coordinated::{Coordinator, LeaseClock};
 use nessa_storage_project::{
-    Blob, Entry, Journal, ProjectRoot, Store, Workspace, read_range, validate_author,
-    validate_blob, validate_path,
+    Blob, Entry, Journal, ProjectRoot, PublishedView, Store, Workspace, read_range,
+    validate_author, validate_blob, validate_path,
 };
 use nessa_storage_s3::validate_project_location;
 use serde_json::{Value, json};
@@ -41,6 +42,16 @@ pub(super) enum ProjectCommand {
         /// Poll interval in milliseconds.
         #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u64).range(10..))]
         poll_ms: u64,
+    },
+    /// Mount a published S3 project revision read-only in the foreground.
+    Snapshot {
+        #[arg(value_name = "S3_URI")]
+        project: String,
+        #[arg(value_name = "EMPTY_DIR")]
+        mountpoint: PathBuf,
+        /// Positive revision number to mount.
+        #[arg(long, value_name = "N")]
+        revision: NonZeroU64,
     },
     /// Serve one writable S3 project over a private Unix socket.
     Serve {
@@ -108,6 +119,8 @@ pub(super) trait Effects {
     fn mount(&self, workspace: Arc<Workspace>, mountpoint: &Path, poll: Duration)
     -> io::Result<()>;
 
+    fn mount_snapshot(&self, published: PublishedView, mountpoint: &Path) -> io::Result<()>;
+
     fn bind(&self, socket: &Path) -> io::Result<Box<dyn Listener>>;
 
     fn server_clock(&self) -> Arc<dyn LeaseClock>;
@@ -152,6 +165,16 @@ pub(super) fn execute(
                 Duration::from_millis(poll_ms),
             )
         }
+        ProjectCommand::Snapshot {
+            project,
+            mountpoint,
+            revision,
+        } => {
+            let location = project_location(&project)?;
+            let store = effects.open_store(&location)?;
+            let published = PublishedView::open(store, revision)?;
+            effects.mount_snapshot(published, &mountpoint)
+        }
         ProjectCommand::Serve {
             project,
             socket,
@@ -167,7 +190,7 @@ pub(super) fn execute(
             let workspace = Workspace::open(Arc::clone(&store), journal, agent)?;
             let coordinator =
                 Coordinator::new(workspace, effects.server_clock()).map_err(|fault| {
-                    io::Error::other(format!("coordinator startup grace failed: {fault:?}"))
+                    io::Error::other(format!("coordinator startup failed: {fault:?}"))
                 })?;
             let listener = effects.bind(&socket)?;
             store.claim(Some(owner_id))?;

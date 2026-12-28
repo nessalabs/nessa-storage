@@ -1,6 +1,6 @@
 use super::super::{
-    Entry, MAX_PENDING_BYTES, Pack, Snapshot, Tree, encode_tree, preceding_span, same_entry,
-    validate_tree,
+    Entry, LayoutLimit, MAX_PENDING_BYTES, Pack, Snapshot, Tree, encode_tree, preceding_span,
+    same_entry, validate_tree,
 };
 use super::{
     DecodedPage, MAX_PAGE_BYTES, PageDescriptor, PageRoot, append_root, check_snapshot,
@@ -15,6 +15,11 @@ struct Edit<'a> {
     after: Option<&'a Entry>,
 }
 
+pub(super) enum PayloadOrder {
+    SmallFilesFirst,
+    Path,
+}
+
 /// Encodes a paged revision from a projection of the paths affected by an edit.
 ///
 /// Both projections include their paths' ancestors. A path present only in the
@@ -23,6 +28,61 @@ pub fn splice_revision(
     previous: &PageRoot,
     base: &Tree,
     snapshot: &Snapshot,
+    load: impl FnMut(&PageDescriptor) -> io::Result<DecodedPage>,
+) -> io::Result<(Vec<u8>, PageRoot)> {
+    splice(
+        previous,
+        base,
+        snapshot,
+        PayloadOrder::SmallFilesFirst,
+        load,
+    )
+}
+
+/// Checks the observed root against the complete splice using each publication layout.
+pub fn matches_spliced_revision(
+    previous: &PageRoot,
+    base: &Tree,
+    snapshot: &Snapshot,
+    observed: [u8; 32],
+    mut load: impl FnMut(&PageDescriptor) -> io::Result<DecodedPage>,
+) -> io::Result<bool> {
+    matches_layouts(observed, |order| {
+        let (_, root) = splice(previous, base, snapshot, order, &mut load)?;
+        Ok(root.fingerprint())
+    })
+}
+
+pub(super) fn matches_layouts(
+    observed: [u8; 32],
+    mut expected: impl FnMut(PayloadOrder) -> io::Result<[u8; 32]>,
+) -> io::Result<bool> {
+    let current_limit = match expected(PayloadOrder::SmallFilesFirst) {
+        Ok(fingerprint) if fingerprint == observed => return Ok(true),
+        Ok(_) => None,
+        Err(error) if is_layout_limit(&error) => Some(error),
+        Err(error) => return Err(error),
+    };
+    match expected(PayloadOrder::Path) {
+        Ok(fingerprint) if fingerprint == observed => Ok(true),
+        Ok(_) => current_limit.map_or(Ok(false), Err),
+        Err(error) if is_layout_limit(&error) => Err(current_limit.unwrap_or(error)),
+        Err(error) => Err(error),
+    }
+}
+
+fn is_layout_limit(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::InvalidInput
+        && error
+            .get_ref()
+            .is_some_and(|cause| cause.is::<LayoutLimit>())
+}
+
+pub(super) fn splice(
+    previous: &PageRoot,
+    base: &Tree,
+    snapshot: &Snapshot,
+    order: PayloadOrder,
     mut load: impl FnMut(&PageDescriptor) -> io::Result<DecodedPage>,
 ) -> io::Result<(Vec<u8>, PageRoot)> {
     let revision = snapshot.revision;
@@ -38,6 +98,10 @@ pub fn splice_revision(
 
     let changes = changes(previous.pages(), base, &snapshot.tree);
     let mut pack = Pack::new(MAX_PENDING_BYTES);
+    if let PayloadOrder::SmallFilesFirst = order {
+        let entries = changes.values().flatten().filter_map(|edit| edit.after);
+        pack.prioritize_small_files(revision, entries)?;
+    }
     let mut metadata = Vec::new();
     let mut pages = Vec::with_capacity(previous.pages().len());
     let mut removed_directories = Vec::new();

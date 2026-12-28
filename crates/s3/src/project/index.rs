@@ -9,7 +9,8 @@ use nessa_storage_project::{
     Entry, IndexPin, IndexPublish, ProjectIndex, ProjectRoot, Snapshot, Tree,
 };
 use nessa_storage_records::{
-    DecodedPage, PageDescriptor, PageRoot, PageSource, RevisionIndex, splice_revision,
+    DecodedPage, PageDescriptor, PageRoot, PageSource, RevisionIndex, matches_spliced_revision,
+    splice_revision,
 };
 
 use super::{
@@ -401,8 +402,13 @@ impl ProjectIndex for S3Index {
         if observed.revision() != candidate.revision || observed.author() != candidate.author {
             return Ok(false);
         }
-        let (_, expected) = splice_revision(&self.root, base, candidate, |page| self.page(page))?;
-        Ok(expected.fingerprint() == observed.fingerprint())
+        matches_spliced_revision(
+            &self.root,
+            base,
+            candidate,
+            observed.fingerprint(),
+            |page| self.page(page),
+        )
     }
 }
 

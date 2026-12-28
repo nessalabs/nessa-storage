@@ -8,9 +8,9 @@ use std::{
 
 use nessa_storage_core::ObjectLocation;
 use nessa_storage_journal::FileJournal;
-use nessa_storage_mount::{mount_coordinated, mount_project, prepare_mountpoint};
+use nessa_storage_mount::{mount_coordinated, mount_project, mount_snapshot, prepare_mountpoint};
 use nessa_storage_project::coordinated::{Coordinator, LeaseClock};
-use nessa_storage_project::{Journal, Store, Workspace, digest};
+use nessa_storage_project::{Journal, PublishedView, Store, Workspace, digest};
 use nessa_storage_s3::{S3Project, S3Settings};
 use serde_json::json;
 
@@ -59,6 +59,10 @@ impl Effects for Native<'_> {
         poll: Duration,
     ) -> io::Result<()> {
         mount_project(workspace, mountpoint, poll)
+    }
+
+    fn mount_snapshot(&self, published: PublishedView, mountpoint: &Path) -> io::Result<()> {
+        mount_snapshot(published, mountpoint)
     }
 
     fn bind(&self, socket: &Path) -> io::Result<Box<dyn Listener>> {

@@ -74,7 +74,7 @@ pub struct S3Project {
     claim_key: String,
     admitted: OnceLock<[u8; CLAIM_BYTES]>,
     cache: Mutex<ProjectCache>,
-    demand_fetch: Mutex<()>,
+    payload_gets: fetch::PayloadGets,
 }
 
 impl S3Project {
@@ -94,7 +94,7 @@ impl S3Project {
             claim_key: format!("{}{CLAIM_SUFFIX}", location.key()),
             admitted: OnceLock::new(),
             cache: Mutex::new(ProjectCache::new()),
-            demand_fetch: Mutex::new(()),
+            payload_gets: fetch::PayloadGets::default(),
         }
     }
 
@@ -472,6 +472,16 @@ impl S3Project {
                 verify_span(span, file)?;
                 Arc::from(file)
             }
+            Some(CacheHit::Joined {
+                left,
+                start,
+                right,
+                end,
+            }) => {
+                let file = [&left[start..], &right[..end]].concat();
+                verify_span(span, &file)?;
+                file.into()
+            }
             None => return Ok(None),
         };
         self.cache
@@ -657,83 +667,7 @@ impl Store for S3Project {
     }
 
     fn read(&self, span: Span) -> io::Result<Arc<[u8]>> {
-        let end = fetch::span_end(span)?;
-        let (hit, read_ahead) = {
-            let mut cache = self.cache.lock().expect("project cache");
-            (cache.get(span), cache.observe_read(span))
-        };
-        if let Some(bytes) = self.cached_span(span, hit)? {
-            return Ok(bytes);
-        }
-        let origin = self.cached_origin(span.revision);
-        let origin = match origin {
-            Some(origin) => origin,
-            None => {
-                let origin = self.payload_origin(span.revision, [(span, end)])?;
-                let hit = self.cache.lock().expect("project cache").get(span);
-                if let Some(bytes) = self.cached_span(span, hit)? {
-                    return Ok(bytes);
-                }
-                origin
-            }
-        };
-        if end > origin.payload_size {
-            return Err(invalid_data("S3 project span extends into the index"));
-        }
-
-        let (range, max_span_size) = if read_ahead {
-            (
-                span.offset..(span.offset + CHUNK_BATCH_BYTES).min(origin.payload_size),
-                CHUNK_BYTES as u64,
-            )
-        } else if let Some(offset) =
-            small_window_start(span, end).filter(|_| span.size <= SMALL_FILE_BYTES)
-        {
-            (
-                offset..(offset + SMALL_WINDOW_BYTES).min(origin.payload_size),
-                SMALL_WINDOW_BYTES,
-            )
-        } else {
-            (span.offset..end, span.size)
-        };
-        let fetch_start = range.start;
-        let bytes = if range.is_empty() {
-            Vec::new()
-        } else {
-            self.transport.read_range(
-                &self.bucket,
-                &self.key(span.revision),
-                &origin.etag,
-                range,
-                origin.size,
-            )?
-        };
-
-        let file = &bytes[(span.offset - fetch_start) as usize..(end - fetch_start) as usize];
-        verify_span(span, file)?;
-        let (file, batch): (Arc<[u8]>, _) = if file.len() == bytes.len() {
-            (bytes.into(), None)
-        } else {
-            (
-                Arc::from(file),
-                Some(ReadBatch {
-                    revision: span.revision,
-                    offset: fetch_start,
-                    max_span_size,
-                    bytes: bytes.into(),
-                }),
-            )
-        };
-        let mut cache = self.cache.lock().expect("project cache");
-        if let Some(batch) = batch {
-            if read_ahead {
-                cache.set_chunk_batch(batch);
-            } else {
-                cache.set_small_window(batch, origin)?;
-            }
-        }
-        cache.insert(span, file.clone());
-        Ok(file)
+        self.read_span(span)
     }
 
     fn read_verified(&self, span: Span) -> io::Result<Arc<[u8]>> {
@@ -853,9 +787,13 @@ impl PageBatch<'_> {
     }
 }
 
+fn small_window_offset(offset: u64) -> u64 {
+    offset / SMALL_WINDOW_BYTES * SMALL_WINDOW_BYTES
+}
+
 fn small_window_start(span: Span, end: u64) -> Option<u64> {
-    let start = span.offset / SMALL_WINDOW_BYTES * SMALL_WINDOW_BYTES;
-    (span.size != 0 && end <= start + SMALL_WINDOW_BYTES).then_some(start)
+    let start = small_window_offset(span.offset);
+    (span.size != 0 && end.checked_sub(start)? <= SMALL_WINDOW_BYTES).then_some(start)
 }
 
 struct ReadBatch {
@@ -871,7 +809,7 @@ impl ReadBatch {
             return None;
         }
         let start = span.offset.checked_sub(self.offset)?;
-        let end = start + span.size;
+        let end = start.checked_add(span.size)?;
         (end <= self.bytes.len() as u64).then(|| CacheHit::Batch {
             bytes: self.bytes.clone(),
             range: start as usize..end as usize,
@@ -889,6 +827,12 @@ enum CacheHit {
     Batch {
         bytes: Arc<[u8]>,
         range: Range<usize>,
+    },
+    Joined {
+        left: Arc<[u8]>,
+        start: usize,
+        right: Arc<[u8]>,
+        end: usize,
     },
 }
 
@@ -1057,11 +1001,32 @@ impl ProjectCache {
         if let Some(hit) = self.chunk_batch.as_ref().and_then(|batch| batch.hit(span)) {
             return Some(hit);
         }
-        let start = small_window_start(span, span.offset + span.size)?;
-        self.small_windows
-            .get(&(span.revision, start))?
-            .batch
-            .hit(span)
+        if span.size == 0 {
+            return None;
+        }
+        let start = small_window_offset(span.offset);
+        let boundary = start.checked_add(SMALL_WINDOW_BYTES)?;
+        let end = span.offset.checked_add(span.size)?;
+        let left = self.small_windows.get(&(span.revision, start))?;
+        if end <= boundary {
+            return left.batch.hit(span);
+        }
+        if span.size > CHUNK_BYTES as u64 || left.batch.bytes.len() as u64 != SMALL_WINDOW_BYTES {
+            return None;
+        }
+        let left_bytes = left.batch.bytes.clone();
+        let origin = left.origin.clone();
+        let right = self.small_windows.get(&(span.revision, boundary))?;
+        let end = (end - boundary) as usize;
+        if origin != right.origin || end > right.batch.bytes.len() {
+            return None;
+        }
+        Some(CacheHit::Joined {
+            left: left_bytes,
+            start: (span.offset - start) as usize,
+            right: right.batch.bytes.clone(),
+            end,
+        })
     }
 
     fn set_chunk_batch(&mut self, batch: ReadBatch) {

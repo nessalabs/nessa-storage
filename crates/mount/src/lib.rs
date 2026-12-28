@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use nessa_storage_project::Workspace;
 use nessa_storage_project::coordinated::Client;
+use nessa_storage_project::{PublishedView, Workspace};
 use nessa_storage_reader::Reader;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -43,6 +43,23 @@ pub fn mount_project(
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = (workspace, mountpoint, poll);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "mounting is available on Linux and macOS",
+        ))
+    }
+}
+
+/// Mounts an already opened published project root read-only until unmount.
+///
+/// The mount point must be an existing, empty directory.
+pub fn mount_snapshot(published: PublishedView, mountpoint: &Path) -> io::Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    return fuse::mount_snapshot(published, mountpoint);
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (published, mountpoint);
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "mounting is available on Linux and macOS",

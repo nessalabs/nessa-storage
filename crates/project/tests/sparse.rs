@@ -14,6 +14,9 @@ use nessa_storage_project::{
 
 const WAIT: Duration = Duration::from_secs(5);
 
+#[path = "sparse/coordinated.rs"]
+mod coordinated;
+
 #[derive(Default)]
 struct JournalFixture {
     pending: Mutex<Option<Pending>>,
@@ -41,6 +44,7 @@ impl Journal for JournalFixture {
 struct PagedStore {
     history: Mutex<History>,
     publish_action: Mutex<Option<PublishAction>>,
+    lookup_gate: Mutex<Option<LookupGate>>,
     unavailable_revision: Mutex<Option<u64>>,
     unavailable_path: Mutex<Option<String>>,
     reported_len: AtomicUsize,
@@ -94,6 +98,13 @@ enum PublishAction {
     LoseReply,
 }
 
+struct LookupGate {
+    revision: u64,
+    path: &'static str,
+    started: SyncSender<()>,
+    resume: Receiver<io::Result<()>>,
+}
+
 impl Root {
     fn new(snapshot: Snapshot) -> Self {
         let fingerprint = digest(format!("{snapshot:?}").as_bytes());
@@ -105,6 +116,22 @@ impl Root {
 }
 
 impl PagedStore {
+    fn pause_lookup(
+        &self,
+        revision: u64,
+        path: &'static str,
+    ) -> (Receiver<()>, SyncSender<io::Result<()>>) {
+        let (started, waiting) = sync_channel(1);
+        let (resume, paused) = sync_channel(1);
+        *self.lookup_gate.lock().unwrap() = Some(LookupGate {
+            revision,
+            path,
+            started,
+            resume: paused,
+        });
+        (waiting, resume)
+    }
+
     fn advance(&self, author: &str, change: impl FnOnce(&mut Tree)) {
         let mut history = self.history.lock().unwrap();
         let mut snapshot = history
@@ -215,6 +242,21 @@ impl ProjectIndex for Index {
     }
 
     fn get(&self, path: &str) -> io::Result<Option<Entry>> {
+        let gate = {
+            let mut gate = self.store.lookup_gate.lock().unwrap();
+            if gate
+                .as_ref()
+                .is_some_and(|request| request.revision == self.revision() && request.path == path)
+            {
+                gate.take()
+            } else {
+                None
+            }
+        };
+        if let Some(gate) = gate {
+            gate.started.send(()).unwrap();
+            gate.resume.recv_timeout(WAIT * 2).unwrap()?;
+        }
         if self.store.unavailable_path.lock().unwrap().as_deref() == Some(path)
             && !self
                 .store

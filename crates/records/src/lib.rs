@@ -15,7 +15,7 @@ pub use delta::{decode_delta, encode_delta};
 pub use pages::{
     DecodedPage, MAX_PAGE_BYTES, MAX_RECORD_BYTES, MAX_ROOT_BYTES, PageDescriptor, PageRoot,
     PageSource, RevisionIndex, decode_revision, encode_revision, index_size, is_paged,
-    splice_revision,
+    matches_spliced_revision, splice_revision,
 };
 
 pub const MAX_INDEX_BYTES: usize = MAX_ENTRIES * MAX_ENTRY_JSON_BYTES
@@ -132,8 +132,9 @@ pub fn encode(snapshot: &Snapshot) -> io::Result<(Vec<u8>, Snapshot)> {
 
 fn pack_revision(snapshot: &Snapshot) -> io::Result<(Pack, WireSnapshot)> {
     let mut pack = Pack::new(MAX_PENDING_BYTES);
-    let index = encode_snapshot(snapshot, false, |blob| {
-        pack.revision_span(blob, snapshot.revision)
+    let index = encode_snapshot(snapshot, false, |tree| {
+        pack.prioritize_small_files(snapshot.revision, tree.values())?;
+        encode_tree(tree, |blob| pack.revision_span(blob, snapshot.revision))
     })?;
     Ok((pack, index))
 }
@@ -188,15 +189,15 @@ pub fn encode_pending(identity: &str, pending: &Pending) -> io::Result<Vec<u8>> 
         io::ErrorKind::InvalidInput,
     )?;
     let mut pack = Pack::new(MAX_JOURNAL_PAYLOAD);
-    let base = encode_snapshot(&pending.base, true, |blob| {
-        pack.journal_span(blob, pending.base.revision)
+    let base = encode_snapshot(&pending.base, true, |tree| {
+        encode_tree(tree, |blob| pack.journal_span(blob, pending.base.revision))
     })?;
     let attempt = pending
         .attempt
         .as_ref()
         .map(|snapshot| {
-            encode_snapshot(snapshot, false, |blob| {
-                pack.journal_span(blob, snapshot.revision)
+            encode_snapshot(snapshot, false, |tree| {
+                encode_tree(tree, |blob| pack.journal_span(blob, snapshot.revision))
             })
         })
         .transpose()?;
@@ -319,7 +320,7 @@ fn same_blob(left: &Blob, right: &Blob) -> bool {
 fn encode_snapshot(
     snapshot: &Snapshot,
     allow_empty: bool,
-    encode_blob: impl FnMut(&Blob) -> io::Result<Span>,
+    encode_entries: impl FnOnce(&Tree) -> io::Result<WireTree>,
 ) -> io::Result<WireSnapshot> {
     check_snapshot(
         snapshot.revision,
@@ -333,7 +334,7 @@ fn encode_snapshot(
     Ok(WireSnapshot {
         revision: snapshot.revision,
         author: snapshot.author.clone(),
-        entries: encode_tree(&snapshot.tree, encode_blob)?,
+        entries: encode_entries(&snapshot.tree)?,
     })
 }
 
@@ -506,6 +507,24 @@ impl Pack {
         })
     }
 
+    fn prioritize_small_files<'a>(
+        &mut self,
+        revision: u64,
+        entries: impl IntoIterator<Item = &'a Entry>,
+    ) -> io::Result<()> {
+        for entry in entries {
+            if let Entry::File {
+                blob: Blob::Local { data, digest },
+                ..
+            } = entry
+                && data.len() <= CHUNK_BYTES
+            {
+                self.push(data, *digest, revision)?;
+            }
+        }
+        Ok(())
+    }
+
     fn revision_span(&mut self, blob: &Blob, revision: u64) -> io::Result<Span> {
         match blob {
             Blob::Local { data, digest } => self.push(data, *digest, revision),
@@ -635,8 +654,25 @@ fn write_metadata(
         },
         value,
     )
-    .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))
+    .map_err(|error| {
+        if error.is_io() {
+            error.into()
+        } else {
+            io::Error::new(io::ErrorKind::InvalidInput, error)
+        }
+    })
 }
+
+#[derive(Debug)]
+struct LayoutLimit(&'static str);
+
+impl fmt::Display for LayoutLimit {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.0)
+    }
+}
+
+impl std::error::Error for LayoutLimit {}
 
 struct IndexWriter<'a> {
     data: &'a mut Vec<u8>,
@@ -646,7 +682,10 @@ struct IndexWriter<'a> {
 impl Write for IndexWriter<'_> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         if bytes.len() > self.remaining {
-            return Err(invalid_input("project index exceeds size limit"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                LayoutLimit("project index exceeds size limit"),
+            ));
         }
         self.data.extend_from_slice(bytes);
         self.remaining -= bytes.len();

@@ -32,12 +32,12 @@ fi
 work=$(mktemp -d "${TMPDIR:-/tmp}/nessa-storage-projects.XXXXXXXX")
 cidfile="$work/floci.cid"
 declare -A mount_pids=()
-authors=(alice bob)
+mounts=(alice bob snapshot)
 
 cleanup() {
     local status=$? author directory pid
     trap - EXIT
-    for author in "${authors[@]}"; do
+    for author in "${mounts[@]}"; do
         directory="$work/$author"
         pid=${mount_pids[$author]:-}
         if timeout 3s mountpoint -q -- "$directory"; then
@@ -54,7 +54,7 @@ cleanup() {
         fi
     done
     if ((status != 0)); then
-        for author in "${authors[@]}"; do
+        for author in "${mounts[@]}"; do
             if [[ -s $work/$author.log ]]; then
                 cat -- "$work/$author.log" >&2
             fi
@@ -75,11 +75,15 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 start_mount() {
-    local author=$1 directory="$work/$1" pid attempt
+    local author=$1 directory="$work/$1"
     timeout --kill-after=5s 150s "$NESSA_BIN" project mount "$uri" "$directory" \
         --agent "$author" --journal "$work/$author.pending" --poll-ms 100 >> "$work/$author.log" 2>&1 &
-    pid=$!
-    mount_pids[$author]=$pid
+    mount_pids[$author]=$!
+    wait_for_mount "$author"
+}
+
+wait_for_mount() {
+    local author=$1 directory="$work/$1" pid=${mount_pids[$1]} attempt
     for ((attempt = 0; attempt < 100; attempt++)); do
         if timeout 2s mountpoint -q -- "$directory"; then
             return
@@ -104,7 +108,7 @@ stop_mount() {
     fail "$author mount did not exit after unmount."
 }
 
-mkdir -- "$work/alice" "$work/bob"
+mkdir -- "$work/alice" "$work/bob" "$work/snapshot"
 floci_start '' projects --cidfile "$cidfile" >/dev/null
 endpoint=$(floci_endpoint "$(< "$cidfile")")
 floci_wait "$endpoint"
@@ -133,6 +137,19 @@ timeout --kill-after=5s 90s python3 -E "$scripts/project-smoke.py" exercise "$wo
 stop_mount alice
 start_mount alice
 timeout --kill-after=5s 15s python3 -E "$scripts/project-smoke.py" remount "$work"
+revision=$(timeout 12s "$NESSA_BIN" project log "$uri" --limit 1 |
+    python3 -E -c 'import json, sys; print(json.load(sys.stdin)[0]["revision"])')
+timeout --kill-after=5s 60s "$NESSA_BIN" project snapshot "$uri" "$work/snapshot" \
+    --revision "$revision" > "$work/snapshot.log" 2>&1 &
+mount_pids[snapshot]=$!
+wait_for_mount snapshot
+timeout --kill-after=5s 20s python3 -E "$scripts/project-smoke.py" snapshot "$work" "$NESSA_BIN" "$uri"
+stop_mount snapshot
+if timeout 3s mountpoint -q -- "$work/snapshot"; then
+    fail 'Snapshot remained mounted after its process exited.'
+fi
+printf 'Snapshot kept the published bytes after a newer write, denied a writable open, and exited after unmount.\n'
+
 stop_mount alice
 stop_mount bob
 printf 'Floci project smoke test passed.\n'

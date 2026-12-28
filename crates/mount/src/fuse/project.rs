@@ -16,6 +16,8 @@ mod directory;
 mod filesystem;
 mod flush;
 mod handles;
+mod snapshot;
+pub(crate) use snapshot::mount_snapshot;
 #[cfg(test)]
 mod tests;
 
@@ -74,51 +76,14 @@ impl Project {
     }
 
     fn attr(&self, ino: INodeNo, entry: &Entry) -> FileAttr {
-        let (size, mode, links, kind) = match entry {
-            Entry::Directory => (0, 0o755, 2, FileType::Directory),
-            Entry::File { blob, executable } => (
-                blob.size(),
-                if *executable { 0o755 } else { 0o644 },
-                1,
-                FileType::RegularFile,
-            ),
-        };
-        self.attributes(ino, size, mode, links, kind)
-    }
-
-    fn attributes(
-        &self,
-        ino: INodeNo,
-        size: u64,
-        perm: u16,
-        nlink: u32,
-        kind: FileType,
-    ) -> FileAttr {
-        let Attributes { now, uid, gid } = self.attributes;
-        FileAttr {
-            ino,
-            size,
-            blocks: size.div_ceil(512),
-            atime: now,
-            mtime: now,
-            ctime: now,
-            crtime: now,
-            kind,
-            perm,
-            nlink,
-            uid,
-            gid,
-            rdev: 0,
-            blksize: BLOCK_SIZE,
-            flags: 0,
-        }
+        project_attr(self.attributes, ino, entry)
     }
 
     fn getattr(&self, ino: INodeNo, id: Option<FileHandle>) -> io::Result<FileAttr> {
         {
             let state = self.state.lock().unwrap();
             if let Some(handle) = id.and_then(|id| state.files.get(&id)) {
-                return Ok(handle.lock().unwrap().attr(self, ino));
+                return Ok(handle.lock().unwrap().attr(self.attributes, ino));
             }
         }
         self.with_named_view(ino, checked_entry, |state, _, _, entry| {
@@ -129,21 +94,7 @@ impl Project {
     fn lookup(&self, parent: INodeNo, name: &OsStr) -> io::Result<FileAttr> {
         self.with_named_view(
             parent,
-            |view, parent_path, expected| {
-                if !matches!(
-                    checked_entry(view, parent_path, expected)?,
-                    Entry::Directory
-                ) {
-                    return Err(os(libc::ENOTDIR));
-                }
-                let path = match name.to_str() {
-                    Some(".") => parent_path.to_owned(),
-                    Some("..") => parent_of(parent_path).to_owned(),
-                    _ => child(parent_path, name)?,
-                };
-                let entry = view.get(&path)?;
-                Ok((path, entry))
-            },
+            |view, path, expected| lookup_entry(view, path, expected, name),
             |state, _, _, (path, entry)| {
                 let Some(entry) = entry else {
                     state.detach_name(&path);
@@ -380,6 +331,68 @@ impl Project {
             .unwrap()
             .stage_released(&self.workspace, closing)
     }
+}
+
+fn project_attr(attributes: Attributes, ino: INodeNo, entry: &Entry) -> FileAttr {
+    let (size, mode, links, kind) = match entry {
+        Entry::Directory => (0, 0o755, 2, FileType::Directory),
+        Entry::File { blob, executable } => (
+            blob.size(),
+            if *executable { 0o755 } else { 0o644 },
+            1,
+            FileType::RegularFile,
+        ),
+    };
+    file_attr(attributes, ino, size, mode, links, kind)
+}
+
+fn file_attr(
+    attributes: Attributes,
+    ino: INodeNo,
+    size: u64,
+    perm: u16,
+    nlink: u32,
+    kind: FileType,
+) -> FileAttr {
+    let Attributes { now, uid, gid } = attributes;
+    FileAttr {
+        ino,
+        size,
+        blocks: size.div_ceil(512),
+        atime: now,
+        mtime: now,
+        ctime: now,
+        crtime: now,
+        kind,
+        perm,
+        nlink,
+        uid,
+        gid,
+        rdev: 0,
+        blksize: BLOCK_SIZE,
+        flags: 0,
+    }
+}
+
+fn lookup_entry(
+    view: &ProjectView,
+    parent_path: &str,
+    expected: FileType,
+    name: &OsStr,
+) -> io::Result<(String, Option<Entry>)> {
+    if !matches!(
+        checked_entry(view, parent_path, expected)?,
+        Entry::Directory
+    ) {
+        return Err(os(libc::ENOTDIR));
+    }
+    let path = match name.to_str() {
+        Some(".") => parent_path.to_owned(),
+        Some("..") => parent_of(parent_path).to_owned(),
+        _ => child(parent_path, name)?,
+    };
+    let entry = view.get(&path)?;
+    Ok((path, entry))
 }
 
 fn kind(entry: &Entry) -> FileType {

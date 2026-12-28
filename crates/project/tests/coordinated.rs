@@ -12,5 +12,7 @@ mod leases;
 mod locks;
 #[path = "coordinated/names.rs"]
 mod names;
+#[path = "coordinated/parallel.rs"]
+mod parallel;
 #[path = "coordinated/writes.rs"]
 mod writes;

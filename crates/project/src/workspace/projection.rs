@@ -193,6 +193,33 @@ pub(super) fn check_recovery(state: &State) -> io::Result<()> {
     Ok(())
 }
 
+pub(super) fn accept(
+    base: &StoredSnapshot,
+    attempt: &Snapshot,
+    root: ProjectRoot,
+) -> io::Result<StoredSnapshot> {
+    let accepted = StoredSnapshot::open(root)?;
+    if base.index.is_none() && accepted.index.is_none() {
+        return Ok(accepted);
+    }
+
+    let published = affected(&base.tree, [&attempt.tree]);
+    let projected = collect(&accepted, &published)?;
+    if published
+        .iter()
+        .any(|path| projected.get(path) != attempt.tree.get(path))
+    {
+        return Err(invalid_data(
+            "published snapshot differs from attempted revision",
+        ));
+    }
+    if accepted.index.is_some() {
+        Ok(accepted.with_tree(projected))
+    } else {
+        Ok(accepted)
+    }
+}
+
 pub(super) fn collect(base: &StoredSnapshot, names: &BTreeSet<String>) -> io::Result<Tree> {
     let Some(index) = &base.index else {
         return Ok(select(&base.tree, names));
@@ -274,17 +301,7 @@ pub(super) fn rebase(
     let names = affected(original, [desired]);
     check_count(names.len())?;
     let origin = collect(old, &names)?;
-    let mut local = origin.clone();
-    for name in differences(original, desired) {
-        match desired.get(name) {
-            Some(entry) => {
-                local.insert(name.to_owned(), entry.clone());
-            }
-            None => {
-                local.remove(name);
-            }
-        }
-    }
+    let mut local = apply_changes(original, desired, origin.clone());
     prefer_stored(&mut local, &old.tree, &old.parts);
     let remote = if head.index.is_some() {
         collect(&head, &names)?
@@ -393,6 +410,20 @@ fn check_count(count: usize) -> io::Result<()> {
     } else {
         Ok(())
     }
+}
+
+pub(super) fn apply_changes(original: &Tree, desired: &Tree, mut local: Tree) -> Tree {
+    for name in differences(original, desired) {
+        match desired.get(name) {
+            Some(entry) => {
+                local.insert(name.to_owned(), entry.clone());
+            }
+            None => {
+                local.remove(name);
+            }
+        }
+    }
+    local
 }
 
 fn differences<'a>(base: &'a Tree, local: &'a Tree) -> impl Iterator<Item = &'a str> {

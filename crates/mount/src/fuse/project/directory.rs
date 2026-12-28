@@ -22,18 +22,24 @@ pub(super) struct Directory {
 }
 
 impl Directory {
-    pub(super) fn new(view: ProjectView, path: String, ino: INodeNo, parent: INodeNo) -> Self {
+    pub(super) fn new(
+        view: ProjectView,
+        path: String,
+        ino: INodeNo,
+        parent: INodeNo,
+        inode_hints: RandomState,
+    ) -> Self {
         Self {
             view,
             path,
             ino,
             parent,
             cursor: Mutex::new(Cursor::new()),
-            inode_hints: RandomState::new(),
+            inode_hints,
         }
     }
 
-    fn read(
+    pub(super) fn read(
         &self,
         mut offset: u64,
         mut add: impl FnMut(INodeNo, u64, FileType, &str) -> bool,
@@ -58,8 +64,10 @@ impl Directory {
             saved.clone()
         };
         while let Some((name, kind)) = cursor.at(&self.view, &self.path, offset)? {
-            let inode =
-                INodeNo(INODE_HINT_BIT | (self.inode_hints.hash_one(name) & (INODE_HINT_BIT - 1)));
+            let inode = INodeNo(
+                INODE_HINT_BIT
+                    | (self.inode_hints.hash_one((&self.path, name)) & (INODE_HINT_BIT - 1)),
+            );
             if !add(inode, offset + 1, *kind, name) {
                 break;
             }

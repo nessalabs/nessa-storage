@@ -1,9 +1,18 @@
-use std::{io::ErrorKind, ops::Range, sync::atomic::Ordering};
+use std::{
+    io::{self, ErrorKind},
+    ops::Range,
+    sync::{Barrier, atomic::Ordering},
+    thread,
+};
 
 use nessa_storage_project::{Snapshot, Span, Store, Tree, digest};
 use nessa_storage_records::encode;
 
-use super::{ProjectGet, local_file, paged_get, project_requests, record_get, suffix_get};
+use super::{
+    ProjectGet,
+    fetch::{GatedProject, complete, finish, first_wave, gated_responses},
+    local_file, paged_get, project_requests, record_get, suffix_get,
+};
 use crate::S3Project;
 
 const WINDOW: usize = 256 * 1024;
@@ -120,7 +129,6 @@ fn spec_fetch_002_reuse() {
         record.suffix(),
         paged_get(1, record_get(record.bytes.len(), 0, &window)),
         record.window(1),
-        record.get(crossing.clone()),
     ]);
 
     record.assert_read(&project, FILE, FILE);
@@ -145,7 +153,7 @@ fn spec_fetch_002_reuse() {
     assert_eq!(calls.load(Ordering::Relaxed), 3);
 
     record.assert_read(&project, crossing.start, crossing.len());
-    assert_eq!(calls.load(Ordering::Relaxed), 4);
+    assert_eq!(calls.load(Ordering::Relaxed), 3);
 }
 
 #[test]
@@ -164,4 +172,129 @@ fn spec_fetch_002_eviction() {
     assert_eq!(calls.load(Ordering::Relaxed), 10);
     record.assert_read(&project, FILE, FILE);
     assert_eq!(calls.load(Ordering::Relaxed), 11);
+}
+
+#[test]
+fn spec_parallel_003_shared() {
+    let record = Record::new(1, 3 * WINDOW);
+    let GatedProject {
+        project,
+        incoming,
+        peak,
+        ..
+    } = gated_responses(
+        record.suffix(),
+        [(0, record.window(0)), (1, record.window(1))],
+    );
+    let entering = Barrier::new(2);
+    thread::scope(|scope| {
+        let first = scope.spawn(|| record.assert_read(&project, FILE, 2 * FILE));
+        let mut releases = first_wave(&incoming, &[0]);
+        let peer = scope.spawn(|| {
+            entering.wait();
+            record.assert_read(&project, 2 * FILE, 2 * FILE);
+        });
+        entering.wait();
+        let independent = scope.spawn(|| record.assert_read(&project, WINDOW + FILE, FILE));
+        releases.extend(first_wave(&incoming, &[1]));
+        finish(&incoming, 1, releases.remove(&1).unwrap());
+        independent.join().unwrap();
+        finish(&incoming, 0, releases.remove(&0).unwrap());
+        first.join().unwrap();
+        peer.join().unwrap();
+    });
+    assert_eq!(peak.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn spec_parallel_003_retry() {
+    let record = Record::new(1, 2 * WINDOW);
+    let GatedProject {
+        project,
+        incoming,
+        peak,
+        ..
+    } = gated_responses(
+        record.suffix(),
+        [(0, record.window(0)), (1, record.window(0))],
+    );
+    let entering = Barrier::new(2);
+    thread::scope(|scope| {
+        let first = scope.spawn(|| project.read_verified(record.span(FILE, 2 * FILE)));
+        let mut failed = first_wave(&incoming, &[0]);
+        let peer = scope.spawn(|| {
+            entering.wait();
+            record.assert_read(&project, 2 * FILE, 2 * FILE);
+        });
+        entering.wait();
+        complete(
+            &incoming,
+            0,
+            failed.remove(&0).unwrap(),
+            Err(io::Error::other("failed fixture body")),
+        );
+        let mut retry = first_wave(&incoming, &[1]);
+        finish(&incoming, 1, retry.remove(&1).unwrap());
+        let error = first.join().unwrap().unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
+        assert_eq!(error.to_string(), "S3 response body ended with an error");
+        peer.join().unwrap();
+    });
+    record.assert_read(&project, FILE, 2 * FILE);
+    assert_eq!(peak.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn spec_locality_003_crossing() {
+    let record = Record::new(1, 3 * WINDOW);
+    let other = Record::new(2, 3 * WINDOW);
+    let crossing = WINDOW - FILE..WINDOW + FILE;
+
+    let (project, calls) = project_requests([record.suffix(), record.window(0), record.window(1)]);
+    record.assert_read(&project, FILE, FILE);
+    record.assert_read(&project, WINDOW + 2 * FILE, FILE);
+    record.assert_read(&project, crossing.start, crossing.len());
+    assert_eq!(calls.load(Ordering::Relaxed), 3);
+
+    for wrong_revision in [false, true] {
+        let mut requests = vec![record.suffix(), record.window(0)];
+        if wrong_revision {
+            requests.extend([other.suffix(), other.window(1)]);
+        }
+        requests.push(record.get(crossing.clone()));
+        let (project, calls) = project_requests(requests);
+        record.assert_read(&project, FILE, FILE);
+        if wrong_revision {
+            other.assert_read(&project, WINDOW + 2 * FILE, FILE);
+        }
+        record.assert_read(&project, crossing.start, crossing.len());
+        assert_eq!(
+            calls.load(Ordering::Relaxed),
+            if wrong_revision { 5 } else { 3 }
+        );
+    }
+}
+
+#[test]
+fn spec_locality_003_corrupt() {
+    let record = Record::new(1, 3 * WINDOW);
+    let crossing = WINDOW - FILE..WINDOW + FILE;
+    let mut right = record.bytes[WINDOW..2 * WINDOW].to_vec();
+    right[FILE - 1] ^= 1;
+    let (project, calls) = project_requests([
+        record.suffix(),
+        record.window(0),
+        paged_get(1, record_get(record.bytes.len(), WINDOW, &right)),
+    ]);
+
+    record.assert_read(&project, FILE, FILE);
+    record.assert_read(&project, WINDOW + 2 * FILE, FILE);
+    for _ in 0..2 {
+        let error = project
+            .read_verified(record.span(crossing.start, crossing.len()))
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
+        assert_eq!(error.to_string(), "invalid project file span digest");
+    }
+    assert_eq!(calls.load(Ordering::Relaxed), 3);
 }

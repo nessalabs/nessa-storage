@@ -1,8 +1,8 @@
 use std::io::{self, ErrorKind};
 
-use crate::{Blob, Entry, MAX_CHUNKS, MAX_FILE_BYTES, Workspace};
+use crate::{Blob, Entry, MAX_CHUNKS, MAX_FILE_BYTES, ProjectView, Workspace};
 
-use super::engine::{Handle, State};
+use super::engine::{Dispatch, Handle, State};
 use super::{Access, Fault, MAX_IO, Response};
 
 const MAX_DETACHED_BYTES: usize = 2 * MAX_FILE_BYTES;
@@ -55,6 +55,78 @@ impl Detached {
             }
         }
         Ok(next)
+    }
+}
+
+pub(super) struct SelectedRead {
+    source: ReadSource,
+    key: (u64, u64, u64),
+    offset: u64,
+    size: usize,
+    generation: u64,
+    matched: bool,
+    delegate: bool,
+}
+
+enum ReadSource {
+    Linked(ProjectView, String),
+    Detached(Entry),
+}
+
+pub(super) struct ReadReply {
+    key: (u64, u64, u64),
+    path: Option<String>,
+    generation: u64,
+    file_size: u64,
+    bytes: Option<Vec<u8>>,
+    delegate: bool,
+}
+
+impl SelectedRead {
+    pub(super) fn fetch(self, workspace: &Workspace) -> Result<ReadReply, Fault> {
+        let (entry, path) = match self.source {
+            ReadSource::Linked(view, path) => (view.get(&path)?.ok_or(Fault::Stale)?, Some(path)),
+            ReadSource::Detached(entry) => (entry, None),
+        };
+        let (blob, _) = file(&entry)?;
+        let bytes = if self.matched {
+            None
+        } else {
+            Some(workspace.read_range(blob, self.offset, self.size)?)
+        };
+        Ok(ReadReply {
+            key: self.key,
+            path,
+            generation: self.generation,
+            file_size: blob.size(),
+            bytes,
+            delegate: self.delegate && self.matched,
+        })
+    }
+}
+
+impl ReadReply {
+    pub(super) fn finish(self, state: &mut State) -> Result<Response, Fault> {
+        let (session, ino, handle) = self.key;
+        let delegated = self.delegate
+            && state
+                .registry
+                .generation(ino)
+                .is_ok_and(|generation| generation == self.generation)
+            && state
+                .registry
+                .path(ino)
+                .is_ok_and(|path| path == self.path.as_deref())
+            && state
+                .file_access(session, ino, handle)
+                .is_ok_and(|access| access.read)
+            && state.grant(session, ino)?;
+        Ok(Response::Data {
+            generation: self.generation,
+            file_size: self.file_size,
+            bytes: self.bytes,
+            delegated,
+        })
     }
 }
 
@@ -116,14 +188,14 @@ impl State {
         }
     }
 
-    pub(super) fn read(
-        &mut self,
+    pub(super) fn select_read(
+        &self,
         workspace: &Workspace,
         key: (u64, u64, u64),
         range: (u64, u32),
         known: Option<u64>,
         delegate: bool,
-    ) -> Result<Response, Fault> {
+    ) -> Result<Dispatch, Fault> {
         let (session, ino, handle) = key;
         let (offset, size) = range;
         let size = size as usize;
@@ -136,23 +208,26 @@ impl State {
         if !self.file_access(session, ino, handle)?.read {
             return Err(Fault::BadHandle);
         }
-        let entry = self.entry(workspace, ino)?;
-        let (blob, _) = file(&entry)?;
-        let file_size = blob.size();
-        let generation = self.registry.generation(ino)?;
-        let matched = known == Some(generation);
-        let delegated = matched && delegate && self.grant(session, ino)?;
-        let bytes = if matched {
-            None
-        } else {
-            Some(workspace.read_range(blob, offset, size)?)
+        let source = match self.registry.path(ino)? {
+            Some(path) => ReadSource::Linked(workspace.view(), path.to_owned()),
+            None => ReadSource::Detached(
+                self.registry
+                    .detached(ino)
+                    .ok_or(Fault::Stale)?
+                    .entry
+                    .clone(),
+            ),
         };
-        Ok(Response::Data {
+        let generation = self.registry.generation(ino)?;
+        Ok(Dispatch::Read(SelectedRead {
+            source,
+            key,
+            offset,
+            size,
             generation,
-            file_size,
-            bytes,
-            delegated,
-        })
+            matched: known == Some(generation),
+            delegate,
+        }))
     }
 
     pub(super) fn write(
@@ -162,7 +237,6 @@ impl State {
         offset: u64,
         data: &[u8],
         append: bool,
-        sync: bool,
     ) -> Result<Response, Fault> {
         let (session, ino, handle) = key;
         if data.len() > MAX_IO {
@@ -183,14 +257,6 @@ impl State {
             };
             self.replace_file(workspace, ino, &updated)?;
             self.changed(generation, [ino]);
-        }
-        if sync {
-            let published = self.publish(workspace);
-            if published.is_err() && !data.is_empty() {
-                self.disconnect(session);
-                return Err(Fault::Disconnected);
-            }
-            published?;
         }
         Ok(Response::Written(data.len() as u32))
     }

@@ -133,7 +133,7 @@ fn publish(
         if stopped.load(Ordering::Acquire) {
             return Ok(());
         }
-        let fault = coordinator.publish().err();
+        let fault = coordinator.publish_pending().err();
         if fault == Some(Fault::Disconnected) {
             stopped.store(true, Ordering::Release);
             return Err(publication_error(Fault::Disconnected));

@@ -17,7 +17,7 @@ mod native;
 mod project;
 
 pub(super) use coordinated::mount_coordinated;
-pub(super) use project::mount_project;
+pub(super) use project::{mount_project, mount_snapshot};
 
 const FILE: INodeNo = INodeNo(2);
 const TTL: Duration = Duration::from_secs(60);

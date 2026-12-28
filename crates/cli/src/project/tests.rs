@@ -3,7 +3,7 @@ use std::{cell::RefCell, collections::BTreeMap, sync::Mutex};
 use nessa_storage_project::coordinated::{Fault, SERVER_WINDOW};
 use nessa_storage_project::{
     CHUNK_BYTES, IndexPublish, Pending, ProjectIndex, ProjectRoot, Publish, Snapshot, Span, Tree,
-    chunks_blob, digest,
+    chunks_blob, digest, local_blob,
 };
 use serde_json::json;
 
@@ -46,6 +46,7 @@ enum Request {
     Claim(Option<[u8; 32]>),
     Serve(PathBuf),
     Attach(PathBuf, PathBuf, bool),
+    MountSnapshot(PathBuf, u64),
     Wait(Duration),
     Latest,
     Revision(u64),
@@ -262,6 +263,7 @@ struct Fixture {
     refuse_journal: bool,
     refuse_recovery: bool,
     refuse_bind: bool,
+    refuse_snapshot: bool,
     refuse_wait: bool,
     paged: bool,
 }
@@ -338,6 +340,21 @@ impl Effects for Fixture {
         self.mount_attempts
             .borrow_mut()
             .push((mountpoint.to_owned(), poll, workspace.revision()));
+        Ok(())
+    }
+
+    fn mount_snapshot(&self, published: PublishedView, mountpoint: &Path) -> io::Result<()> {
+        self.store
+            .requests
+            .lock()
+            .unwrap()
+            .push(Request::MountSnapshot(
+                mountpoint.into(),
+                published.revision(),
+            ));
+        if self.refuse_snapshot {
+            return Err(ErrorKind::DirectoryNotEmpty.into());
+        }
         Ok(())
     }
 
@@ -752,6 +769,7 @@ fn invalid_projects_paths_and_agents_do_not_open_adapters() {
     let fixture = Fixture::default();
     for args in [
         vec!["log", "invalid-uri"],
+        vec!["snapshot", "invalid-uri", "/mount", "--revision", "1"],
         vec!["log", "s3://bucket/project/"],
         vec!["log", "s3://bucket/a/../project"],
         vec!["cat", URI, "../data.bin"],
@@ -775,6 +793,96 @@ fn invalid_projects_paths_and_agents_do_not_open_adapters() {
         assert!(stdout.is_empty());
     }
     fixture.assert_no_effects();
+}
+
+#[test]
+fn project_snapshot_requires_an_explicit_positive_revision() {
+    assert!(parse(&["snapshot", URI, "/mount"]).is_err());
+    assert!(parse(&["snapshot", URI, "/mount", "--revision", "0"]).is_err());
+}
+
+#[test]
+fn spec_pinned_001_revision() {
+    let fixture = Fixture {
+        paged: true,
+        ..Fixture::with_history()
+    };
+    let (result, stdout) = fixture.run(&["snapshot", URI, "/mount", "--revision", "1"]);
+    result.unwrap();
+    assert!(stdout.is_empty());
+    assert_eq!(*fixture.store_locations.borrow(), [URI.parse().unwrap()]);
+    assert!(fixture.journal_attempts.borrow().is_empty());
+    assert!(fixture.mount_attempts.borrow().is_empty());
+    assert_eq!(
+        *fixture.store.requests.lock().unwrap(),
+        [
+            Request::OpenIndex(Some(1)),
+            Request::MountSnapshot("/mount".into(), 1)
+        ]
+    );
+}
+
+#[test]
+fn spec_pinned_001_missing() {
+    let fixture = Fixture {
+        paged: true,
+        ..Fixture::with_history()
+    };
+    let (result, stdout) = fixture.run(&["snapshot", URI, "/mount", "--revision", "7"]);
+    assert_eq!(result.unwrap_err().kind(), ErrorKind::NotFound);
+    assert!(stdout.is_empty());
+    assert!(fixture.journal_attempts.borrow().is_empty());
+    assert!(fixture.mount_attempts.borrow().is_empty());
+    assert_eq!(
+        *fixture.store.requests.lock().unwrap(),
+        [Request::OpenIndex(Some(7))]
+    );
+}
+
+#[test]
+fn project_snapshot_rejects_invalid_roots() {
+    for snapshot in [
+        file_snapshot(2, "alice", Blob::Stored(file_span())),
+        file_snapshot(1, "alice", local_blob(DATA.to_vec())),
+    ] {
+        let fixture = Fixture {
+            store: Arc::new(ProjectStore {
+                snapshots: BTreeMap::from([(1, snapshot)]),
+                ..ProjectStore::default()
+            }),
+            ..Fixture::default()
+        };
+        let (result, stdout) = fixture.run(&["snapshot", URI, "/mount", "--revision", "1"]);
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::InvalidData);
+        assert!(stdout.is_empty());
+        assert!(fixture.journal_attempts.borrow().is_empty());
+        assert!(fixture.mount_attempts.borrow().is_empty());
+        assert_eq!(
+            *fixture.store.requests.lock().unwrap(),
+            [Request::Revision(1)]
+        );
+    }
+}
+
+#[test]
+fn spec_pinned_001_refusal() {
+    let fixture = Fixture {
+        paged: true,
+        refuse_snapshot: true,
+        ..Fixture::with_history()
+    };
+    let (result, stdout) = fixture.run(&["snapshot", URI, "/mount", "--revision", "1"]);
+    assert_eq!(result.unwrap_err().kind(), ErrorKind::DirectoryNotEmpty);
+    assert!(stdout.is_empty());
+    assert!(fixture.journal_attempts.borrow().is_empty());
+    assert!(fixture.mount_attempts.borrow().is_empty());
+    assert_eq!(
+        *fixture.store.requests.lock().unwrap(),
+        [
+            Request::OpenIndex(Some(1)),
+            Request::MountSnapshot("/mount".into(), 1)
+        ]
+    );
 }
 
 #[test]

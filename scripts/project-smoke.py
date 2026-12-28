@@ -1,3 +1,4 @@
+import errno
 import json
 import math
 import os
@@ -217,6 +218,24 @@ def exercise(work, binary, uri):
     measure(work, alice, bob)
 
 
+def exercise_snapshot(work, binary, uri):
+    pinned = work / "snapshot" / COVER
+    assert pinned.read_bytes() == ALICE_EDIT
+
+    with (work / "alice" / COVER).open("wb", buffering=0) as writer:
+        assert writer.write(REPLACEMENT) == len(REPLACEMENT)
+        os.fsync(writer.fileno())
+    assert run_cli(binary, "cat", uri, COVER) == REPLACEMENT
+    assert pinned.read_bytes() == ALICE_EDIT
+
+    try:
+        pinned.open("r+b").close()
+    except OSError as error:
+        assert error.errno == errno.EROFS, error
+    else:
+        raise AssertionError(f"Snapshot allowed a writable open: {pinned}")
+
+
 if __name__ == "__main__":
     phase, directory, *args = sys.argv[1:]
     work = Path(directory)
@@ -225,5 +244,7 @@ if __name__ == "__main__":
     elif phase == "remount":
         for author in ("alice", "bob"):
             check_final_tree(work / author)
+    elif phase == "snapshot":
+        exercise_snapshot(work, *args)
     else:
         raise ValueError(f"Unknown phase {phase!r}")

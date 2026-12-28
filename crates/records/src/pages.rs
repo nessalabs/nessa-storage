@@ -1,8 +1,9 @@
 use super::{
-    Blob, Entry, MAX_CHUNKS, MAX_ENTRIES, MAX_INDEX_BYTES, MAX_PATH_BYTES, MAX_PENDING_BYTES,
-    Snapshot, TRAILER_BYTES, Tree, WireEntry, WireTree, check_snapshot, decode, decode_entry,
-    decode_snapshot, digest, encode, hex_digest, index_trailer, invalid_data, invalid_input,
-    pack_revision, read_entries_bounded, read_index, revision_span, validate_tree, write_metadata,
+    Blob, Entry, LayoutLimit, MAX_CHUNKS, MAX_ENTRIES, MAX_INDEX_BYTES, MAX_PATH_BYTES,
+    MAX_PENDING_BYTES, Snapshot, TRAILER_BYTES, Tree, WireEntry, WireTree, check_snapshot, decode,
+    decode_entry, decode_snapshot, digest, encode, hex_digest, index_trailer, invalid_data,
+    invalid_input, pack_revision, read_entries_bounded, read_index, revision_span, validate_tree,
+    write_metadata,
 };
 use nessa_storage_project::{MAX_PAGED_ENTRIES, validate_path};
 use serde::{Deserialize, Serialize};
@@ -12,7 +13,7 @@ use std::io;
 use std::sync::Arc;
 
 mod splice;
-pub use splice::splice_revision;
+pub use splice::{matches_spliced_revision, splice_revision};
 
 const FLAT_ENTRY_LIMIT: usize = 512;
 const MIN_PAGE_ENTRIES: usize = 16;
@@ -315,22 +316,25 @@ pub fn decode_revision(tail: &[u8], object_size: u64, revision: u64) -> io::Resu
     if root.revision != revision {
         return Err(invalid_data("revision record number mismatch"));
     }
-    check_root(&root, root_start).map_err(invalid_data)?;
+    check_root(&root, root_start, io::ErrorKind::InvalidData)?;
     let root_bytes = &tail[tail.len() - size..tail.len() - TRAILER_BYTES];
     Ok(RevisionIndex::Paged(PageRoot(root, digest(root_bytes))))
 }
 
-fn check_root(root: &WireRoot, root_start: u64) -> Result<(), &'static str> {
-    check_snapshot(root.revision, &root.author, false, false)?;
+fn check_root(root: &WireRoot, root_start: u64, kind: io::ErrorKind) -> io::Result<()> {
+    let invalid = |message: &'static str| io::Error::new(kind, message);
+    let limit = |message| io::Error::new(kind, LayoutLimit(message));
+    check_snapshot(root.revision, &root.author, false, false).map_err(invalid)?;
+    if root.metadata_bytes > MAX_METADATA_BYTES as u64 || root.pages.len() > MAX_PAGES {
+        return Err(limit("project root exceeds metadata limits"));
+    }
     if root.payload_size > MAX_PENDING_BYTES as u64
         || root.payload_size > root_start
         || root.entries > MAX_PAGED_ENTRIES
         || root.chunks > MAX_PAGED_CHUNKS
-        || root.metadata_bytes > MAX_METADATA_BYTES as u64
-        || root.pages.len() > MAX_PAGES
         || (root.pages.is_empty() && root.payload_size != 0)
     {
-        return Err("project root exceeds structural limits");
+        return Err(invalid("project root exceeds structural limits"));
     }
 
     let mut entries = 0;
@@ -350,26 +354,32 @@ fn check_root(root: &WireRoot, root_start: u64) -> Result<(), &'static str> {
             || (page.entries > 1 && page.first >= page.last)
             || previous_last.is_some_and(|last| last >= page.first.as_str())
         {
-            return Err("project page descriptor exceeds structural limits");
+            return Err(invalid("project page descriptor exceeds structural limits"));
         }
         let end = page
             .offset
             .checked_add(page.size)
-            .filter(|end| *end <= (MAX_PENDING_BYTES + MAX_METADATA_BYTES) as u64)
-            .ok_or("project page lies outside the metadata budget")?;
+            .ok_or_else(|| invalid("project page offset overflows"))?;
+        if end > (MAX_PENDING_BYTES + MAX_METADATA_BYTES) as u64 {
+            return Err(limit("project page lies outside the metadata budget"));
+        }
         if page.revision == root.revision {
             if page.offset != next_offset {
-                return Err("project pages do not cover local metadata in order");
+                return Err(invalid(
+                    "project pages do not cover local metadata in order",
+                ));
             }
             next_offset = end;
         } else if sources.insert(page.revision) && sources.len() > MAX_HISTORICAL_SOURCES {
-            return Err("project root references too many historical page sources");
+            return Err(invalid(
+                "project root references too many historical page sources",
+            ));
         }
         entries += page.entries;
         chunks += page.chunks;
         metadata_bytes += page.size;
         if entries > root.entries || chunks > root.chunks || metadata_bytes > root.metadata_bytes {
-            return Err("project page totals exceed the root totals");
+            return Err(invalid("project page totals exceed the root totals"));
         }
         previous_last = Some(page.last.as_str());
     }
@@ -378,7 +388,9 @@ fn check_root(root: &WireRoot, root_start: u64) -> Result<(), &'static str> {
         || metadata_bytes != root.metadata_bytes
         || next_offset != root_start
     {
-        return Err("project root totals or local metadata range do not match");
+        return Err(invalid(
+            "project root totals or local metadata range do not match",
+        ));
     }
     Ok(())
 }
@@ -468,7 +480,7 @@ fn append_root(
         pages,
     };
     let root_start = data.len();
-    check_root(&root, root_start as u64).map_err(invalid_input)?;
+    check_root(&root, root_start as u64, io::ErrorKind::InvalidInput)?;
     write_metadata(data, &root, MAX_ROOT_BYTES)?;
     let root_bytes = &data[root_start..];
     let size = root_bytes.len() as u64 | PAGED_TRAILER_BIT;
