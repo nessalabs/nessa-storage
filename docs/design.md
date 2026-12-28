@@ -109,6 +109,22 @@ Before a change would exceed 512 appended records or 8 MiB of appended data, the
 
 We compared the [eager paged build](https://github.com/nessalabs/nessa-storage/commit/d5a7c841c75d92c19bb056f9a1b0e46914ee996d) with lazy traversal and sparse journals. Both release builds ran on the same Linux VM with kernel FUSE and Floci on loopback. A remote bucket adds network latency and bandwidth costs.
 
+#### Verification on the published build
+
+The initial comparisons in the following sections used a candidate built before the last change to the open-path pin registry. We repeated the workloads with a release build of [the published source](https://github.com/nessalabs/nessa-storage/commit/8628603846f560d47abff9fbc5931f42d714ab43). These are separate runs on the same Linux VM. Some trials overlapped with other checks. The native reference numbers come from the initial measurements on each checkout.
+
+| Operation | Source checkout, ext4 | Source checkout, mount | Mixed checkout, ext4 | Mixed checkout, mount |
+| --- | ---: | ---: | ---: | ---: |
+| Full walk and Git blob verification | 618 ms | 8,433 ms | 278 ms | 2,122 ms |
+| Git search after the walk | 33.86 ms | 2,227 ms | 21.86 ms | 528 ms |
+| 4 KiB edit with local sync | 0.441 ms | 1.79 ms | 0.715 ms | 2.54 ms |
+| 4 KiB edit with file fsync | 0.532 ms | 5.29 ms | 0.551 ms | 5.46 ms |
+| Create and locally sync 256 files | 127 ms | 163 ms | 157 ms | 231 ms |
+
+The second checkout held 4,540 regular files, 771 directories and 58,751,303 file bytes. We excluded Git metadata and one symbolic link from both sides. Both checkouts passed path, executable flag and byte checks. In separate fresh-mount searches, the experimental local index and exact verifier found the same 40 and 35 matches as Git. With process launch and index access included, the medians were 70 ms for the source checkout using positional reads of the local index and 45 ms for the mixed checkout using the 6.87 MB hybrid index. The corresponding Git medians were 2,187 and 559 ms. The [search experiments](#searching-file-contents) explain the tradeoffs.
+
+The release build enumerated a million names in 1.76 s, with 44.6 MiB peak daemon memory at that point. A separate full scale workflow on another VM took 3.63 s on FUSE and 628 ms on ext4. The process-kill checks recovered all 64 acknowledged edits on each of the source checkout and the million-file tree. The conflicting writes and exclusive-create limitations below also reproduced.
+
 #### Source checkout
 
 The input contained 14,387 regular files, 2,167 directories and 182,631,278 file bytes. Both sides excluded Git metadata and three symbolic links. Each project started with nine published revisions. We verified directories, paths, executable bits and Git blob IDs of every regular file. Search used two source directories and returned the same 40 matching paths.
