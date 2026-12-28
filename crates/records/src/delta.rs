@@ -1,7 +1,8 @@
 use crate::{
     IndexWriter, LocalData, MAX_FILE_CHUNKS, MAX_IDENTITY_BYTES, MAX_JOURNAL_BYTES,
-    MAX_JOURNAL_PAYLOAD, Pack, TRAILER_BYTES, WireEntry, WireSpan, check_snapshot, decode_entry,
-    encode_entry, invalid_data, invalid_input, read_index, read_index_size,
+    MAX_JOURNAL_PAYLOAD, Pack, TRAILER_BYTES, WireEntry, WireRootFingerprint, WireSpan,
+    check_snapshot, check_sparse_base, decode_entry, encode_entry, invalid_data, invalid_input,
+    read_index, read_index_size, read_sparse_tag, same_blob, same_entry,
 };
 use nessa_storage_project::{
     Blob, CHUNK_BYTES, Entry, MAX_CHUNKS, MAX_ENTRIES, MAX_PATH_BYTES, Pending, Snapshot, Span,
@@ -10,7 +11,6 @@ use nessa_storage_project::{
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::io;
-use std::sync::Arc;
 
 const PREVIOUS_OFFSET: u64 = u64::MAX;
 
@@ -23,6 +23,19 @@ struct Delta {
     local: Changes,
     #[serde(deserialize_with = "Deserialize::deserialize")]
     attempt: Option<SnapshotDelta>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "read_sparse_tag"
+    )]
+    sparse_base: Option<SparseDelta>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SparseDelta {
+    previous: WireRootFingerprint,
+    next: WireRootFingerprint,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -56,6 +69,14 @@ pub fn encode_delta(identity: &str, previous: &Pending, next: &Pending) -> io::R
     }
     validate_pending(previous, io::ErrorKind::InvalidInput)?;
     validate_pending(next, io::ErrorKind::InvalidInput)?;
+    let sparse_base = match (previous.sparse_base, next.sparse_base) {
+        (Some(previous), Some(next)) => Some(SparseDelta {
+            previous: WireRootFingerprint(previous),
+            next: WireRootFingerprint(next),
+        }),
+        (None, None) => None,
+        _ => return Err(invalid_input("journal mode changes require a checkpoint")),
+    };
     let payload = previous_payload(previous);
     let mut pack = Pack::new(MAX_JOURNAL_PAYLOAD);
     let mut encode = |blob: &Blob| match blob {
@@ -86,6 +107,7 @@ pub fn encode_delta(identity: &str, previous: &Pending, next: &Pending) -> io::R
         base,
         local,
         attempt,
+        sparse_base,
     };
     let offset = pack.data.len();
     serde_json::to_writer(
@@ -123,6 +145,11 @@ pub fn decode_delta(identity: &str, previous: &Pending, bytes: &[u8]) -> io::Res
     if delta.identity != identity || identity.len() > MAX_IDENTITY_BYTES {
         return Err(invalid_data("journal belongs to another project"));
     }
+    let sparse_base = match (previous.sparse_base, delta.sparse_base) {
+        (Some(previous), Some(sparse)) if previous == sparse.previous.0 => Some(sparse.next.0),
+        (None, None) => None,
+        _ => return Err(invalid_data("journal delta sparse base mismatch")),
+    };
     validate_pending(previous, io::ErrorKind::InvalidData)?;
     let payload = previous_payload(previous);
     let mut data = LocalData {
@@ -152,6 +179,7 @@ pub fn decode_delta(identity: &str, previous: &Pending, bytes: &[u8]) -> io::Res
         base,
         local,
         attempt,
+        sparse_base,
     };
     validate_pending(&pending, io::ErrorKind::InvalidData)?;
     Ok(pending)
@@ -165,6 +193,7 @@ fn attempt_baseline(previous: &Pending) -> &Tree {
 }
 
 fn validate_pending(pending: &Pending, kind: io::ErrorKind) -> io::Result<()> {
+    check_sparse_base(pending.base.revision, pending.sparse_base.is_some(), kind)?;
     let mut latest = pending.base.revision;
     for (snapshot, allow_empty) in std::iter::once((&pending.base, true))
         .chain(pending.attempt.iter().map(|snapshot| (snapshot, false)))
@@ -283,56 +312,6 @@ fn entry_delta(
         });
     }
     Ok(Change::Set(encode_entry(next, encode)?))
-}
-
-fn same_entry(left: &Entry, right: &Entry) -> bool {
-    match (left, right) {
-        (Entry::Directory, Entry::Directory) => true,
-        (
-            Entry::File {
-                blob: left,
-                executable: left_mode,
-            },
-            Entry::File {
-                blob: right,
-                executable: right_mode,
-            },
-        ) => left_mode == right_mode && same_blob(left, right),
-        _ => false,
-    }
-}
-
-fn same_blob(left: &Blob, right: &Blob) -> bool {
-    match (left, right) {
-        (Blob::Stored(left), Blob::Stored(right)) => left == right,
-        (
-            Blob::Local {
-                data: left,
-                digest: left_digest,
-            },
-            Blob::Local {
-                data: right,
-                digest: right_digest,
-            },
-        ) => left_digest == right_digest && (Arc::ptr_eq(left, right) || *left == *right),
-        (
-            Blob::Chunks {
-                parts: left_parts, ..
-            },
-            Blob::Chunks {
-                parts: right_parts, ..
-            },
-        ) => {
-            left.digest() == right.digest()
-                && (Arc::ptr_eq(left_parts, right_parts)
-                    || (left_parts.len() == right_parts.len()
-                        && left_parts
-                            .iter()
-                            .zip(right_parts.iter())
-                            .all(|(left, right)| same_blob(left, right))))
-        }
-        _ => false,
-    }
 }
 
 fn apply_snapshot(
@@ -511,6 +490,7 @@ mod tests {
             base: Snapshot::empty(),
             local: Tree::new(),
             attempt: None,
+            sparse_base: None,
         }
     }
 
@@ -636,6 +616,7 @@ mod tests {
                 base: next.base.clone(),
                 local: Tree::from([("renamed".into(), next.local["file"].clone())]),
                 attempt: None,
+                sparse_base: None,
             },
         )
         .unwrap();

@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::convert::Infallible;
 use std::fmt;
 use std::sync::Arc;
 
@@ -10,6 +11,7 @@ pub const MAX_FILE_BYTES: usize = 256 * 1024 * 1024;
 pub const MAX_WHOLE_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_PENDING_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_ENTRIES: usize = 20_480;
+pub const MAX_PAGED_ENTRIES: usize = 1_250_000;
 pub const MAX_PATH_BYTES: usize = 1024;
 pub const MAX_AUTHOR_BYTES: usize = 32;
 
@@ -392,6 +394,36 @@ pub fn merge(
     remote: &Tree,
     author: &str,
 ) -> Result<Merge, ProjectError> {
+    merge_with_occupancy(base, local, remote, author, |_| Ok(false)).map_err(domain_error)
+}
+
+#[derive(Debug)]
+pub enum MergeError<E> {
+    Domain(ProjectError),
+    Occupancy(E),
+}
+
+impl<E> From<ProjectError> for MergeError<E> {
+    fn from(error: ProjectError) -> Self {
+        Self::Domain(error)
+    }
+}
+
+fn domain_error(error: MergeError<Infallible>) -> ProjectError {
+    match error {
+        MergeError::Domain(error) => error,
+        MergeError::Occupancy(error) => match error {},
+    }
+}
+
+/// Merges projected trees, consulting additional occupied names for conflicts.
+pub fn merge_with_occupancy<E>(
+    base: &Tree,
+    local: &Tree,
+    remote: &Tree,
+    author: &str,
+    mut occupied: impl FnMut(&str) -> Result<bool, E>,
+) -> Result<Merge, MergeError<E>> {
     validate_author(author)?;
     validate_tree(base)?;
     validate_tree(local)?;
@@ -417,13 +449,18 @@ pub fn merge(
         } else {
             match (ours, theirs) {
                 (Some(file @ Entry::File { .. }), Some(Entry::File { .. }) | None) => {
-                    let sibling = siblings
-                        .allocate(path, |name| paths.contains(name) || tree.contains_key(name))?;
+                    let sibling = siblings.allocate(path, |name| {
+                        if paths.contains(name) || tree.contains_key(name) {
+                            Ok(true)
+                        } else {
+                            occupied(name).map_err(MergeError::Occupancy)
+                        }
+                    })?;
                     tree.insert(sibling.clone(), file.clone());
                     conflicts.push(sibling);
                 }
                 (None, Some(Entry::File { .. })) => {}
-                _ => return Err(ProjectError::StructuralConflict(path.to_owned())),
+                _ => return Err(ProjectError::StructuralConflict(path.to_owned()).into()),
             }
             theirs
         };
@@ -444,10 +481,21 @@ pub fn merge_file(
     remote: &Tree,
     author: &str,
 ) -> Result<Merge, ProjectError> {
-    let error = match merge(base, local, remote, author) {
-        Err(
+    merge_file_with_occupancy(base, local, remote, author, |_| Ok(false)).map_err(domain_error)
+}
+
+/// Merges a staged file and checks conflict names outside the supplied projection.
+pub fn merge_file_with_occupancy<E>(
+    base: &Tree,
+    local: &Tree,
+    remote: &Tree,
+    author: &str,
+    mut occupied: impl FnMut(&str) -> Result<bool, E>,
+) -> Result<Merge, MergeError<E>> {
+    let error = match merge_with_occupancy(base, local, remote, author, &mut occupied) {
+        Err(MergeError::Domain(
             error @ (ProjectError::StructuralConflict(_) | ProjectError::ConflictPathTooLong(_)),
-        ) => error,
+        )) => error.into(),
         result => return result,
     };
     let mut changed = local
@@ -465,7 +513,11 @@ pub fn merge_file(
 
     let basename = path.rsplit('/').next().unwrap_or(path);
     let recovery = ConflictNames::new(author).allocate(basename, |name| {
-        base.contains_key(name) || local.contains_key(name) || remote.contains_key(name)
+        if base.contains_key(name) || local.contains_key(name) || remote.contains_key(name) {
+            Ok(true)
+        } else {
+            occupied(name).map_err(MergeError::Occupancy)
+        }
     })?;
     let mut tree = remote.clone();
     tree.insert(recovery.clone(), file.clone());
@@ -489,20 +541,20 @@ impl ConflictNames {
         }
     }
 
-    fn allocate(
+    fn allocate<E>(
         &mut self,
         path: &str,
-        taken: impl Fn(&str) -> bool,
-    ) -> Result<String, ProjectError> {
+        mut taken: impl FnMut(&str) -> Result<bool, MergeError<E>>,
+    ) -> Result<String, MergeError<E>> {
         let directory_end = path.rfind('/').map_or(0, |index| index + 1);
         let budget = MAX_FILENAME_BYTES.min(MAX_PATH_BYTES - directory_end);
         let Some(stem_budget) = budget.checked_sub(self.suffix.len()) else {
-            return Err(ProjectError::ConflictPathTooLong(path.to_owned()));
+            return Err(ProjectError::ConflictPathTooLong(path.to_owned()).into());
         };
         let directory = &path[..directory_end];
         let stem = &path[directory_end..];
         let candidate = format!("{directory}{}{}", truncate(stem, stem_budget), self.suffix);
-        if !taken(&candidate) {
+        if !taken(&candidate)? {
             return Ok(candidate);
         }
 
@@ -510,7 +562,7 @@ impl ConflictNames {
         loop {
             let digits = number.to_string().len();
             let Some(stem_budget) = stem_budget.checked_sub(digits + 1) else {
-                return Err(ProjectError::ConflictPathTooLong(path.to_owned()));
+                return Err(ProjectError::ConflictPathTooLong(path.to_owned()).into());
             };
             let prefix = format!("{directory}{}{}-", truncate(stem, stem_budget), self.suffix);
             let next = self.next_number.entry(prefix.clone()).or_insert(2);
@@ -520,7 +572,7 @@ impl ConflictNames {
             }
             *next = number + 1;
             let candidate = format!("{prefix}{number}");
-            if !taken(&candidate) {
+            if !taken(&candidate)? {
                 return Ok(candidate);
             }
             number += 1;

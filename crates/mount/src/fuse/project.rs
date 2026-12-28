@@ -6,12 +6,13 @@ use std::thread;
 use std::time::{Duration, SystemTime};
 
 use fuser::{Config, FileAttr, FileHandle, FileType, INodeNo, MountOption, OpenFlags};
-use nessa_storage_project::{Entry, MAX_ENTRIES, Tree, Workspace, validate_path};
+use nessa_storage_project::{Entry, ProjectView, Tree, Workspace, validate_path};
 
 use super::{Attributes, BLOCK_SIZE, MountHost, native, prepare_mountpoint};
 use flush::FlushQueue;
 use handles::{File, State};
 
+mod directory;
 mod filesystem;
 mod flush;
 mod handles;
@@ -114,35 +115,66 @@ impl Project {
     }
 
     fn getattr(&self, ino: INodeNo, id: Option<FileHandle>) -> io::Result<FileAttr> {
-        let mut state = self.state.lock().unwrap();
-        if let Some(handle) = id.and_then(|id| state.files.get(&id)) {
-            return Ok(handle.lock().unwrap().attr(self, ino));
+        {
+            let state = self.state.lock().unwrap();
+            if let Some(handle) = id.and_then(|id| state.files.get(&id)) {
+                return Ok(handle.lock().unwrap().attr(self, ino));
+            }
         }
-        let tree = self.workspace.tree();
-        let entry = state.named_entry(ino, &tree)?;
-        Ok(self.observed_attr(&mut state, ino, entry))
+        self.with_named_view(ino, checked_entry, |state, _, _, entry| {
+            Ok(self.observed_attr(state, ino, &entry))
+        })
     }
 
     fn lookup(&self, parent: INodeNo, name: &OsStr) -> io::Result<FileAttr> {
-        let mut state = self.state.lock().unwrap();
-        let tree = self.workspace.tree();
-        state.named_entry(parent, &tree)?;
-        let parent = state.name(parent)?;
-        check_directory(&tree, parent)?;
-        let path = match name.to_str() {
-            Some(".") => parent.to_owned(),
-            Some("..") => parent_of(parent).to_owned(),
-            _ => child(parent, name)?,
-        };
-        let entry = match entry(&tree, &path) {
-            Ok(entry) => entry,
-            Err(error) => {
-                state.detach_name(&path);
-                return Err(error);
+        self.with_named_view(
+            parent,
+            |view, parent_path, expected| {
+                if !matches!(
+                    checked_entry(view, parent_path, expected)?,
+                    Entry::Directory
+                ) {
+                    return Err(os(libc::ENOTDIR));
+                }
+                let path = match name.to_str() {
+                    Some(".") => parent_path.to_owned(),
+                    Some("..") => parent_of(parent_path).to_owned(),
+                    _ => child(parent_path, name)?,
+                };
+                let entry = view.get(&path)?;
+                Ok((path, entry))
+            },
+            |state, _, _, (path, entry)| {
+                let Some(entry) = entry else {
+                    state.detach_name(&path);
+                    return Err(os(libc::ENOENT));
+                };
+                let ino = state.reference(&path, kind(&entry));
+                Ok(self.observed_attr(state, ino, &entry))
+            },
+        )
+    }
+
+    fn with_named_view<T, R>(
+        &self,
+        ino: INodeNo,
+        resolve: impl Fn(&ProjectView, &str, FileType) -> io::Result<T>,
+        finish: impl FnOnce(&mut State, String, ProjectView, T) -> io::Result<R>,
+    ) -> io::Result<R> {
+        loop {
+            let (path, expected, view) = {
+                let state = self.state.lock().unwrap();
+                let (path, kind) = state.binding(ino)?;
+                (path.to_owned(), kind, self.workspace.view())
+            };
+            let result = resolve(&view, &path, expected);
+            let mut state = self.state.lock().unwrap();
+            if state.binding(ino)? == (path.as_str(), expected)
+                && view.same_snapshot(&self.workspace.view())
+            {
+                return finish(&mut state, path, view, result?);
             }
-        };
-        let ino = state.reference(&path, kind(entry));
-        Ok(self.observed_attr(&mut state, ino, entry))
+        }
     }
 
     fn insert(
@@ -164,13 +196,10 @@ impl Project {
             }
             self.workspace.reserve_file(&path, *executable)?;
         } else {
-            self.workspace.edit(|tree| {
+            self.workspace.edit_paths(&[&path], &[], |tree| {
                 check_directory(tree, parent)?;
                 if tree.contains_key(&path) {
                     return Err(os(libc::EEXIST));
-                }
-                if tree.len() == MAX_ENTRIES {
-                    return Err(os(libc::ENOSPC));
                 }
                 tree.insert(path.clone(), entry.clone());
                 Ok(())
@@ -192,10 +221,21 @@ impl Project {
 
     fn remove(&self, parent: INodeNo, name: &OsStr, directory: bool) -> io::Result<()> {
         let mut state = self.state.lock().unwrap();
-        let parent = state.name(parent)?;
-        let path = child(parent, name)?;
-        let removed = self.workspace.edit(|tree| {
-            check_directory(tree, parent)?;
+        let parent_path = state.name(parent)?;
+        let path = child(parent_path, name)?;
+        if directory {
+            let view = self.workspace.view();
+            if !matches!(state.named_entry(parent, &view)?, Entry::Directory) {
+                return Err(os(libc::ENOTDIR));
+            }
+            if !view.children(&path, None, 1)?.is_empty() {
+                return Err(os(libc::ENOTEMPTY));
+            }
+        }
+        let subtrees = [&*path];
+        let subtrees = if directory { &subtrees[..] } else { &[] };
+        let removed = self.workspace.edit_paths(&[&path], subtrees, |tree| {
+            check_directory(tree, parent_path)?;
             match entry(tree, &path)? {
                 Entry::Directory if !directory => return Err(os(libc::EISDIR)),
                 Entry::File { .. } if directory => return Err(os(libc::ENOTDIR)),
@@ -225,27 +265,30 @@ impl Project {
             return Err(os(libc::EINVAL));
         }
         if source == target {
-            entry(&self.workspace.tree(), &source)?;
+            view_entry(&self.workspace.view(), &source)?;
             return Ok(());
+        }
+        let view = self.workspace.view();
+        if !matches!(state.named_entry(from.0, &view)?, Entry::Directory)
+            || !matches!(state.named_entry(to.0, &view)?, Entry::Directory)
+        {
+            return Err(os(libc::ENOTDIR));
+        }
+        let moving = view_entry(&view, &source)?;
+        let replaced = view.get(&target)?;
+        if replacing_directory(&moving, replaced.as_ref(), exclusive)?
+            && !view.children(&target, None, 1)?.is_empty()
+        {
+            return Err(os(libc::ENOTEMPTY));
         }
         state.rename_entries(&self.workspace, &source, &target, |tree| {
             check_directory(tree, &from_parent)?;
             check_directory(tree, &to_parent)?;
             let moving = entry(tree, &source)?;
-            if let Some(replaced) = tree.get(&target) {
-                if exclusive {
-                    return Err(os(libc::EEXIST));
-                }
-                match (moving, replaced) {
-                    (Entry::File { .. }, Entry::Directory) => return Err(os(libc::EISDIR)),
-                    (Entry::Directory, Entry::File { .. }) => return Err(os(libc::ENOTDIR)),
-                    (Entry::Directory, Entry::Directory)
-                        if descendants(tree, &target).next().is_some() =>
-                    {
-                        return Err(os(libc::ENOTEMPTY));
-                    }
-                    _ => {}
-                }
+            if replacing_directory(moving, tree.get(&target), exclusive)?
+                && descendants(tree, &target).next().is_some()
+            {
+                return Err(os(libc::ENOTEMPTY));
             }
             let children: Vec<_> = descendants(tree, &source)
                 .map(|(path, _)| path.clone())
@@ -354,11 +397,42 @@ fn entry<'a>(tree: &'a Tree, path: &str) -> io::Result<&'a Entry> {
     }
 }
 
+fn checked_entry(view: &ProjectView, path: &str, expected: FileType) -> io::Result<Entry> {
+    let entry = view_entry(view, path)?;
+    if kind(&entry) != expected {
+        return Err(os(libc::ESTALE));
+    }
+    Ok(entry)
+}
+
+fn view_entry(view: &ProjectView, path: &str) -> io::Result<Entry> {
+    view.get(path)?.ok_or_else(|| os(libc::ENOENT))
+}
+
 fn check_directory(tree: &Tree, path: &str) -> io::Result<()> {
     if !matches!(entry(tree, path)?, Entry::Directory) {
         return Err(os(libc::ENOTDIR));
     }
     Ok(())
+}
+
+fn replacing_directory(
+    source: &Entry,
+    target: Option<&Entry>,
+    exclusive: bool,
+) -> io::Result<bool> {
+    let Some(target) = target else {
+        return Ok(false);
+    };
+    if exclusive {
+        return Err(os(libc::EEXIST));
+    }
+    match (source, target) {
+        (Entry::File { .. }, Entry::Directory) => Err(os(libc::EISDIR)),
+        (Entry::Directory, Entry::File { .. }) => Err(os(libc::ENOTDIR)),
+        (Entry::Directory, Entry::Directory) => Ok(true),
+        (Entry::File { .. }, Entry::File { .. }) => Ok(false),
+    }
 }
 
 fn child(parent: &str, name: &OsStr) -> io::Result<String> {

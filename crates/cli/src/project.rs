@@ -8,8 +8,8 @@ use std::{
 use clap::Subcommand;
 use nessa_storage_core::ObjectLocation;
 use nessa_storage_project::{
-    Blob, Entry, Journal, Snapshot, Store, Workspace, read_range, validate_author, validate_blob,
-    validate_path,
+    Blob, Entry, Journal, ProjectRoot, Store, Workspace, read_range, validate_author,
+    validate_blob, validate_path,
 };
 use nessa_storage_s3::validate_project_location;
 use serde_json::{Value, json};
@@ -105,7 +105,7 @@ pub(super) fn execute(
                 Vec::new()
             } else {
                 let store = effects.open_store(&location)?;
-                history(store.as_ref(), limit)?
+                history(&store, limit)?
             };
             write_json(stdout, &Value::Array(history))
         }
@@ -117,32 +117,24 @@ pub(super) fn execute(
             let location = project_location(&project)?;
             validate_path(&path).map_err(|error| io::Error::new(ErrorKind::InvalidInput, error))?;
             let store = effects.open_store(&location)?;
-            let snapshot = match revision {
-                Some(revision) => read_revision(store.as_ref(), revision)?,
-                None => store.latest()?,
-            };
-            let blob = match snapshot.tree.get(&path) {
+            let root = open_index(&store, revision)?;
+            let revision = root.revision();
+            let blob = match root.get(&path)? {
                 Some(Entry::File { blob, .. }) => blob,
                 Some(Entry::Directory) => {
                     return Err(io::Error::new(
                         ErrorKind::IsADirectory,
-                        format!(
-                            "path {path:?} is a directory in project revision {}",
-                            snapshot.revision
-                        ),
+                        format!("path {path:?} is a directory in project revision {revision}"),
                     ));
                 }
                 None => {
                     return Err(io::Error::new(
                         ErrorKind::NotFound,
-                        format!(
-                            "path {path:?} is missing from project revision {}",
-                            snapshot.revision
-                        ),
+                        format!("path {path:?} is missing from project revision {revision}"),
                     ));
                 }
             };
-            validate_blob(blob).map_err(|error| io::Error::new(ErrorKind::InvalidData, error))?;
+            validate_blob(&blob).map_err(|error| io::Error::new(ErrorKind::InvalidData, error))?;
             for part in blob.parts() {
                 if let Blob::Stored(span) = part
                     && span.size == 0
@@ -164,27 +156,32 @@ fn project_location(value: &str) -> io::Result<ObjectLocation> {
     Ok(location)
 }
 
-fn history(store: &dyn Store, limit: u64) -> io::Result<Vec<Value>> {
-    let mut current = store.latest()?;
+fn history(store: &Arc<dyn Store>, limit: u64) -> io::Result<Vec<Value>> {
+    let mut current = open_index(store, None)?;
     let mut entries = Vec::new();
     for index in 0..limit {
-        if current.revision == 0 {
+        let revision = current.revision();
+        if revision == 0 {
             break;
         }
-        entries.push(json!({"revision": current.revision, "author": current.author}));
-        if current.revision == 1 || index == limit - 1 {
+        entries.push(json!({"revision": revision, "author": current.author()}));
+        if revision == 1 || index == limit - 1 {
             break;
         }
-        current = read_revision(store, current.revision - 1)?;
+        current = open_index(store, Some(revision - 1))?;
     }
     Ok(entries)
 }
 
-fn read_revision(store: &dyn Store, revision: u64) -> io::Result<Snapshot> {
-    store.revision(revision)?.ok_or_else(|| {
-        io::Error::new(
-            ErrorKind::NotFound,
-            format!("project revision {revision} does not exist"),
-        )
-    })
+fn open_index(store: &Arc<dyn Store>, revision: Option<u64>) -> io::Result<ProjectRoot> {
+    store
+        .clone()
+        .open_index(revision)?
+        .ok_or_else(|| match revision {
+            Some(revision) => io::Error::new(
+                ErrorKind::NotFound,
+                format!("project revision {revision} does not exist"),
+            ),
+            None => io::Error::new(ErrorKind::InvalidData, "latest project root is unavailable"),
+        })
 }

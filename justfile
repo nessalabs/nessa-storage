@@ -13,7 +13,8 @@ test suite="unit":
 bench suite="projects":
     case "$1" in
         projects) ./scripts/project-bench.sh ;;
-        *) printf '%s\n' 'Usage: just bench [projects]' >&2; exit 2 ;;
+        scale) ./scripts/project-scale.sh ;;
+        *) printf '%s\n' 'Usage: just bench [projects|scale]' >&2; exit 2 ;;
     esac
 
 up:

@@ -1014,3 +1014,7 @@ fn project_checks_cached_siblings_when_a_historical_page_misses() {
     );
     assert_eq!(calls.load(Ordering::Relaxed), warm_calls + 4);
 }
+
+mod lazy;
+#[path = "../tests/support/mod.rs"]
+mod support;

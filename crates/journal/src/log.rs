@@ -106,8 +106,12 @@ pub(super) fn replay(file: &mut File, bytes: u64, identity: &str) -> io::Result<
     file.seek(SeekFrom::Start(0))?;
     let mut contents = vec![0; bytes];
     file.read_exact(&mut contents)?;
+    let pending = decode_pending(identity, &contents)?;
+    if pending.sparse_base.is_some() {
+        return Err(invalid("sparse journal requires a checksummed checkpoint"));
+    }
     Ok(Replay {
-        pending: decode_pending(identity, &contents)?,
+        pending,
         log: None,
         complete_bytes: bytes as u64,
     })

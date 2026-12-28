@@ -1,6 +1,9 @@
 use std::{cell::RefCell, collections::BTreeMap, sync::Mutex};
 
-use nessa_storage_project::{CHUNK_BYTES, Pending, Publish, Span, chunks_blob, digest};
+use nessa_storage_project::{
+    CHUNK_BYTES, IndexPublish, Pending, ProjectIndex, ProjectRoot, Publish, Snapshot, Span, Tree,
+    chunks_blob, digest,
+};
 use serde_json::json;
 
 use super::*;
@@ -14,6 +17,8 @@ const DATA: [u8; 4] = [0, 255, b'\n', 0];
 enum Request {
     Latest,
     Revision(u64),
+    OpenIndex(Option<u64>),
+    Lookup(u64, String),
     Read(Span),
     Write(usize),
     Flush,
@@ -53,6 +58,90 @@ impl Store for ProjectStore {
             .get(&span)
             .cloned()
             .ok_or_else(|| ErrorKind::NotFound.into())
+    }
+}
+
+struct PagedStore(Arc<ProjectStore>);
+
+impl Store for PagedStore {
+    fn latest(&self) -> io::Result<Snapshot> {
+        panic!("unexpected full tree load")
+    }
+
+    fn revision(&self, _: u64) -> io::Result<Option<Snapshot>> {
+        panic!("unexpected full tree load")
+    }
+
+    fn open_index(self: Arc<Self>, revision: Option<u64>) -> io::Result<Option<ProjectRoot>> {
+        self.0
+            .requests
+            .lock()
+            .unwrap()
+            .push(Request::OpenIndex(revision));
+        let snapshot = match revision {
+            Some(revision) => self.0.snapshots.get_key_value(&revision),
+            None => self.0.snapshots.last_key_value(),
+        };
+        Ok(match snapshot {
+            Some((&revision, _)) => Some(ProjectRoot::Paged(Arc::new(PagedIndex {
+                store: self.0.clone(),
+                revision,
+            }))),
+            None if revision.is_none() => Some(ProjectRoot::Flat(Snapshot::empty())),
+            None => None,
+        })
+    }
+
+    fn publish(&self, _: &Snapshot) -> io::Result<Publish> {
+        panic!("unexpected publish")
+    }
+
+    fn read(&self, span: Span) -> io::Result<Arc<[u8]>> {
+        self.0.read(span)
+    }
+}
+
+struct PagedIndex {
+    store: Arc<ProjectStore>,
+    revision: u64,
+}
+
+impl ProjectIndex for PagedIndex {
+    fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    fn author(&self) -> &str {
+        &self.store.snapshots[&self.revision].author
+    }
+
+    fn fingerprint(&self) -> [u8; 32] {
+        panic!("unexpected fingerprint")
+    }
+
+    fn len(&self) -> usize {
+        self.store.snapshots[&self.revision].tree.len()
+    }
+
+    fn get(&self, path: &str) -> io::Result<Option<Entry>> {
+        self.store
+            .requests
+            .lock()
+            .unwrap()
+            .push(Request::Lookup(self.revision, path.into()));
+        Ok(self.store.snapshots[&self.revision].tree.get(path).cloned())
+    }
+
+    fn scan(&self, _: &str, _: usize) -> io::Result<Tree> {
+        panic!("unexpected page scan")
+    }
+
+    fn publish(&self, _: &Tree, _: &Snapshot) -> io::Result<IndexPublish> {
+        panic!("unexpected publish")
+    }
+
+    fn matches(&self, _: &Tree, _: &Snapshot, _: &ProjectRoot) -> io::Result<bool> {
+        panic!("unexpected publication check")
     }
 }
 
@@ -100,12 +189,17 @@ struct Fixture {
     journal_attempts: RefCell<Vec<(ObjectLocation, String, PathBuf, PathBuf)>>,
     mount_attempts: RefCell<Vec<(PathBuf, Duration, u64)>>,
     refuse_journal: bool,
+    paged: bool,
 }
 
 impl Effects for Fixture {
     fn open_store(&self, location: &ObjectLocation) -> io::Result<Arc<dyn Store>> {
         self.store_locations.borrow_mut().push(location.clone());
-        Ok(self.store.clone())
+        if self.paged {
+            Ok(Arc::new(PagedStore(self.store.clone())))
+        } else {
+            Ok(self.store.clone())
+        }
     }
 
     fn open_journal(
@@ -262,6 +356,52 @@ fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
             .into_iter()
             .chain(args.iter().copied()),
     )
+}
+
+#[test]
+fn spec_lazy_007_log() {
+    let fixture = Fixture {
+        paged: true,
+        ..Fixture::with_history()
+    };
+
+    let (result, stdout) = fixture.run(&["log", URI]);
+    result.unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&stdout).unwrap(),
+        json!([{"revision": 2, "author": "bob"}, {"revision": 1, "author": "alice"}]),
+    );
+    assert_eq!(
+        *fixture.store.requests.lock().unwrap(),
+        [Request::OpenIndex(None), Request::OpenIndex(Some(1))]
+    );
+}
+
+#[test]
+fn spec_lazy_007_cat() {
+    let fixture = Fixture {
+        paged: true,
+        ..Fixture::with_history()
+    };
+
+    let (result, stdout) = fixture.run(&["cat", URI, PATH]);
+    assert_eq!(result.unwrap_err().kind(), ErrorKind::NotFound);
+    assert!(stdout.is_empty());
+
+    let (result, stdout) = fixture.run(&["cat", URI, PATH, "--revision", "1"]);
+    result.unwrap();
+    assert_eq!(stdout, DATA);
+    assert_eq!(
+        *fixture.store.requests.lock().unwrap(),
+        [
+            Request::OpenIndex(None),
+            Request::Lookup(2, "src".into()),
+            Request::OpenIndex(Some(1)),
+            Request::Lookup(1, "src".into()),
+            Request::Lookup(1, PATH.into()),
+            Request::Read(file_span()),
+        ]
+    );
 }
 
 #[test]

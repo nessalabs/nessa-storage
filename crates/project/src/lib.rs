@@ -4,14 +4,35 @@ use std::sync::Arc;
 pub use nessa_storage_core::project::*;
 
 mod content;
+mod view;
 mod workspace;
 
 pub use content::{ReadView, chunks_blob, digest, local_blob, read_range, verify_span};
+pub use view::{IndexPin, IndexPublish, ProjectIndex, ProjectRoot, ProjectView};
 pub use workspace::Workspace;
 
 pub trait Store: Send + Sync {
     fn latest(&self) -> io::Result<Snapshot>;
     fn revision(&self, revision: u64) -> io::Result<Option<Snapshot>>;
+    /// Opens the specified revision, or the latest root when omitted.
+    /// An empty store has an empty latest root and no numbered revisions.
+    fn open_index(self: Arc<Self>, revision: Option<u64>) -> io::Result<Option<ProjectRoot>> {
+        match revision {
+            Some(revision) => self
+                .revision(revision)
+                .map(|root| root.map(ProjectRoot::Flat)),
+            None => self.latest().map(|root| Some(ProjectRoot::Flat(root))),
+        }
+    }
+
+    /// Conditionally publishes a complete candidate and returns its pinned root.
+    fn publish_root(self: Arc<Self>, candidate: &Snapshot) -> io::Result<IndexPublish> {
+        match self.publish(candidate)? {
+            Publish::Created(snapshot) => Ok(IndexPublish::Created(ProjectRoot::Flat(snapshot))),
+            Publish::Occupied => Ok(IndexPublish::Occupied),
+        }
+    }
+
     fn publish(&self, candidate: &Snapshot) -> io::Result<Publish>;
     fn read(&self, span: Span) -> io::Result<Arc<[u8]>>;
 
@@ -36,6 +57,8 @@ pub struct Pending {
     pub base: Snapshot,
     pub local: Tree,
     pub attempt: Option<Snapshot>,
+    /// The exact pinned root fingerprint when the trees are projections.
+    pub sparse_base: Option<[u8; 32]>,
 }
 
 pub trait Journal: Send + Sync {

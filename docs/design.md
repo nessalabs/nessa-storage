@@ -67,19 +67,23 @@ The [writable CLI](../README.md#share-a-project) uses an S3 prefix as a numbered
 
 ### Directory index and memory limits
 
-Up to 512 entries, the writer stores the ordered index in full. Above that threshold, the high bit of the eight-byte little-endian length marks a paged root. Each descriptor names the first and last paths, entry and chunk counts, source revision, offset, size and SHA-256 of the encoded page. A page contains at most 256 entries and 1 MiB. After 16 entries, a path whose SHA-256 starts with byte 0 or 1 starts a new page. Those boundaries let an insertion or deletion stop moving subsequent entries when the next stable boundary is reached.
+A new small tree starts with a flat ordered index. When it grows past 512 entries it switches to pages and stays paged even if it shrinks. In a paged revision, the high bit of the eight-byte little-endian length marks a paged root. Each descriptor names the first and last paths, entry and chunk counts, source revision, offset, size and SHA-256 of the encoded page. A page contains at most 256 entries and 1 MiB. After 16 entries, a path whose SHA-256 starts with byte 0 or 1 starts a new page. Those boundaries let an insertion or deletion stop moving subsequent entries when the next stable boundary is reached.
 
-The writer compares the encoded pages with the last confirmed root. It writes changed pages and a new root. Losing the prior root can force a full repack. A root can name at most 16 historical page sources plus its own revision. Beyond that, the writer copies the remaining pages of the source with the fewest referenced bytes, breaking ties by oldest revision. Payloads retain their own origins. The full history must remain available.
+Each leaf covers a range of sorted paths. The writer copies changed leaves and writes a new root in the same conditional PUT. Unaffected descriptors come from the pinned base. Reading or rewriting a leaf checks the source root, byte range and digest. A sparse commit does not audit every untouched byte in the repository. Damage to an unrelated leaf can surface later when it is accessed. Payloads retain their own origins. Keep the full history.
 
-A cold mount assembles every page. For historical pages, it first verifies membership in the source root without recursively following that root's references. It can read adjacent ranges together up to 1 MiB. A changed validator, invalid boundary, missing page or digest mismatch fails the load. A warm mount can reuse verified decoded pages. The per-store page cache accounts for up to 16 MiB and 1,024 pages in addition to the payload cache. Active trees, roots, decoding buffers and open drafts also occupy memory.
+A root can name 16 historical page sources plus its own revision. At overflow, order sources by total bytes still referenced and then by oldest revision. Copy the cheapest into the new revision. If that source exceeds 1 MiB and the second costs at most twice as much, copy both. This makes room for a subsequent small edit without having to copy a large source again. A consolidation can still dominate an individual save.
 
-The [domain](../crates/core/src/project.rs) permits 20,480 paths per snapshot, counting regular files and directories below the root. The same bound constrains decoding and the maximum index and checkpoint sizes. It limits work on a whole tree even when files are empty. Paging currently saves upload bytes. The mount still builds the entire tree in memory.
+A cold mount loads the entire root index of page descriptors, then locates a path by binary search. Each missing page is checked against the source revision. The first access to a historical source can fetch and decode another complete root to check which of its pages the current view references. These checks can cost more than reading a leaf. The store keeps the relevant proofs and validator for the view. It can retain up to 1,024 decoded pages accounting for 16 MiB in addition to the payload cache. Roots, historical proofs, pending edits, active buffers, pinned entries and open views have separate memory costs.
+
+A directory handle pins an immutable view of the index and local changes. It retains a window of up to 256 immediate children and a cursor. Forward reads resume by name. Rewinding beyond the window replays the listing. The mount reports stable inode hints for listings and resolves real inode bindings on lookup. A concurrent rename does not change an already open listing. Reads can combine adjacent leaves of one source within 512 KiB, with sequential read-ahead targeting 2,048 entries. If the speculative range fails, the store retries the required range once without that extra read-ahead. Single leaves can be up to 1 MiB.
+
+The [domain](../crates/core/src/project.rs) permits 1,250,000 paths in a paged snapshot. The [codec](../crates/records/src/pages.rs) caps the root at 32 MiB, aggregate leaf metadata at 384 MiB and the chunk count at 262,144. It also bounds descriptor count independently. Path length, fragmentation and chunk count can limit usable capacity before the path ceiling. Whole single-span files do not consume the chunk budget. The flat tree and projected working set are each bounded at 20,480 paths, with 65,536 chunk spans per working tree. Large directory moves require a complete bounded subtree for atomic conflict handling. They can fail even when the directory can be listed.
 
 ### Updating one range
 
 The first read on a handle validates the file layout. Later reads divide the requested offset by the fixed chunk size to find the first piece directly. A draft edit or a switch from local bytes to published spans invalidates the handle’s read view. An outstanding read can finish against its earlier immutable view without holding the handle lock during the fetch.
 
-A 4 KiB write inside a chunk needs that chunk's old bytes unless they are already cached. A write spanning a boundary can require two reads. A full aligned overwrite needs no previous bytes. The workspace reuses accepted span references when later edits arrive during publication. Extending a truncated file fills the gap with zeros. The writer still processes the complete tree to decide which pages it can reuse.
+A 4 KiB write inside a chunk needs that chunk's old bytes unless they are already cached. A write spanning a boundary can require two reads. A full aligned overwrite needs no previous bytes. The workspace reuses accepted span references when later edits arrive during publication. Extending a truncated file fills the gap with zeros. The writer still processes the root descriptors on every publication. The number of descriptors grows with the project.
 
 A new empty file and a file of up to 64 KiB retain the whole-file encoding. An older file stored as a single span has one digest covering the entire file. Its first partial edit can require a whole-file read and publication to establish independent piece identities. The original revision stays readable. Update all clients together. Older clients may be unable to read paged indexes, chunked files or the incremental recovery log. For a historical export, check the exit status of `project cat`. A failure late in the stream can leave partial output.
 
@@ -91,13 +95,108 @@ A temporary file has no intrinsic connection to the document an editor read. Ren
 
 Overlapping FUSE flushes can share a durable journal transition. The first caller starts immediately. Each leader drains up to 32 waiting requests, checks the inode and handle pairs, and stages distinct handles in order. Actual groups depend on kernel concurrency. A single worker can run every save separately. The queue lock is released during storage I/O. The mount keeps participating drafts locked until staging finishes. Invalid requests retain their own errors. A failed save reports failure for all edits that depended on it. Successful callers wait until the journal has synced. File fsync still waits for remote publication.
 
-The first local save writes a checkpoint. Further saves append checksummed, ordered records with changed paths, chunk descriptors and new bytes. The log can reuse inline content from the preceding state. A local piece becoming a stored span counts as a descriptor change even when the bytes match. Recovery validates the checkpoint identity and frame sequence, trims an incomplete final append and refuses a corrupt complete record. An uncertain write requires reopening the journal. Legacy journals migrate on the next save.
+On a paged base, the working set contains original and desired entries for touched paths and their ancestors. Removing a path leaves its original entry in the base. A reservation is included when the mount journals it. The initial checkpoint records the base revision and root fingerprint, this sparse working set and any outstanding publication attempt. Further saves append checksummed, ordered records. A change from a local piece to a stored span counts even with identical bytes. Switching between full and sparse formats installs a new checkpoint. Older decoders refuse the sparse tag. Legacy full records remain readable.
 
-Before a change would exceed 512 appended records or 8 MiB of appended data, the writer installs a replacement checkpoint. This bounds replay between checkpoints. The checkpoint and its temporary replacement can both occupy disk during compaction. Finding changes walks the old and new ordered trees together in linear time, comparing exact storage descriptors. A large tree can still increase CPU and memory costs even for a small write. See the [recovery transitions](state/projects.md). Use persistent private storage. An accepted local flush survives a mount process restart with that journal. A successful file fsync waits for remote publication. If flush fails, save the draft separately before closing the application. Multi-path directory conflicts can block automatic publication. Preserve the journal and recover edits from the local view. Uncached remote data still needs the network. Losing the journal before publication can lose unsynced edits.
+Recovery pins the exact base revision and verifies its fingerprint and original entries. This needs access to storage. An unavailable root prevents reopening the workspace and leaves the journal for retry. Recovery validates the frame sequence, trims an incomplete final append and refuses a corrupt complete record. An uncertain write requires reopening the journal. If a PUT reply was lost, the store recomputes the expected root and checks the full fingerprint. Matching only a writer name and the edited files could hide a different published tree.
+
+Writable opens retain verified metadata for existing paths and their ancestors. When the workspace adopts a peer revision it prepares the new pins before replacing state. This allows a full overwrite on a still-valid open path to close locally even after page eviction. Uncached payloads, lookup of a new conflict name, changed paths, namespace operations, restart and publication can still require the network. Check the return value of every write, flush and fsync.
+
+Before a change would exceed 512 appended records or 8 MiB of appended data, the writer installs a replacement checkpoint. This bounds replay between checkpoints. The checkpoint and its temporary replacement can both occupy disk during compaction. Finding changes walks the old and new ordered working sets, comparing exact storage descriptors. The cost of saving a large batch still grows with its pending paths. See the [recovery transitions](state/projects.md). Use persistent private storage. An accepted local flush survives a mount process restart with that journal. A successful file fsync waits for remote publication. If flush fails, save the draft separately before closing the application. Multi-path directory conflicts can block automatic publication. Preserve the journal and recover edits from the local view. Uncached remote data still needs the network. Losing the journal before publication can lose unsynced edits.
 
 [Skywake’s ref updates](https://github.com/skywakehq/skywake/blob/f0725d0d9483eb1a5579deb3702b48f395e46908/crates/core/src/store/refs/bucket.rs#L41-L139) and [LayerFS’s commit flow](https://github.com/Ephemeral-AI-Lab/layerfs/blob/55f2f59f06e53a1b86b1828aaf352ad904d6f15e/docs/architecture/flows/commit.md#L45-L65) informed the publication design. See the [project plan](../design/features/storage/projects.md) for checked failure orderings.
 
+### Lazy traversal benchmark on Linux
+
+We compared the [eager paged build](https://github.com/nessalabs/nessa-storage/commit/d5a7c841c75d92c19bb056f9a1b0e46914ee996d) with lazy traversal and sparse journals. Both release builds ran on the same Linux VM with kernel FUSE and Floci on loopback. A remote bucket adds network latency and bandwidth costs.
+
+#### Source checkout
+
+The input contained 14,387 regular files, 2,167 directories and 182,631,278 file bytes. Both sides excluded Git metadata and three symbolic links. Each project started with nine published revisions. We verified directories, paths, executable bits and Git blob IDs of every regular file. Search used two source directories and returned the same 40 matching paths.
+
+| Operation | Native ext4 | Eager paged | Lazy paged |
+| --- | ---: | ---: | ---: |
+| Mount ready | — | 40.89 ms | 9.15 ms |
+| Bytes sent by Floci at mount, including protocol | — | 3,529,482 | 67,591 |
+| Full walk, read and Git blob verification | 618 ms | 6,602 ms | 6,541 ms |
+| Two-thread `git grep --no-index -l` | 33.86 ms | 1,587 ms | 1,785 ms |
+| Hot 4 KiB read on one handle | 0.4 µs | 5.8 µs | 5.6 µs |
+| 4 KiB edit with local sync, p50 / p95 | 0.441 / 1.465 ms | 62.45 / 128.42 ms | 2.11 / 4.35 ms |
+| 4 KiB edit with file fsync, p50 / p95 | 0.532 / 0.773 ms | 221.93 / 272.64 ms | 4.60 / 5.72 ms |
+| 40 durable closes in five waves of eight | 8.53 ms | 1,213 ms | 21.06 ms |
+| Create and locally sync 256 files in sequence | 127 ms | 16,440 ms | 219 ms |
+| Journal after 12 edits | — | 6,752,588 B | 147,849 B |
+
+Mount, walk and search are medians of three runs. Each project scan began with a fresh mount. We alternated the order across pairs and reused the native copy. Host and emulator caches stayed warm. The scan ranges overlap at 5.24–6.97 s for eager and 6.29–7.61 s for lazy. The search median was slower with lazy traversal, also with overlapping ranges. Tools reading all files still cross the kernel boundary and fetch payloads. Hot reads used 1,000 calls on one open file.
+
+We wrote identical patches to separate copies of the tree. Local sync includes open, patch and close, with native `fdatasync` or mount journal sync. File fsync waits for remote publication on the mount and local sync on ext4. We set the polling interval to one hour to isolate saves from background publication. Three rounds each used 12 edits, five explicit file syncs and five waves of eight closes after writing. We report medians of round results. These small p95 samples can be the slowest operation of a round. The 256-file run used one 4 KiB write per new file and one sync per file, excluding native parent directory sync. The first checkpoint in a separate pass shrank from 6,711,392 B to 6,419 B.
+
+#### One million files in a single directory
+
+We generated 1,000,000 eight-byte files on ext4 and imported the equivalent project in 50 batches. A fresh mount took 12.83 ms and received about 1.47 MB from Floci. The daemon's peak resident memory was 13.6 MiB at mount, 43.8 MiB after listing and 77.5 MiB including publication. Twelve edits left a 9,446-byte journal.
+
+| Operation | Native ext4 | Lazy paged |
+| --- | ---: | ---: |
+| Random open, read, verify and close, 64 samples, p50 | 0.0043 ms | 1.56 ms |
+| Hot eight-byte read, 1,000 samples, p50 | 0.34 µs | 5.01 µs |
+| First directory entry after random reads | 0.244 ms | 1.89 ms |
+| Enumerate and check every name | 535 ms | 1,304 ms |
+| Eight-byte edit and local sync, 12 samples, p50 | 0.549 ms | 1.36 ms |
+| Subsequent edit and file fsync, three samples, p50 | 0.669 ms | 14.09 ms |
+
+The listing checks every expected name exactly once. It does not stat every file or read every payload. Random reads check the file contents. We verified all 15 edited files after reopening. These are single runs. A separate run of the scale workflow on another VM took 759 ms on ext4 and 3,837 ms on the mount to list the directory.
+
+The timed file syncs follow a separate publication of the first 12 edits. That publication wrote 18.22 MB, including consolidation of historical metadata. In a separate sustained run the first publication took 542 ms and wrote 18.28 MB. The following 32 single eight-byte edits with fsync and close, timed after open, took 24.77 ms at p50 and 35.43 ms at p95. Each revision occupied 1.51–2.40 MB. All 44 edits survived remount. Rewriting the complete root and moving old leaves can dominate small publications. A multi-level copy-on-write index could reduce this cost.
+
+For both the checkout and million-file project, we killed the mount after 64 successful closes from concurrent writers while the published revision was unchanged. Replay, publication and a fresh mount recovered all 64 edits in each test. We also kept a writable handle open while a second mount published a different file, adopted that revision, scanned a million names to evict cached leaves and paused the emulator. A full overwrite and close took about 1 ms. Both changes survived process kill, replay with the service available, publication and remount. These experiments assume the journal disk survives. They do not simulate power loss.
+
+Run `NESSA_SCALE_FILES=1000000 just bench scale` on a Linux host with FUSE, Docker and enough temporary space. The [workflow](../scripts/project-scale.sh) creates its own native files and emulator, measures both filesystems and verifies the edits after remount. Its startup probe uses polling. The finer startup timing, private checkout, sustained writes and fault injections above were separate experiments.
+
+#### Two writers on the same file
+
+We compared two file descriptors on ext4 with two mounts on a million-file project. Each mount opened the original bytes before either writer saved. Writer A finished first. Writer B then wrote through the older descriptor. We forced publication and checked the resulting paths from a fresh mount. We disabled frequent polling to reproduce the stale view.
+
+| Operation | Native ext4 | Current project behavior |
+| --- | --- | --- |
+| Write the same byte | B's byte is visible | A keeps the name and B gets a conflict copy |
+| Write different offsets | One file contains both edits | Two complete versions |
+| Append once per writer | Both appends in order | Separate copies, one append each |
+| Rename while B holds an open descriptor | B updates the renamed file | The renamed file retains the old bytes and B gets a conflict copy under the old name |
+| Unlink while B holds an open descriptor | Closing the last descriptor leaves no name | B's changed bytes appear under a conflict name |
+| Create the same absent lock file with `O_CREAT` and `O_EXCL` from stale views | Second create fails | Both creates can report success, then differing contents produce a conflict copy |
+
+Keep repositories with shared lock files, database writers and concurrent append logs off a shared writable prefix. A conditional revision PUT orders publication. It cannot retroactively give callers exclusive ownership of a name. Stronger semantics would need stable file identities across renames, ordering of namespace and byte operations before success, cache coherence and a way to reject stale writers. During a partition a client unable to establish authority would need to wait or fail such operations.
+
+### Searching file contents
+
+We ran a separate Rust experiment on a static snapshot. The project mount and ordinary `git grep` have no built-in content index. The experiment indexed every overlapping three-byte sequence in 8,697 files from the same two source directories. It kept sorted file IDs as variable-length deltas. For each case-sensitive literal, it intersected the shortest encoded lists first and verified the complete literal against every candidate file. The two-byte case scanned all files. All five sets of paths agreed with both a direct byte scan and `git grep --no-index -F -l`.
+
+| Query | Candidates / matches | Candidate file bytes | Git on fresh mount | Indexed on fresh mount | Indexed repeat |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Original search | 48 / 40 | 800,374 | 2,071 ms | 72.8 ms | 8.67 ms |
+| Second identifier | 36 / 34 | 2,990,161 | 2,007 ms | 56.9 ms | 5.35 ms |
+| Common literal | 2,040 / 1,997 | 24,349,886 | 2,255 ms | 889 ms | 285 ms |
+| Absent literal | 0 / 0 | 0 | 2,479 ms | 0.001 ms | 0.001 ms |
+| Two-byte literal | 8,697 / 4,966 | 85,728,463 | 1,773 ms | 2,546 ms | 2,070 ms |
+
+Each method used one fresh mount per case on loopback. The server and OS caches remained warm. The index was built from a native copy of the verified snapshot, occupying 15,680,051 bytes for 85,728,463 source bytes. Building and saving it took 3.04 s initially and 1.02 s on repeat. Index timings cover filtering and verification inside a running process. They exclude the 57–92 ms local index load and formatting results. Git timings include launching the process and collecting paths. A direct scan using the same in-process verifier took 2,106 ms on a fresh mount for the original search. Candidate file bytes exclude index, metadata, protocol and read-ahead traffic.
+
+A second layout opened a local index per query. It kept sorted gram offsets, file IDs and separate path offsets. For the original query it requested 18,172 index bytes across 229 positional reads from a 15,645,278-byte file. This counts requested bytes only. With index eviction advice and five fresh mounts it took 78–100 ms including process launch. Turning those small reads into individual object requests would be expensive. The service should coalesce nearby ranges and cache the directory of offsets. A small in-memory test combining the base results with one creation, one deletion and two updates matched a direct scan, including a newly matching file outside the original candidates.
+
+A second, mixed source and binary checkout exposed a weakness. The same layout grew to 80,573,536 bytes for 28,036,369 bytes of files. A nine-byte identifier narrowed 2,219 files to 61 candidates and yielded the same 35 matches. The median time was 133 ms over five fresh mounts, including process launch, with a local index. A separate Git search took a median 1,096 ms over three fresh mounts. Indexing every distinct three-byte sequence in compressed assets can cost more than the originals.
+
+A third experiment kept postings for ordinary text and used two bounded per-file bitsets for files containing a zero byte or more than 8,192 distinct trigrams. A file stayed eligible if its bitsets contained the hashes of every three-byte and five-byte sequence required by the literal. Every candidate still went through exact byte verification. This reduced the mixed index to 10,416,496 bytes. Three fresh mounts returned the same 35 matches in a median 102 ms including process launch and local index loading. A PNG header marker selected 83 files and matched the same 80 paths as Git. Halving the per-file bitset budgets cut the index to 6,872,944 bytes and kept 61 candidates for the identifier. Its median time across three fresh mounts was 77 ms. It also made an absent query read one unnecessary 2.04 MB file. Reducing the budgets again left a 5,101,168-byte index and increased verification for the identifier from 1.29 to 5.80 MB. These measurements cover a fixed snapshot. They do not establish correct invalidation under concurrent writes.
+
+#### Design implications for a search service
+
+* Pin the revision and an immutable view of local changes. Only skip files with authenticated index coverage for those exact bytes and matching query semantics. Apply renames, permissions and deletions to visible paths. Scan locally changed and uncovered files, including files excluded by a size guard. A failed authoritative read means an incomplete search. Never turn an index outage into an empty result.
+* Use [Google Code Search's required trigrams](https://swtch.com/~rsc/regexp/regexp4.html) to conservatively filter regular expressions. An alternative with no required grams may force a full scan. Verify candidates with the requested matcher. [Zoekt](https://github.com/sourcegraph/zoekt/blob/main/doc/design.md) adds positional checks when frequent grams produce too many false candidates.
+* [Blackbird](https://github.blog/engineering/architecture-optimization/the-technology-behind-githubs-new-code-search/) indexes content by identity and tracks paths separately. Shared snapshots could reuse one posting per distinct blob, with small immutable change segments. An asynchronous indexer should never hold up journal sync or publication.
+* [Quickwit](https://quickwit.io/blog/quickwit-101) keeps search metadata close to the query worker and fetches selected object ranges. Keep verification close to the stored bytes, return only matching paths or requested snippets and merge private pending edits on the client. An authorized search API would be a separate entry point. Arbitrary filesystem reads provide no information about a process's search expression.
+* Estimate candidate bytes and distinct ranges before choosing postings or a batched sequential scan. For common queries the verifier dominates. Compare [REI's grouped bit vectors](https://arxiv.org/abs/2510.10348) for log-like data, [suffix arrays](https://blog.nelhage.com/2015/02/regular-expression-search-with-suffix-arrays/) for dense literal searches and [compressed document listing](https://arxiv.org/abs/1902.07599) for deep history. [Gram selection experiments](https://arxiv.org/abs/2504.12251) motivate measuring index size and end-to-end time on each workload.
+
 ### Paged index benchmark on Linux
+
+These historical measurements predate lazy traversal and sparse journals.
 
 We compared release builds on one Linux VM using ext4, FUSE and Floci on loopback. The input was a private source checkout with 14,387 regular files, 2,167 directories and 182,631,278 file bytes. Both sides excluded Git metadata and three symbolic links. We imported the files in nine revisions and verified the path set, directories, executable bits and Git blob IDs. The [previous build](https://github.com/nessalabs/nessa-storage/commit/841b9893ba08bf3dde3f9cdc0a3e490b7c529ecb) needed one adjustment to accept the checkout. We raised its entry limit from 16,384 to the same 20,480 as the paged build. These timings include other changes to validation, handle checks and journal comparisons.
 
@@ -125,12 +224,7 @@ In another 24-file pass on the paged build, median open, write and close times w
 
 ### Scaling beyond whole snapshots
 
-The next design goal is that a larger directory takes more batches to enumerate without making unrelated files unavailable. The current entry ceiling remains in force. Before removing it, verify the following behavior with a generated tree larger than memory and with a wide directory undergoing concurrent edits.
-
-1. Pin a small root on open. Use bounded internal nodes and ordered leaf pages so a lookup reads only the route to a name. Traverse listings with a cursor tied to one snapshot. Each listing must make progress without gaps or duplicate names while another writer publishes.
-2. Keep a sparse overlay of changed paths over the pinned base. Journal the base identity, ordered changes and any outstanding publication attempt. Recover acknowledged edits without loading or rewriting every sibling. Copy only changed paths through the index. Preserve conflict naming, conditional publication and file fsync semantics.
-3. Bound in-flight bytes and requests per mount. Queue background enumeration and prefetch behind interactive opens and saves. Reserve progress for both classes, cancel obsolete work and back off on backend throttling. Limit speculative reads first. Never turn pressure into a successful partial listing, a missing file or an acknowledged unsynced save.
-4. Measure memory, fetched bytes, request counts and p95 foreground latency while scanning increasingly wide trees. Exercise cold and warm lookups, retries after throttling, storage exhaustion, cursor cancellation, concurrent writers and restart between journal sync and publication. Compare the result with a small-tree control and native disk.
+The remaining scaling cost is the single root. A multilevel copy-on-write index could route reads through bounded internal nodes and replace only the affected branch. Before removing the finite root limits, measure foreground latency and peak memory during large concurrent scans, cancellation and retries. Bound outstanding requests and transfer bytes, reserve progress for interactive edits and reduce speculative reads during throttling. A network outage or a full disk must never turn into a partial successful listing or an acknowledged write without a synced journal.
 
 ### Chunk benchmark on Linux
 

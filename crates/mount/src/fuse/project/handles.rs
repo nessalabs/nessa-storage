@@ -4,19 +4,21 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
 
 use fuser::{FileAttr, FileHandle, FileType, INodeNo, OpenFlags};
-use nessa_storage_project::{Blob, Entry, MAX_FILE_BYTES, ReadView, Tree, Workspace, local_blob};
+use nessa_storage_project::{
+    Blob, Entry, IndexPin, MAX_FILE_BYTES, ProjectView, ReadView, Tree, Workspace, local_blob,
+};
 
+use super::directory::{Directory, INODE_HINT_BIT};
 use super::flush::{FlushKey, FlushResult};
-use super::{Project, check_directory, descendants, entry, kind, os, parent_of, under};
+use super::{Project, checked_entry, os, parent_of, under};
 
 type Handle = Arc<Mutex<File>>;
-pub(super) type DirEntries = Arc<[(INodeNo, FileType, String)]>;
 
 pub(super) struct State {
     paths: BTreeMap<String, INodeNo>,
     nodes: HashMap<INodeNo, Node>,
     pub(super) files: HashMap<FileHandle, Handle>,
-    dirs: HashMap<FileHandle, (INodeNo, DirEntries)>,
+    dirs: HashMap<FileHandle, Arc<Directory>>,
     next_ino: u64,
     next_handle: u64,
     stored_revision: u64,
@@ -58,12 +60,13 @@ impl State {
             .ok_or_else(|| os(libc::ENOENT))
     }
 
-    pub(super) fn named_entry<'a>(&self, ino: INodeNo, tree: &'a Tree) -> io::Result<&'a Entry> {
-        let found = entry(tree, self.name(ino)?)?;
-        if self.nodes[&ino].kind != kind(found) {
-            return Err(os(libc::ESTALE));
-        }
-        Ok(found)
+    pub(super) fn binding(&self, ino: INodeNo) -> io::Result<(&str, FileType)> {
+        Ok((self.name(ino)?, self.nodes[&ino].kind))
+    }
+
+    pub(super) fn named_entry(&self, ino: INodeNo, view: &ProjectView) -> io::Result<Entry> {
+        let (path, expected) = self.binding(ino)?;
+        checked_entry(view, path, expected)
     }
 
     fn intern(&mut self, path: &str, kind: FileType) -> INodeNo {
@@ -73,6 +76,7 @@ impl State {
             }
             self.detach_name(path);
         }
+        assert!(self.next_ino < INODE_HINT_BIT);
         let ino = INodeNo(self.next_ino);
         self.next_ino += 1;
         self.paths.insert(path.into(), ino);
@@ -239,7 +243,8 @@ impl State {
                 Some((file, blob))
             })
             .collect();
-        let replaced = workspace.edit(|tree| {
+        let names = [source, target];
+        let replaced = workspace.edit_paths(&names, &names, |tree| {
             for (file, blob) in &drafts {
                 let path = file.target.as_ref().unwrap();
                 let desired = file.entry_with(blob.clone(), file.executable);
@@ -393,42 +398,28 @@ impl State {
         self.stored_revision = revision;
     }
 
-    fn open_directory(&mut self, tree: &Tree, ino: INodeNo) -> io::Result<FileHandle> {
-        let path = self.name(ino)?.to_owned();
-        check_directory(tree, &path)?;
+    fn open_directory(&mut self, view: ProjectView, path: String, ino: INodeNo) -> FileHandle {
         let parent = self.intern(parent_of(&path), FileType::Directory);
-        let mut entries = vec![
-            (ino, FileType::Directory, ".".into()),
-            (parent, FileType::Directory, "..".into()),
-        ];
-        for (full_path, entry) in descendants(tree, &path) {
-            if parent_of(full_path) != path {
-                continue;
-            }
-            let kind = kind(entry);
-            let inode = self.intern(full_path, kind);
-            entries.push((inode, kind, full_path.rsplit('/').next().unwrap().into()));
-        }
-        for (ino, _, _) in &entries {
-            self.nodes.get_mut(ino).unwrap().opens += 1;
-        }
+        self.nodes.get_mut(&ino).unwrap().opens += 1;
+        self.nodes.get_mut(&parent).unwrap().opens += 1;
         let id = self.next_handle();
-        self.dirs.insert(id, (ino, entries.into()));
-        Ok(id)
+        let directory = Directory::new(view, path, ino, parent);
+        self.dirs.insert(id, Arc::new(directory));
+        id
     }
 
-    pub(super) fn directory(&self, ino: INodeNo, id: FileHandle) -> io::Result<DirEntries> {
+    pub(super) fn directory(&self, ino: INodeNo, id: FileHandle) -> io::Result<Arc<Directory>> {
         match self.dirs.get(&id) {
-            Some((opened, entries)) if *opened == ino => Ok(Arc::clone(entries)),
+            Some(directory) if directory.ino == ino => Ok(Arc::clone(directory)),
             _ => Err(os(libc::EBADF)),
         }
     }
 
     pub(super) fn close_directory(&mut self, ino: INodeNo, id: FileHandle) -> io::Result<()> {
-        self.directory(ino, id)?;
-        for (ino, _, _) in self.dirs.remove(&id).unwrap().1.iter() {
-            self.close_inode(*ino);
-        }
+        let directory = self.directory(ino, id)?;
+        self.dirs.remove(&id);
+        self.close_inode(ino);
+        self.close_inode(directory.parent);
         Ok(())
     }
 }
@@ -443,6 +434,7 @@ pub(super) struct File {
     edited: Option<Blob>,
     content_generation: u64,
     read_view: Option<Arc<ReadView>>,
+    _index_pin: Option<Arc<dyn IndexPin>>,
     dirty: bool,
     pub(super) reserved: bool,
     readable: bool,
@@ -474,6 +466,7 @@ impl File {
             edited: None,
             content_generation: 0,
             read_view: None,
+            _index_pin: None,
             dirty: false,
             reserved: false,
             readable: access != libc::O_WRONLY,
@@ -646,17 +639,30 @@ fn check_size(size: u64) -> io::Result<()> {
 
 impl Project {
     pub(super) fn open(&self, ino: INodeNo, flags: OpenFlags) -> io::Result<FileHandle> {
-        let mut state = self.state.lock().unwrap();
-        let path = state.name(ino)?.to_owned();
-        let tree = self.workspace.tree();
-        let entry = state.named_entry(ino, &tree)?;
-        let modified = state.observe(ino, entry, self.clock, self.attributes.now);
-        let mut file = File::new(ino, path, entry, flags, modified)?;
-        if file.writable && flags.0 & libc::O_TRUNC != 0 {
-            file.edit(local_blob(Vec::new()));
-            file.modified = next_time(file.modified, (self.clock)());
-        }
-        Ok(state.open(ino, file))
+        self.with_named_view(
+            ino,
+            |view, path, expected| {
+                let entry = checked_entry(view, path, expected)?;
+                let pin = if matches!(entry, Entry::File { .. })
+                    && flags.0 & libc::O_ACCMODE != libc::O_RDONLY
+                {
+                    self.workspace.pin(view, path)?
+                } else {
+                    None
+                };
+                Ok((entry, pin))
+            },
+            |state, path, _, (entry, pin)| {
+                let modified = state.observe(ino, &entry, self.clock, self.attributes.now);
+                let mut file = File::new(ino, path, &entry, flags, modified)?;
+                file._index_pin = pin;
+                if file.writable && flags.0 & libc::O_TRUNC != 0 {
+                    file.edit(local_blob(Vec::new()));
+                    file.modified = next_time(file.modified, (self.clock)());
+                }
+                Ok(state.open(ino, file))
+            },
+        )
     }
 
     fn file(&self, ino: INodeNo, id: FileHandle) -> io::Result<Handle> {
@@ -753,10 +759,12 @@ impl Project {
     }
 
     pub(super) fn opendir(&self, ino: INodeNo) -> io::Result<FileHandle> {
-        self.state
-            .lock()
-            .unwrap()
-            .open_directory(&self.workspace.tree(), ino)
+        self.with_named_view(ino, checked_entry, |state, path, view, entry| {
+            if !matches!(entry, Entry::Directory) {
+                return Err(os(libc::ENOTDIR));
+            }
+            Ok(state.open_directory(view, path, ino))
+        })
     }
 
     pub(super) fn setattr(
@@ -777,16 +785,15 @@ impl Project {
         } else {
             let mut state = self.state.lock().unwrap();
             let path = state.name(ino)?.to_owned();
-            let tree = self.workspace.tree();
-            let entry = state.named_entry(ino, &tree)?;
+            let entry = state.named_entry(ino, &self.workspace.view())?;
             if matches!(entry, Entry::Directory) && size.is_none() {
-                return Ok(self.attr(ino, entry));
+                return Ok(self.attr(ino, &entry));
             }
-            let modified = state.observe(ino, entry, self.clock, self.attributes.now);
+            let modified = state.observe(ino, &entry, self.clock, self.attributes.now);
             Arc::new(Mutex::new(File::new(
                 ino,
                 path,
-                entry,
+                &entry,
                 OpenFlags(libc::O_RDWR),
                 modified,
             )?))

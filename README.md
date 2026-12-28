@@ -4,6 +4,8 @@ Mount a versioned project on two machines and edit it with ordinary filesystem t
 
 **Early prototype.** Use disposable projects and trusted collaborators. The writable CLI has been exercised on Linux with FUSE and an S3 emulator. The macOS launcher handles single objects. Windows support is pending.
 
+**Concurrent writers.** Two mounts can both report success creating the same exclusive lock file. Separate appends can produce separate files. Use separate writable projects for Git worktrees, databases and other tools that require exclusive access. See the [comparison with native file operations](docs/design.md#two-writers-on-the-same-file).
+
 ## Try it on Linux
 
 Use Rust 1.97 or newer, a C toolchain, CMake, and FUSE 3 with access to `/dev/fuse`. On macOS 14 or newer, see the [macFUSE and SwiftUI launcher instructions](apps/macos/README.md).
@@ -48,9 +50,11 @@ If both writers open the same version of `src/main.rs` and save different bytes,
 
 Add `--revision N` to `project cat` to read a file from a revision shown by the log. A revision can batch several saves. A file must exist at the selected revision.
 
-Files larger than 64 KiB use **64 KiB chunks**. After conversion, an isolated edit within one chunk publishes that chunk and index metadata. Above 512 entries the index splits into pages. Each revision can reuse unchanged pages from earlier revisions. The local journal appends changes between checkpoints. Earlier single-span files and flat indexes remain readable. The first partial edit of a large legacy file can read and republish the entire file. Upgrade all clients together. Older clients can fail to open a paged revision, a chunked file or an updated journal.
+Files larger than 64 KiB use **64 KiB chunks**. After conversion, an isolated edit within one chunk publishes that chunk and index metadata. Above 512 entries the index splits into pages. On a paged project the mount loads the root first and fetches leaves on demand. An open directory lists one snapshot. Reopen it to see later changes. The journal stores changed paths, their original values and required ancestors. Restarting from a sparse journal requires access to the original remote revision. Earlier single-span files and flat indexes remain readable. The first partial edit of a large legacy file can read and republish the entire file. Upgrade all clients together. Older clients can fail to open a paged revision, a chunked file or an updated journal.
 
-The limits are **256 MiB per file**, **32 MiB of pending payload per tree**, **65,536 pieces across chunked files** and **20,480 entries per project snapshot**. Each file or directory below the root counts once. The [Rust domain](crates/core/src/project.rs) sets this prototype limit because each mount still assembles the entire tree in memory. The limit applies independently of file size and the number of historical versions. To write more than 32 MiB, publish smaller batches with `fsync` before continuing. An ordinary copy that writes more than the pending budget before syncing can fail. Keep large media originals on the streaming mount below. See [project semantics and measurements](docs/design.md#shared-workspaces) for recovery and performance details.
+Paged projects can hold up to **1,250,000 files and directories** below the root. Long names, metadata size, page count and chunk limits can reduce that capacity. The [Rust domain](crates/core/src/project.rs) separately limits a flat snapshot and the paths involved in a pending edit to 20,480 entries. A single large directory move can exceed that working set. Publish smaller batches when importing files.
+
+The writable limits include **256 MiB per file**, **32 MiB of pending payload per tree**, **65,536 chunk spans per working tree** and **262,144 chunk spans per paged revision**. To write more than 32 MiB, publish smaller batches with `fsync` before continuing. An ordinary copy that writes more than the pending budget before syncing can fail. Keep large media originals on the streaming mount below. See [project semantics and measurements](docs/design.md#shared-workspaces) for recovery and performance details.
 
 ## Stream a single object
 
@@ -105,6 +109,7 @@ just test unit
 | `just test plan` | Inspect the feature rules |
 | `just test spec` | Run Nextest and verify fresh evidence at a clean Git revision, including a missing-scenario negative control |
 | `just test ci` | Check architecture, formatting, Clippy, spec evidence and doctests |
+| `just bench scale` | Compare 10,000 generated files on native disk and FUSE, including verified traversal, writes, sync and remount |
 | `just bench projects` | Compare release-mode FUSE with native disk using the same 8 MiB file and 4 KiB edits on Linux with Floci |
 | `just test projects` | Run the two-writer FUSE test with isolated Floci |
 | `just test integration` | Run kernel, S3, media and project tests |
@@ -114,4 +119,6 @@ just test unit
 
 Use `just up` for interactive experiments with Docker Engine 28 or newer. Earlier versions have a [localhost publishing limitation](https://docs.docker.com/engine/network/port-publishing/). Its storage is temporary and `just down` discards its contents. For that emulator only, use a dedicated shell with `AWS_ENDPOINT_URL=http://127.0.0.1:4566`, `AWS_ACCESS_KEY_ID=test`, `AWS_SECRET_ACCESS_KEY=test` and `AWS_REGION=us-east-1`. The integration suite starts separate instances on ephemeral ports and supplies its own credentials. It does not require `just up`.
 
-The Swift suite runs separately on Linux and macOS. The desktop executable requires macOS. See [contributor guidance](AGENTS.md), [the module map](docs/ARCHITECTURE.md) and the [read](design/features/storage/reads.md), [project](design/features/storage/projects.md), [chunk](design/features/storage/chunks.md) and [page and group commit](design/features/storage/pages.md) specifications before changing behavior.
+Run `NESSA_SCALE_FILES=1000000 just bench scale` on Linux to test one million eight-byte files in one directory. The native copy alone needs about five GiB of temporary space and one million free inodes. Allow additional room for the build, Docker and Floci. Use a disposable disk with enough space. See [scale measurements and limitations](docs/design.md#lazy-traversal-benchmark-on-linux).
+
+The Swift suite runs separately on Linux and macOS. The desktop executable requires macOS. See [contributor guidance](AGENTS.md), [the module map](docs/ARCHITECTURE.md) and the [read](design/features/storage/reads.md), [project](design/features/storage/projects.md), [chunk](design/features/storage/chunks.md), [page and group commit](design/features/storage/pages.md) and [lazy traversal](design/features/storage/lazy.md) specifications before changing behavior.

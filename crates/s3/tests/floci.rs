@@ -4,7 +4,7 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     process,
     sync::{
-        Barrier,
+        Arc, Barrier,
         atomic::{AtomicUsize, Ordering},
     },
     thread,
@@ -17,13 +17,16 @@ use aws_sdk_s3::{
     types::{Delete, ObjectIdentifier},
 };
 use nessa_storage_project::{
-    Blob, CHUNK_BYTES, Entry, Publish, Snapshot, Span, Store, Tree, chunks_blob, local_blob,
-    read_range,
+    Blob, CHUNK_BYTES, Entry, Journal, ProjectRoot, Publish, Snapshot, Span, Store, Tree,
+    Workspace, chunks_blob, local_blob, read_range,
 };
 use nessa_storage_reader::RangeSource;
 use nessa_storage_records::{decode, encode, index_size};
 use nessa_storage_s3::{S3Object, S3Project, S3Settings};
 use tokio::runtime::Runtime;
+
+mod support;
+use support::EncodedJournal;
 
 #[test]
 #[ignore = "run with scripts/floci.sh test"]
@@ -407,6 +410,93 @@ fn project_reuses_directory_pages_and_reconstructs_history() {
             &*peer.read(stored_span(&historical, removed)).unwrap(),
             &[4, 12]
         );
+    });
+}
+
+#[test]
+#[ignore = "run with scripts/floci.sh test"]
+fn recovers_sparse_edit_and_publishes_paged_revision() {
+    project_fixture(|runtime, sdk, bucket, settings| {
+        let location = format!("s3://{bucket}/nested/project").parse().unwrap();
+        let project = || Arc::new(S3Project::open(&location, settings).unwrap());
+        let initial = Snapshot {
+            revision: 1,
+            author: "alice".into(),
+            tree: (0..2048_u64)
+                .map(|id| (format!("file-{id:04}.bin"), file(id.to_le_bytes().to_vec())))
+                .collect(),
+        };
+        assert!(matches!(
+            project().publish(&initial).unwrap(),
+            Publish::Created(_)
+        ));
+
+        let writer = project();
+        let ProjectRoot::Paged(index) = writer.clone().open_index(Some(1)).unwrap().unwrap() else {
+            panic!("expected a paged project");
+        };
+        let first = index.scan("file-0000.bin", 2).unwrap();
+        assert_eq!(
+            first.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["file-0000.bin", "file-0001.bin"]
+        );
+        let path = "file-2047.bin";
+        let untouched = "file-0000.bin";
+        let before = Tree::from([(path.into(), index.get(path).unwrap().unwrap())]);
+        let patch = Tree::from([(path.into(), file(b"edited file".to_vec()))]);
+
+        let journal = Arc::new(EncodedJournal::default());
+        let workspace = Workspace::open(writer, journal.clone(), "bob".into()).unwrap();
+        assert!(workspace.stage(&before, &patch).unwrap().is_empty());
+        let pending = journal.load().unwrap().unwrap();
+        assert_eq!(pending.base.tree, before);
+        assert_eq!(pending.local, patch);
+        assert_eq!(pending.sparse_base, Some(index.fingerprint()));
+        drop(workspace);
+        drop(index);
+
+        let journal = Arc::new(journal.reopen());
+        let workspace = Workspace::open(project(), journal.clone(), "bob".into()).unwrap();
+        assert_eq!(
+            workspace.view().get(path).unwrap().as_ref(),
+            patch.get(path)
+        );
+        assert_eq!(workspace.sync().unwrap(), 2);
+        assert!(journal.load().unwrap().is_none());
+        drop(workspace);
+
+        let size = |revision| {
+            runtime
+                .block_on(
+                    sdk.head_object()
+                        .bucket(bucket)
+                        .key(project_key(revision))
+                        .send(),
+                )
+                .unwrap()
+                .content_length()
+                .unwrap()
+        };
+        assert!(size(2) < size(1) / 2);
+
+        let cold = project();
+        let latest = cold.clone().open_index(None).unwrap().unwrap();
+        assert_eq!(latest.revision(), 2);
+        let historical = cold.clone().open_index(Some(1)).unwrap().unwrap();
+        for (root, path, expected) in [
+            (&latest, path, b"edited file".as_slice()),
+            (&latest, untouched, &0_u64.to_le_bytes()),
+            (&historical, path, &2047_u64.to_le_bytes()),
+        ] {
+            let Some(Entry::File { blob, .. }) = root.get(path).unwrap() else {
+                panic!("expected {path}");
+            };
+            assert_eq!(
+                read_range(&*cold, &blob, 0, expected.len()).unwrap(),
+                expected
+            );
+            assert_eq!(blob.size(), expected.len() as u64);
+        }
     });
 }
 

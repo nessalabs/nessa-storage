@@ -14,6 +14,8 @@ use nessa_storage_project::{
 
 use super::{Attributes, Project};
 
+mod directory;
+
 const ROOT: INodeNo = INodeNo::ROOT;
 
 #[derive(Default)]
@@ -403,7 +405,7 @@ fn grouped_flushes_distinguish_inode_pairs_and_order_same_file_edits() {
     assert_eq!(journal.saves.load(Ordering::Relaxed), 2);
     assert_eq!(read(&mounted, ROOT, "note"), b"one");
     assert_eq!(read(&mounted, ROOT, "note.conflict-alice"), b"two");
-    assert_eq!(mounted.workspace.tree().len(), 2);
+    assert_eq!(mounted.workspace.tree().unwrap().len(), 2);
     mounted.write(ino, b, 0, b"new").unwrap();
     mounted.release(ino, b).unwrap();
     assert_eq!(read(&mounted, ROOT, "note.conflict-alice"), b"new");
@@ -590,20 +592,26 @@ fn spec_project_005_nested_files() {
         .unwrap();
     assert_eq!(project.lookup(ROOT, "app".as_ref()).unwrap().ino, dir.ino);
     let listing = project.opendir(sub.ino).unwrap();
-    let entries = project
-        .state
-        .lock()
-        .unwrap()
-        .directory(sub.ino, listing)
+    let mut entries = Vec::new();
+    project
+        .read_directory(sub.ino, listing, 0, |ino, _, kind, name| {
+            entries.push((ino, kind, name.to_owned()));
+            true
+        })
         .unwrap();
     assert_eq!(
-        &*entries,
+        &entries[..2],
         &[
             (sub.ino, FileType::Directory, ".".into()),
             (dir.ino, FileType::Directory, "..".into()),
-            (file, FileType::RegularFile, "app".into()),
         ]
     );
+    assert_eq!(entries.len(), 3);
+    assert_eq!(
+        (&entries[2].1, entries[2].2.as_str()),
+        (&FileType::RegularFile, "app")
+    );
+    assert_ne!(entries[2].0, file);
     project
         .state
         .lock()
@@ -626,7 +634,7 @@ fn spec_project_005_nested_files() {
     project.remove(sub.ino, "app".as_ref(), false).unwrap();
     project.remove(dir.ino, "nested".as_ref(), true).unwrap();
     project.remove(ROOT, "app".as_ref(), true).unwrap();
-    assert!(project.workspace.tree().is_empty());
+    assert!(project.workspace.tree().unwrap().is_empty());
 }
 
 #[test]
@@ -865,7 +873,7 @@ fn identical_peer_replacement_retains_unlink_semantics() {
     assert_eq!(alice.read(ino, writer, 0, 100).unwrap(), b"old edit");
     alice.fsync_file(ino, writer).unwrap();
     alice.release(ino, writer).unwrap();
-    assert!(alice.workspace.tree().is_empty());
+    assert!(alice.workspace.tree().unwrap().is_empty());
 }
 
 #[test]
@@ -1054,7 +1062,7 @@ fn directory_and_regular_node_creation_remain_durable_before_return() {
             .insert(ROOT, "node".as_ref(), file.clone(), None)
             .is_err()
     );
-    assert!(mounted.workspace.tree().is_empty());
+    assert!(mounted.workspace.tree().unwrap().is_empty());
 
     journal.unavailable.store(false, Ordering::Relaxed);
     mounted

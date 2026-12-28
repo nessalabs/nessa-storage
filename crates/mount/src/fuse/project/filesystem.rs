@@ -8,7 +8,7 @@ use fuser::{
     ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, ReplyXattr,
     Request, TimeOrNow, WriteFlags,
 };
-use nessa_storage_project::{Entry, MAX_ENTRIES, MAX_FILE_BYTES, local_blob};
+use nessa_storage_project::{Entry, MAX_FILE_BYTES, local_blob};
 
 use super::{BLOCK_SIZE, Project};
 
@@ -262,17 +262,13 @@ impl Filesystem for Project {
         offset: u64,
         mut reply: ReplyDirectory,
     ) {
-        let entries = match self.state.lock().unwrap().directory(ino, handle) {
-            Ok(entries) => entries,
-            Err(error) => return reply.error(errno(error)),
-        };
-        for (index, (ino, kind, name)) in entries.iter().enumerate() {
-            let next = index as u64 + 1;
-            if next > offset && reply.add(*ino, next, *kind, name) {
-                break;
-            }
+        let read = self.read_directory(ino, handle, offset, |child, next, kind, name| {
+            !reply.add(child, next, kind, name)
+        });
+        match read {
+            Ok(()) => reply.ok(),
+            Err(error) => reply.error(errno(error)),
         }
-        reply.ok();
     }
 
     fn releasedir(
@@ -295,8 +291,9 @@ impl Filesystem for Project {
     }
 
     fn statfs(&self, _: &Request, _: INodeNo, reply: ReplyStatfs) {
-        let entries = self.workspace.tree().len() as u64;
-        let max_entries = MAX_ENTRIES as u64;
+        let view = self.workspace.view();
+        let entries = view.len() as u64;
+        let max_entries = view.capacity() as u64;
         let blocks_per_entry = (MAX_FILE_BYTES as u64).div_ceil(u64::from(BLOCK_SIZE));
         let free_entries = max_entries.saturating_sub(entries);
         let free_blocks = free_entries * blocks_per_entry;

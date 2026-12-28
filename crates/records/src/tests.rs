@@ -164,6 +164,7 @@ fn pending() -> Pending {
     local.insert("new".to_owned(), file(b"pending", false));
     let attempt = Some(candidate(2, local.clone()));
     Pending {
+        sparse_base: None,
         base,
         local,
         attempt,
@@ -241,6 +242,7 @@ fn large_escaped_paths_round_trip_in_revision_and_pending_attempt() {
     let tail = &record[record.len() - index..];
     assert_eq!(decode(tail, record.len() as u64, 1).unwrap(), base);
     let pending = Pending {
+        sparse_base: None,
         base,
         attempt: Some(candidate(2, tree.clone())),
         local: tree,
@@ -346,6 +348,7 @@ fn spec_chunk_003_reuse() {
     );
 
     let pending = Pending {
+        sparse_base: None,
         base: first,
         local: second.tree.clone(),
         attempt: Some(second),
@@ -521,6 +524,7 @@ fn spec_chunk_003_invalid_descriptor() {
         io::ErrorKind::InvalidInput
     );
     let pending = Pending {
+        sparse_base: None,
         base: Snapshot::empty(),
         local: std::mem::take(&mut malformed.tree),
         attempt: None,
@@ -627,6 +631,7 @@ fn spec_chunk_008_malformed() {
 #[test]
 fn spec_group_004_interleaved() {
     let previous = Pending {
+        sparse_base: None,
         base: Snapshot::empty(),
         local: Tree::from([
             ("a-remove".into(), file(b"old", false)),
@@ -638,6 +643,7 @@ fn spec_group_004_interleaved() {
         attempt: None,
     };
     let next = Pending {
+        sparse_base: None,
         base: Snapshot::empty(),
         local: Tree::from([
             ("b-add".into(), file(b"add", false)),
@@ -697,6 +703,7 @@ fn spec_group_004_origins() {
         executable: true,
     };
     let previous = Pending {
+        sparse_base: None,
         base: candidate(2, Tree::new()),
         local: Tree::from([(
             "file".into(),
@@ -723,4 +730,43 @@ fn spec_group_004_origins() {
     for (actual, expected) in parts.iter().zip(expected) {
         assert!(matches!(actual, Blob::Stored(span) if *span == expected));
     }
+}
+
+#[test]
+fn rejects_delta_with_a_different_sparse_baseline() {
+    let flat = pending();
+    let mut sparse = flat.clone();
+    sparse.sparse_base = Some([1; 32]);
+    let mut other = sparse.clone();
+    other.sparse_base = Some([2; 32]);
+    let mut next = sparse.clone();
+    next.local.remove("new");
+
+    let flat_delta = encode_delta("project", &flat, &flat).unwrap();
+    let sparse_delta = encode_delta("project", &sparse, &next).unwrap();
+    for (base, bytes) in [
+        (&sparse, &flat_delta),
+        (&flat, &sparse_delta),
+        (&other, &sparse_delta),
+    ] {
+        assert_eq!(
+            decode_delta("project", base, bytes).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+    assert_eq!(
+        decode_delta("project", &sparse, &sparse_delta).unwrap(),
+        next
+    );
+}
+
+#[test]
+fn rejects_null_sparse_checkpoint_tag() {
+    let index = br#"{"identity":"project","base":{"revision":1,"author":"alice","entries":[]},"local":[],"attempt":null,"sparse_base":null}"#;
+    let mut bytes = index.to_vec();
+    bytes.extend_from_slice(&(index.len() as u64).to_le_bytes());
+    assert_eq!(
+        decode_pending("project", &bytes).unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
 }

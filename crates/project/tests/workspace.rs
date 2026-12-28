@@ -238,7 +238,7 @@ fn save(workspace: &Workspace, path: &str, data: &[u8]) {
 }
 
 fn assert_file(workspace: &Workspace, path: &str, expected: &[u8]) {
-    let tree = workspace.tree();
+    let tree = workspace.tree().unwrap();
     let Entry::File { blob, .. } = &tree[path] else {
         panic!("expected file at {path}")
     };
@@ -294,7 +294,7 @@ fn spec_project_003_lost_reply() {
     assert!(!workspace.dirty());
     assert!(journal.load().unwrap().is_none());
     assert_eq!(*store.queries.lock().unwrap(), [1]);
-    assert_eq!(workspace.tree().len(), 1);
+    assert_eq!(workspace.tree().unwrap().len(), 1);
     assert_file(&workspace, "main", b"peer update");
     assert_eq!(
         store.revision(1).unwrap().unwrap().tree["main"],
@@ -338,7 +338,7 @@ fn spec_project_003_overlapping_save() {
     assert!(workspace.dirty());
     assert_eq!(workspace.sync().unwrap(), 2);
     assert!(!workspace.dirty());
-    assert_eq!(workspace.tree().len(), 2);
+    assert_eq!(workspace.tree().unwrap().len(), 2);
     assert_file(&workspace, "main", b"third");
     assert_file(&workspace, "other", b"later");
     assert_eq!(
@@ -454,7 +454,7 @@ fn collision_preserves_latest_pending_save_under_one_sibling() {
     save(&bob, "main", b"bob third");
     resume.send(()).unwrap();
     assert_eq!(syncing.join().unwrap().unwrap(), 2);
-    assert_eq!(bob.tree().len(), 2);
+    assert_eq!(bob.tree().unwrap().len(), 2);
     assert_file(&bob, "main", b"alice");
     assert_file(&bob, "main.conflict-bob", b"bob third");
     assert!(!bob.dirty());
@@ -558,7 +558,7 @@ fn stale_file_stage_recovers_after_parent_removal() {
     assert_eq!(writer.sync().unwrap(), 1);
 
     let reader = open(&store, &journal, "reader");
-    let starting = reader.tree();
+    let starting = reader.tree().unwrap();
     writer
         .edit(|tree| {
             tree.clear();
@@ -567,7 +567,7 @@ fn stale_file_stage_recovers_after_parent_removal() {
         .unwrap();
     assert_eq!(writer.sync().unwrap(), 2);
     assert_eq!(reader.sync().unwrap(), 2);
-    assert!(reader.tree().is_empty());
+    assert!(reader.tree().unwrap().is_empty());
 
     let mut desired = (*starting).clone();
     desired.insert("src/main".into(), file(b"stale handle edit"));
@@ -577,7 +577,7 @@ fn stale_file_stage_recovers_after_parent_removal() {
     };
     assert!(!recovery.contains('/'));
     assert_file(&reader, recovery, b"stale handle edit");
-    assert!(!reader.tree().contains_key("src"));
+    assert!(!reader.tree().unwrap().contains_key("src"));
     let pending = journal.load().unwrap().unwrap();
     assert_eq!(pending.base.revision, 2);
     assert_eq!(pending.local[recovery], file(b"stale handle edit"));
@@ -621,7 +621,7 @@ fn created_file_and_first_content_share_one_journal_write() {
     workspace.reserve_file("created", false).unwrap();
     assert_file(&workspace, "created", b"");
     assert_eq!(journal.saves.load(Ordering::SeqCst), 0);
-    let starting = workspace.tree();
+    let starting = workspace.tree().unwrap();
     let desired = Tree::from([("created".into(), file(b"first content"))]);
     assert!(workspace.stage(&starting, &desired).unwrap().is_empty());
     workspace.ensure_journaled().unwrap();
@@ -646,7 +646,7 @@ fn empty_file_close_persists_reservation_and_is_idempotent() {
     let restarted = open(&store, &journal, "alice");
     assert_file(&restarted, "empty", b"");
     assert!(matches!(
-        restarted.tree()["empty"],
+        restarted.tree().unwrap()["empty"],
         Entry::File {
             executable: true,
             ..
@@ -670,7 +670,7 @@ fn deferred_create_keeps_previous_pending_edit_and_attempt_after_restart() {
 
     drop(workspace);
     let restarted = open(&store, &journal, "alice");
-    assert!(!restarted.tree().contains_key("unclosed"));
+    assert!(!restarted.tree().unwrap().contains_key("unclosed"));
     assert_file(&restarted, "old", b"acknowledged");
     assert_eq!(restarted.sync().unwrap(), 1);
 }
@@ -723,7 +723,7 @@ fn recreate_of_prior_empty_file_keeps_deletion_until_checkpoint() {
     drop(workspace);
 
     let restarted = open(&store, &journal, "alice");
-    assert!(!restarted.tree().contains_key("empty"));
+    assert!(!restarted.tree().unwrap().contains_key("empty"));
     restarted.reserve_file("empty", false).unwrap();
     assert_eq!(restarted.sync().unwrap(), 1);
     assert_file(&restarted, "empty", b"");
@@ -752,7 +752,7 @@ fn invalid_reservations_do_not_change_local_or_durable_state() {
     }
     assert_eq!(journal.load().unwrap().unwrap(), previous);
     assert_eq!(journal.saves.load(Ordering::SeqCst), 1);
-    assert_eq!(workspace.tree().len(), 1);
+    assert_eq!(workspace.tree().unwrap().len(), 1);
     assert_file(&workspace, "file", b"existing");
 }
 
@@ -889,7 +889,7 @@ fn chunks_accepted_in_flight_are_reused_after_rename_and_later_edit() {
         CHUNK_BYTES as u64
     );
     assert_chunked_file(&workspace, "renamed", &[1, 4, 3]);
-    assert!(!workspace.tree().contains_key("main"));
+    assert!(!workspace.tree().unwrap().contains_key("main"));
     let original = store.revision(1).unwrap().unwrap();
     assert_eq!(original.tree["main"], chunked_file(&[1, 2, 3]));
 }
@@ -920,6 +920,7 @@ fn workspace_refuses_future_chunk_references_in_staged_or_recovered_work() {
 
     journal
         .save(&Pending {
+            sparse_base: None,
             base: Snapshot::empty(),
             local: desired.clone(),
             attempt: None,
@@ -961,7 +962,7 @@ fn open_draft_recovers_its_dirty_budget_after_publication_to_a_conflict_sibling(
     assert_eq!(peer.sync().unwrap(), 1);
     assert_eq!(workspace.sync().unwrap(), 2);
     let sibling = "main.conflict-alice";
-    let published = workspace.tree()[sibling].clone();
+    let published = workspace.tree().unwrap()[sibling].clone();
 
     let reusable = workspace.reuse_stored(&draft, "main").unwrap();
     assert_eq!(reusable, draft);
@@ -991,7 +992,7 @@ fn open_draft_recovers_its_dirty_budget_after_publication_to_a_conflict_sibling(
     assert_eq!(workspace.sync().unwrap(), 3);
     assert_eq!(store.history.lock().unwrap().payload_bytes(3), 1);
     assert_file(&workspace, "main", b"peer");
-    let tree = workspace.tree();
+    let tree = workspace.tree().unwrap();
     assert_eq!(
         workspace
             .read_range(blob(&tree[sibling]), draft.size() - 1, 2)
@@ -1051,7 +1052,7 @@ fn lost_reply_retains_accepted_spans_when_peer_head_replaces_the_file() {
     assert_eq!(workspace.sync().unwrap(), 3);
     assert_eq!(store.history.lock().unwrap().payload_bytes(3), 1);
     assert_file(&workspace, "main", b"peer update");
-    let tree = workspace.tree();
+    let tree = workspace.tree().unwrap();
     assert_eq!(
         workspace
             .read_range(blob(&tree["main.conflict-alice"]), draft.size() - 1, 2)
@@ -1110,9 +1111,12 @@ fn spec_group_001_independent() {
     let results = group_conflicts(workspace.stage_group(&edits).unwrap());
     assert_eq!(results, expected);
     assert!(results.iter().all(Vec::is_empty));
-    assert_eq!(workspace.tree(), sequential.tree());
+    assert_eq!(workspace.tree().unwrap(), sequential.tree().unwrap());
     assert_eq!(journal.saves.load(Ordering::SeqCst), saves + 1);
-    assert_eq!(journal.load().unwrap().unwrap().local, *workspace.tree());
+    assert_eq!(
+        journal.load().unwrap().unwrap().local,
+        *workspace.tree().unwrap()
+    );
     assert_file(&workspace, "src/first", b"first");
     assert_file(&workspace, "src/second", b"second");
     assert_file(&workspace, "third", b"third");
@@ -1160,7 +1164,7 @@ fn spec_group_001_conflict() {
     assert!(results[2].is_empty());
     assert_eq!(results[3], ["nested.conflict-alice"]);
     assert!(results[4].is_empty());
-    assert_eq!(workspace.tree(), sequential.tree());
+    assert_eq!(workspace.tree().unwrap(), sequential.tree().unwrap());
     assert_eq!(journal.saves.load(Ordering::SeqCst), saves + 1);
     assert_file(&workspace, "main", b"last");
     assert_file(&workspace, "main.conflict-alice-2", b"third");
@@ -1174,7 +1178,7 @@ fn spec_group_001_refusal() {
     let workspace = open(&store, &journal, "alice");
     save(&workspace, "previous", b"pending");
     workspace.reserve_file("reserved", false).unwrap();
-    let before = workspace.tree();
+    let before = workspace.tree().unwrap();
     let pending = journal.load().unwrap().unwrap();
     let edits = [
         file_edit("first", None, file(b"first")),
@@ -1186,7 +1190,7 @@ fn spec_group_001_refusal() {
         workspace.stage_group(&edits).unwrap_err().kind(),
         ErrorKind::Other
     );
-    assert!(Arc::ptr_eq(&workspace.tree(), &before));
+    assert!(Arc::ptr_eq(&workspace.tree().unwrap(), &before));
     assert_eq!(journal.load().unwrap().unwrap(), pending);
     assert_eq!(journal.saves.load(Ordering::SeqCst), 1);
 
@@ -1196,7 +1200,10 @@ fn spec_group_001_refusal() {
         2
     );
     assert_eq!(journal.saves.load(Ordering::SeqCst), 2);
-    assert_eq!(journal.load().unwrap().unwrap().local, *workspace.tree());
+    assert_eq!(
+        journal.load().unwrap().unwrap().local,
+        *workspace.tree().unwrap()
+    );
     assert_file(&workspace, "first", b"first");
     assert_file(&workspace, "second", b"second");
     assert_file(&workspace, "reserved", b"");
@@ -1209,7 +1216,7 @@ fn journal_refusal_preserves_each_rejected_edit_and_allows_accepted_edits_to_ret
     let journal = Arc::new(MemoryJournal::default());
     let workspace = open(&store, &journal, "alice");
     save(&workspace, "previous", b"pending");
-    let before = workspace.tree();
+    let before = workspace.tree().unwrap();
     let pending = journal.load().unwrap().unwrap();
     let edits = [
         file_edit("first", None, file(b"first")),
@@ -1230,7 +1237,7 @@ fn journal_refusal_preserves_each_rejected_edit_and_allows_accepted_edits_to_ret
         rejected.get_ref().unwrap().downcast_ref::<ProjectError>(),
         Some(&ProjectError::InvalidPath(".".into()))
     );
-    assert!(Arc::ptr_eq(&workspace.tree(), &before));
+    assert!(Arc::ptr_eq(&workspace.tree().unwrap(), &before));
     assert_eq!(journal.load().unwrap().unwrap(), pending);
     assert_eq!(journal.saves.load(Ordering::SeqCst), 1);
 
@@ -1243,7 +1250,10 @@ fn journal_refusal_preserves_each_rejected_edit_and_allows_accepted_edits_to_ret
     );
     assert!(retried[2].as_ref().unwrap().is_empty());
     assert_eq!(journal.saves.load(Ordering::SeqCst), 2);
-    assert_eq!(journal.load().unwrap().unwrap().local, *workspace.tree());
+    assert_eq!(
+        journal.load().unwrap().unwrap().local,
+        *workspace.tree().unwrap()
+    );
     assert_file(&workspace, "previous", b"pending");
     assert_file(&workspace, "first", b"first");
     assert_file(&workspace, "second", b"second");
@@ -1279,7 +1289,7 @@ fn spec_group_001_attempt() {
     assert_eq!(journal.saves.load(Ordering::SeqCst), saves + 1);
     let pending = journal.load().unwrap().unwrap();
     assert_eq!(pending.attempt, Some(attempt));
-    assert_eq!(pending.local, *workspace.tree());
+    assert_eq!(pending.local, *workspace.tree().unwrap());
 
     resume.send(()).unwrap();
     assert_eq!(syncing.join().unwrap().unwrap(), 1);
@@ -1353,9 +1363,12 @@ fn group_rejects_invalid_and_over_budget_edits_and_credits_bytes_freed_by_earlie
             ProjectError::InvalidSpan("future".into()),
         ]
     );
-    assert_eq!(workspace.tree(), sequential.tree());
+    assert_eq!(workspace.tree().unwrap(), sequential.tree().unwrap());
     assert_eq!(journal.saves.load(Ordering::SeqCst), 1);
-    assert_eq!(journal.load().unwrap().unwrap().local, *workspace.tree());
+    assert_eq!(
+        journal.load().unwrap().unwrap().local,
+        *workspace.tree().unwrap()
+    );
     assert_file(&workspace, "first", b"small");
     assert_file(&workspace, "accepted", b"accepted");
 }
@@ -1392,7 +1405,7 @@ fn group_checks_overlapping_tree_limits_in_path_order() {
             Ok(())
         })
         .unwrap();
-    let before = workspace.tree();
+    let before = workspace.tree().unwrap();
     let edit = file_edit(
         "y",
         None,
@@ -1408,7 +1421,7 @@ fn group_checks_overlapping_tree_limits_in_path_order() {
         rejected.get_ref().unwrap().downcast_ref::<ProjectError>(),
         Some(&ProjectError::TooManyChunks)
     );
-    assert!(Arc::ptr_eq(&workspace.tree(), &before));
+    assert!(Arc::ptr_eq(&workspace.tree().unwrap(), &before));
     assert_eq!(journal.saves.load(Ordering::SeqCst), 1);
 }
 
@@ -1437,7 +1450,7 @@ fn group_that_restores_the_base_clears_once_and_can_retry_after_refusal() {
     save(&workspace, "main", b"original");
     assert_eq!(workspace.sync().unwrap(), 1);
     save(&workspace, "main", b"pending");
-    let before = workspace.tree();
+    let before = workspace.tree().unwrap();
     let pending = journal.load().unwrap().unwrap();
     let saves = journal.saves.load(Ordering::SeqCst);
     let clears = journal.clears.load(Ordering::SeqCst);
@@ -1451,7 +1464,7 @@ fn group_that_restores_the_base_clears_once_and_can_retry_after_refusal() {
         workspace.stage_group(&edits).unwrap_err().kind(),
         ErrorKind::Other
     );
-    assert!(Arc::ptr_eq(&workspace.tree(), &before));
+    assert!(Arc::ptr_eq(&workspace.tree().unwrap(), &before));
     assert_eq!(journal.load().unwrap().unwrap(), pending);
 
     journal.unavailable.store(false, Ordering::SeqCst);

@@ -207,6 +207,7 @@ impl FileJournal {
         let record = current.record()?;
         self.verify(record.as_deref())?;
         if let Some(record) = record.as_mut()
+            && record.pending.sparse_base.is_some() == pending.sparse_base.is_some()
             && let Some(log) = record.log.filter(|log| log.can_append())
         {
             match encode_delta(&self.identity, &record.pending, pending) {

@@ -424,3 +424,312 @@ fn spec_page_002_duplicate() {
     let bytes = rewrite_root(&bytes[..root_start], &root);
     assert!(decode_revision(&bytes, bytes.len() as u64, 1).is_err());
 }
+
+#[test]
+fn spec_lazy_001_splice() {
+    let mut input = fixture(2500);
+    let path = "file-01222";
+    let content = local_blob(vec![42]);
+    input.tree.insert(path.into(), file(content.clone(), false));
+    let (first, mut expected, old) = encode_revision(&input, None).unwrap();
+    let old = old.unwrap();
+    let mut base = Tree::from([(path.into(), expected.tree[path].clone())]);
+    let mut next = Snapshot {
+        revision: 2,
+        author: "writer".into(),
+        tree: Tree::from([(path.into(), file(content, false))]),
+    };
+    let mut loaded = Vec::new();
+    let (second, root) = splice_revision(&old, &base, &next, |page| {
+        loaded.push(page.clone());
+        old.decode_page(page, page_bytes(&first, page))
+    })
+    .unwrap();
+    assert_eq!(loaded.len(), 1);
+    for page in old.pages().iter().filter(|page| **page != loaded[0]) {
+        assert!(root.pages().contains(page));
+    }
+
+    let actual = assemble(&root, &[(&first, &old), (&second, &root)]);
+    expected.revision = 2;
+    expected.author = "writer".into();
+    assert_eq!(actual, expected);
+    let Entry::File {
+        blob: Blob::Stored(span),
+        ..
+    } = &actual.tree[path]
+    else {
+        panic!("expected stored file");
+    };
+    assert_eq!(span.revision, 2);
+    assert_eq!(root.fingerprint(), parse_root(&second, 2).fingerprint());
+
+    base.insert("file-00000".into(), Entry::Directory);
+    next.tree.insert("file-00000".into(), Entry::Directory);
+    let (again, fingerprint) = splice_revision(&old, &base, &next, |page| {
+        assert_eq!(page, &loaded[0]);
+        old.decode_page(page, page_bytes(&first, page))
+    })
+    .unwrap();
+    assert_eq!(second, again);
+    assert_eq!(root.fingerprint(), fingerprint.fingerprint());
+
+    base.insert(path.into(), Entry::Directory);
+    assert_eq!(
+        splice_revision(&old, &base, &next, |page| old
+            .decode_page(page, page_bytes(&first, page)))
+        .unwrap_err()
+        .kind(),
+        io::ErrorKind::InvalidInput,
+    );
+}
+
+#[test]
+fn spec_lazy_001_split() {
+    let fixture = fixture(MAX_PAGE_ENTRIES);
+    let wire: WireTree = fixture
+        .tree
+        .keys()
+        .map(|path| (path.clone(), WireEntry::Directory))
+        .collect();
+    let bytes = serde_json::to_vec(&wire).unwrap();
+    let first = &wire.first().unwrap().0;
+    let last = &wire.last().unwrap().0;
+    let old = one_page(&bytes, first, last, wire.len());
+    let next = Snapshot {
+        revision: 2,
+        author: "writer".into(),
+        tree: Tree::from([
+            ("before".into(), Entry::Directory),
+            (format!("{first}-between"), Entry::Directory),
+            ("z-after".into(), Entry::Directory),
+        ]),
+    };
+    let (second, root) = splice_revision(&old, &Tree::new(), &next, |page| {
+        old.decode_page(page, &bytes)
+    })
+    .unwrap();
+    assert!(root.pages().len() > 1);
+    assert_eq!(root.len(), MAX_PAGE_ENTRIES + 3);
+    let actual = assemble(&root, &[(&second, &root)]);
+    assert_eq!(
+        actual.tree,
+        fixture.tree.into_iter().chain(next.tree).collect()
+    );
+    assert_eq!(root.pages().first().unwrap().first(), "before");
+    assert_eq!(root.pages().last().unwrap().last(), "z-after");
+
+    let [left, right, ..] = root.pages() else {
+        panic!("expected adjacent pages");
+    };
+    let gap = format!("{}-gap", left.last());
+    assert!(left.last() < gap.as_str() && gap.as_str() < right.first());
+    let next = Snapshot {
+        revision: 3,
+        author: "writer".into(),
+        tree: Tree::from([(gap.clone(), Entry::Directory)]),
+    };
+    let (third, changed) = splice_revision(&root, &Tree::new(), &next, |page| {
+        assert_eq!(page, left);
+        root.decode_page(page, page_bytes(&second, page))
+    })
+    .unwrap();
+    assert!(changed.pages().contains(right));
+    let changed = assemble(&changed, &[(&second, &root), (&third, &changed)]);
+    assert_eq!(
+        changed.tree,
+        actual.tree.into_iter().chain(next.tree).collect()
+    );
+}
+
+#[test]
+fn spec_lazy_001_bounds() {
+    let mut wire = WireRoot {
+        revision: 1,
+        author: "writer".into(),
+        payload_size: 0,
+        entries: MAX_PAGED_ENTRIES,
+        chunks: 0,
+        metadata_bytes: 0,
+        pages: Vec::new(),
+    };
+    for start in (0..MAX_PAGED_ENTRIES).step_by(MAX_PAGE_ENTRIES) {
+        let end = (start + MAX_PAGE_ENTRIES).min(MAX_PAGED_ENTRIES);
+        let size = (160 * (end - start)) as u64;
+        wire.pages.push(PageDescriptor {
+            first: format!("f{start:07}"),
+            last: format!("f{:07}", end - 1),
+            entries: end - start,
+            chunks: 0,
+            revision: 1,
+            offset: wire.metadata_bytes,
+            size,
+            digest: [0; 32],
+        });
+        wire.metadata_bytes += size;
+    }
+    let tail = rewrite_root(&[], &wire);
+    let object_size = wire.metadata_bytes + tail.len() as u64;
+    let RevisionIndex::Paged(root) = decode_revision(&tail, object_size, 1).unwrap() else {
+        panic!("expected a paged root")
+    };
+    assert_eq!(root.len(), MAX_PAGED_ENTRIES);
+    assert!(root.check_materializable().is_err());
+    assert!(root.assemble(std::iter::empty()).is_err());
+    for (entries, chunks, metadata_bytes) in [
+        (MAX_PAGED_ENTRIES + 1, 0, wire.metadata_bytes),
+        (MAX_PAGED_ENTRIES - 1, 0, wire.metadata_bytes),
+        (MAX_PAGED_ENTRIES, MAX_PAGED_CHUNKS + 1, wire.metadata_bytes),
+        (MAX_PAGED_ENTRIES, 1, wire.metadata_bytes),
+        (MAX_PAGED_ENTRIES, 0, MAX_METADATA_BYTES as u64 + 1),
+        (MAX_PAGED_ENTRIES, 0, wire.metadata_bytes - 1),
+    ] {
+        wire.entries = entries;
+        wire.chunks = chunks;
+        let root_start = wire.metadata_bytes;
+        wire.metadata_bytes = metadata_bytes;
+        let invalid = rewrite_root(&[], &wire);
+        assert!(decode_revision(&invalid, root_start + invalid.len() as u64, 1).is_err());
+        wire.metadata_bytes = root_start;
+    }
+
+    let (first, snapshot, initial) = encode_revision(&fixture(6000), None).unwrap();
+    let initial = initial.unwrap();
+    let paths: Vec<_> = initial
+        .pages()
+        .iter()
+        .take(MAX_HISTORICAL_SOURCES + 3)
+        .map(|page| page.first.clone())
+        .collect();
+    assert_eq!(paths.len(), MAX_HISTORICAL_SOURCES + 3);
+    let mut archive = vec![(first, initial)];
+    let mut expected = snapshot.tree;
+    let mut relocated = 0;
+    for path in paths {
+        let (_, previous) = archive.last().unwrap();
+        let new_entry = file(local_blob(vec![42]), false);
+        let base = Tree::from([(path.clone(), Entry::Directory)]);
+        let next = Snapshot {
+            revision: previous.revision() + 1,
+            author: "writer".into(),
+            tree: Tree::from([(path.clone(), new_entry.clone())]),
+        };
+        let mut loads = 0;
+        let (bytes, root) = splice_revision(previous, &base, &next, |page| {
+            loads += 1;
+            let (bytes, origin) = &archive[page.revision() as usize - 1];
+            origin.decode_page(page, page_bytes(bytes, page))
+        })
+        .unwrap();
+        relocated += usize::from(loads > 1);
+        assert_eq!(root.len(), expected.len());
+        archive.push((bytes, root));
+        expected.insert(path, new_entry);
+    }
+    assert!(relocated >= 2);
+    let sources: Vec<_> = archive
+        .iter()
+        .map(|(bytes, root)| (bytes.as_slice(), root))
+        .collect();
+    assert_eq!(
+        assemble(&archive.last().unwrap().1, &sources).tree,
+        expected
+    );
+}
+
+#[test]
+fn spec_lazy_001_deletion() {
+    let bytes = br#"[["dir","directory"],["dir/child","directory"]]"#;
+    let old = one_page(bytes, "dir", "dir/child", 2);
+    let next = Snapshot {
+        revision: 2,
+        author: "writer".into(),
+        tree: Tree::new(),
+    };
+    let load = |page: &PageDescriptor| old.decode_page(page, bytes);
+    let wrong_parent = Tree::from([("phantom".into(), Entry::Directory)]);
+    let with_orphan = Snapshot {
+        revision: 2,
+        author: "writer".into(),
+        tree: Tree::from([
+            ("phantom".into(), Entry::Directory),
+            ("phantom/child".into(), Entry::Directory),
+        ]),
+    };
+    assert_eq!(
+        splice_revision(&old, &wrong_parent, &with_orphan, load)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidInput
+    );
+    let mut base = Tree::from([("dir".into(), Entry::Directory)]);
+    assert_eq!(
+        splice_revision(&old, &base, &next, load)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidInput
+    );
+    base.insert("dir/child".into(), Entry::Directory);
+    let (second, empty) = splice_revision(&old, &base, &next, load).unwrap();
+    assert!(empty.is_empty());
+    assert!(empty.pages().is_empty());
+    assert_eq!(parse_root(&second, 2).fingerprint(), empty.fingerprint());
+    assert_eq!(assemble(&empty, &[]), next);
+
+    let next = Snapshot {
+        revision: 3,
+        author: "writer".into(),
+        tree: Tree::from([("recreated".into(), Entry::Directory)]),
+    };
+    let (third, root) =
+        splice_revision(&empty, &Tree::new(), &next, |_| panic!("empty base")).unwrap();
+    assert_eq!(assemble(&root, &[(&third, &root)]), next);
+}
+
+#[test]
+fn consolidating_comparable_large_sources_leaves_room_for_the_next_save() {
+    let revision = MAX_HISTORICAL_SOURCES as u64 + 2;
+    for (smallest, others, expected) in [
+        (MAX_PAGE_BYTES + 2, MAX_PAGE_BYTES + 2, &[1, 2][..]),
+        (MAX_PAGE_BYTES, MAX_PAGE_BYTES, &[1][..]),
+        (MAX_PAGE_BYTES + 2, 3 * (MAX_PAGE_BYTES + 2), &[1][..]),
+    ] {
+        let mut pages = Vec::new();
+        for source in 1..revision {
+            let bytes = if source == 1 { smallest } else { others };
+            for offset in (0..bytes).step_by(MAX_PAGE_BYTES) {
+                let path = format!("f{source:02}-{offset:08}");
+                pages.push(PageDescriptor {
+                    first: path.clone(),
+                    last: path,
+                    entries: 1,
+                    chunks: 0,
+                    revision: source,
+                    offset: offset as u64,
+                    size: (bytes - offset).min(MAX_PAGE_BYTES) as u64,
+                    digest: [0; 32],
+                });
+            }
+        }
+
+        let mut data = vec![42];
+        let mut copied = BTreeSet::new();
+        consolidate_sources(&mut pages, revision, &mut data, 1, |page, data| {
+            copied.insert(page.revision());
+            data.resize(data.len() + page.size as usize, 17);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(copied.into_iter().collect::<Vec<_>>(), expected);
+        assert_eq!(data.len(), 1 + smallest + (expected.len() - 1) * others);
+
+        let origins: BTreeSet<_> = pages.iter().map(PageDescriptor::revision).collect();
+        assert_eq!(origins.len(), revision as usize - expected.len());
+        if expected.len() == 2 {
+            consolidate_sources(&mut pages, revision + 1, &mut vec![43], 1, |_, _| {
+                panic!("the next small save has room for its own source")
+            })
+            .unwrap();
+        }
+    }
+}

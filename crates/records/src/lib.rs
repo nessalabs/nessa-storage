@@ -14,7 +14,8 @@ mod pages;
 pub use delta::{decode_delta, encode_delta};
 pub use pages::{
     DecodedPage, MAX_PAGE_BYTES, MAX_RECORD_BYTES, MAX_ROOT_BYTES, PageDescriptor, PageRoot,
-    RevisionIndex, decode_revision, encode_revision, index_size, is_paged,
+    PageSource, RevisionIndex, decode_revision, encode_revision, index_size, is_paged,
+    splice_revision,
 };
 
 pub const MAX_INDEX_BYTES: usize = MAX_ENTRIES * MAX_ENTRY_JSON_BYTES
@@ -42,7 +43,9 @@ const MAX_ENTRY_JSON_BYTES: usize = MAX_PATH_BYTES * JSON_ESCAPE_BYTES
 const SNAPSHOT_JSON_BYTES: usize =
     br#"{"revision":,"author":"","entries":[]}"#.len() + U64_JSON_BYTES + MAX_AUTHOR_BYTES;
 const JOURNAL_JSON_BYTES: usize = br#"{"identity":"","base":,"local":[],"attempt":}"#.len()
-    + MAX_IDENTITY_BYTES * JSON_ESCAPE_BYTES;
+    + MAX_IDENTITY_BYTES * JSON_ESCAPE_BYTES
+    + br#","sparse_base":"""#.len()
+    + DIGEST_JSON_BYTES;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -91,6 +94,33 @@ struct WirePending {
     #[serde(deserialize_with = "read_entries")]
     local: WireTree,
     attempt: Option<WireSnapshot>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "read_sparse_tag"
+    )]
+    sparse_base: Option<WireRootFingerprint>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct WireRootFingerprint(#[serde(with = "hex_digest")] [u8; 32]);
+
+fn read_sparse_tag<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
+
+fn check_sparse_base(revision: u64, sparse: bool, kind: io::ErrorKind) -> io::Result<()> {
+    if sparse && revision == 0 {
+        return Err(io::Error::new(
+            kind,
+            "sparse journal requires a published base",
+        ));
+    }
+    Ok(())
 }
 
 pub fn encode(snapshot: &Snapshot) -> io::Result<(Vec<u8>, Snapshot)> {
@@ -102,11 +132,8 @@ pub fn encode(snapshot: &Snapshot) -> io::Result<(Vec<u8>, Snapshot)> {
 
 fn pack_revision(snapshot: &Snapshot) -> io::Result<(Pack, WireSnapshot)> {
     let mut pack = Pack::new(MAX_PENDING_BYTES);
-    let index = encode_snapshot(snapshot, false, |blob| match blob {
-        Blob::Local { data, digest } => pack.push(data, *digest, snapshot.revision),
-        Blob::Stored(span) if span.revision < snapshot.revision => Ok(*span),
-        Blob::Stored(_) => Err(invalid_input("stored span must precede its new revision")),
-        Blob::Chunks { .. } => Err(invalid_input("unexpected nested chunks")),
+    let index = encode_snapshot(snapshot, false, |blob| {
+        pack.revision_span(blob, snapshot.revision)
     })?;
     Ok((pack, index))
 }
@@ -155,6 +182,11 @@ pub fn encode_pending(identity: &str, pending: &Pending) -> io::Result<Vec<u8>> 
     if identity.len() > MAX_IDENTITY_BYTES {
         return Err(invalid_input("project identity exceeds size limit"));
     }
+    check_sparse_base(
+        pending.base.revision,
+        pending.sparse_base.is_some(),
+        io::ErrorKind::InvalidInput,
+    )?;
     let mut pack = Pack::new(MAX_JOURNAL_PAYLOAD);
     let base = encode_snapshot(&pending.base, true, |blob| {
         pack.journal_span(blob, pending.base.revision)
@@ -177,6 +209,7 @@ pub fn encode_pending(identity: &str, pending: &Pending) -> io::Result<Vec<u8>> 
         base,
         local,
         attempt,
+        sparse_base: pending.sparse_base.map(WireRootFingerprint),
     };
     append_index(&mut pack.data, &index, MAX_JOURNAL_INDEX)?;
     Ok(pack.data)
@@ -197,6 +230,11 @@ pub fn decode_pending(identity: &str, bytes: &[u8]) -> io::Result<Pending> {
     if index.identity != identity || identity.len() > MAX_IDENTITY_BYTES {
         return Err(invalid_data("journal belongs to another project"));
     }
+    check_sparse_base(
+        index.base.revision,
+        index.sparse_base.is_some(),
+        io::ErrorKind::InvalidData,
+    )?;
     let mut reader = LocalData {
         data,
         consumed: 0,
@@ -220,11 +258,62 @@ pub fn decode_pending(identity: &str, bytes: &[u8]) -> io::Result<Pending> {
         base,
         local,
         attempt,
+        sparse_base: index.sparse_base.map(|fingerprint| fingerprint.0),
     })
 }
 
 fn latest_pending_revision(base: &WireSnapshot, attempt: Option<&WireSnapshot>) -> u64 {
     attempt.map_or(base.revision, |attempt| attempt.revision.max(base.revision))
+}
+
+fn same_entry(left: &Entry, right: &Entry) -> bool {
+    match (left, right) {
+        (Entry::Directory, Entry::Directory) => true,
+        (
+            Entry::File {
+                blob: left,
+                executable: left_mode,
+            },
+            Entry::File {
+                blob: right,
+                executable: right_mode,
+            },
+        ) => left_mode == right_mode && same_blob(left, right),
+        _ => false,
+    }
+}
+
+fn same_blob(left: &Blob, right: &Blob) -> bool {
+    match (left, right) {
+        (Blob::Stored(left), Blob::Stored(right)) => left == right,
+        (
+            Blob::Local {
+                data: left,
+                digest: left_digest,
+            },
+            Blob::Local {
+                data: right,
+                digest: right_digest,
+            },
+        ) => left_digest == right_digest && (Arc::ptr_eq(left, right) || *left == *right),
+        (
+            Blob::Chunks {
+                parts: left_parts, ..
+            },
+            Blob::Chunks {
+                parts: right_parts, ..
+            },
+        ) => {
+            left.digest() == right.digest()
+                && (Arc::ptr_eq(left_parts, right_parts)
+                    || (left_parts.len() == right_parts.len()
+                        && left_parts
+                            .iter()
+                            .zip(right_parts.iter())
+                            .all(|(left, right)| same_blob(left, right))))
+        }
+        _ => false,
+    }
 }
 
 fn encode_snapshot(
@@ -417,6 +506,13 @@ impl Pack {
         })
     }
 
+    fn revision_span(&mut self, blob: &Blob, revision: u64) -> io::Result<Span> {
+        match blob {
+            Blob::Local { data, digest } => self.push(data, *digest, revision),
+            _ => preceding_span(blob, revision),
+        }
+    }
+
     fn journal_span(&mut self, blob: &Blob, latest: u64) -> io::Result<Span> {
         match blob {
             Blob::Local { data, digest } => self.push(data, *digest, 0),
@@ -424,6 +520,13 @@ impl Pack {
             Blob::Stored(_) => Err(invalid_input("journal span references a future revision")),
             Blob::Chunks { .. } => Err(invalid_input("unexpected nested chunks")),
         }
+    }
+}
+
+fn preceding_span(blob: &Blob, revision: u64) -> io::Result<Span> {
+    match blob {
+        Blob::Stored(span) if span.revision < revision => Ok(*span),
+        _ => Err(invalid_input("stored span must precede its new revision")),
     }
 }
 

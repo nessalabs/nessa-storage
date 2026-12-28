@@ -54,6 +54,7 @@ fn pending() -> Pending {
         base: Snapshot::empty(),
         local: [("file.txt".to_owned(), entry())].into(),
         attempt: None,
+        sparse_base: None,
     }
 }
 
@@ -120,7 +121,7 @@ fn spec_group_003_restart() -> io::Result<()> {
     let recovered = open_workspace(FileJournal::open(&path, PROJECT)?)?;
     assert!(recovered.dirty());
     assert_eq!(recovered.revision(), 0);
-    let tree = recovered.tree();
+    let tree = recovered.tree()?;
     assert_eq!(tree.len(), files.len());
     for (path, expected) in files {
         let Entry::File { blob, .. } = &tree[path] else {
@@ -149,7 +150,7 @@ fn spec_group_003_interrupted() -> io::Result<()> {
         .chain(second)
         .flat_map(|(_, tree)| tree)
         .collect();
-    assert_eq!(*workspace.tree(), acknowledged);
+    assert_eq!(*workspace.tree()?, acknowledged);
     drop(workspace);
 
     let later = grouped_files([("fifth.txt", b"five"), ("sixth.txt", b"six")]);
@@ -158,13 +159,13 @@ fn spec_group_003_interrupted() -> io::Result<()> {
         workspace.stage_group(&later).unwrap_err().kind(),
         io::ErrorKind::TimedOut
     );
-    assert_eq!(*workspace.tree(), acknowledged);
+    assert_eq!(*workspace.tree()?, acknowledged);
     let complete = fs::read(&path)?;
     assert_eq!(
         workspace.stage_group(&later).unwrap_err().kind(),
         io::ErrorKind::Other
     );
-    assert_eq!(*workspace.tree(), acknowledged);
+    assert_eq!(*workspace.tree()?, acknowledged);
     assert_eq!(fs::read(&path)?, complete);
     assert!(complete.starts_with(&prefix));
     assert!(complete.len() > prefix.len() + HEADER_BYTES);
@@ -185,13 +186,13 @@ fn spec_group_003_interrupted() -> io::Result<()> {
         fs::write(&path, &complete[..end])?;
         let recovered = open_workspace(FileJournal::open(&path, PROJECT)?)?;
         if end == complete.len() {
-            assert_eq!(*recovered.tree(), updated);
+            assert_eq!(*recovered.tree()?, updated);
         } else {
-            assert_eq!(*recovered.tree(), acknowledged, "cut at byte {end}");
+            assert_eq!(*recovered.tree()?, acknowledged, "cut at byte {end}");
             assert_eq!(fs::read(&path)?, prefix);
         }
         assert_group_staged(&recovered, &later)?;
-        assert_eq!(*recovered.tree(), updated);
+        assert_eq!(*recovered.tree()?, updated);
         assert_eq!(fs::read(&path)?, complete);
     }
     Ok(())
@@ -216,8 +217,8 @@ fn spec_project_006_restart() -> io::Result<()> {
     let workspace = Workspace::open(store, journal, AUTHOR.to_owned())?;
     assert!(workspace.dirty());
     assert_eq!(workspace.revision(), 0);
-    assert_eq!(*workspace.tree(), pending().local);
-    let tree = workspace.tree();
+    assert_eq!(*workspace.tree()?, pending().local);
+    let tree = workspace.tree()?;
     let Entry::File { blob, .. } = &tree["file.txt"] else {
         panic!("pending save should recover a file");
     };
@@ -744,5 +745,144 @@ fn spec_chunk_006_refusal() -> io::Result<()> {
     assert_eq!(fs::read(&path)?, torn);
     assert_eq!(FileJournal::open(&path, PROJECT)?.load()?, Some(initial));
     assert_eq!(fs::read(&path)?, prefix);
+    Ok(())
+}
+
+fn sparse_pending() -> Pending {
+    let mut pending = pending();
+    pending.base = Snapshot {
+        revision: 7,
+        author: AUTHOR.to_owned(),
+        tree: Tree::from([("removed".to_owned(), Entry::Directory)]),
+    };
+    pending.sparse_base = Some([1; 32]);
+    pending
+}
+
+#[test]
+fn spec_lazy_005_checkpoint() -> io::Result<()> {
+    let dir = private_dir()?;
+    let path = dir.path().join("work.pending");
+    let mut sparse = sparse_pending();
+    let unframed = encode_pending(PROJECT, &sparse)?;
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)?
+        .write_all(&unframed)?;
+    assert_eq!(
+        FileJournal::open(&path, PROJECT).err().unwrap().kind(),
+        io::ErrorKind::InvalidData
+    );
+    assert_eq!(fs::read(&path)?, unframed);
+    fs::remove_file(&path)?;
+
+    let journal = FileJournal::open(&path, PROJECT)?;
+    sparse.attempt = Some(Snapshot {
+        revision: 8,
+        author: AUTHOR.to_owned(),
+        tree: sparse.local.clone(),
+    });
+    journal.save(&sparse)?;
+    let checkpoint = fs::read(&path)?;
+    drop(journal);
+
+    let journal = FileJournal::open(&path, PROJECT)?;
+    assert_eq!(journal.load()?, Some(sparse.clone()));
+    let mut flat = sparse;
+    flat.sparse_base = None;
+    journal.save(&flat)?;
+    assert!(!fs::read(&path)?.starts_with(&checkpoint));
+    drop(journal);
+
+    let journal = FileJournal::open(&path, PROJECT)?;
+    assert_eq!(journal.load()?, Some(flat));
+    Ok(())
+}
+
+#[test]
+fn spec_lazy_005_interrupted() -> io::Result<()> {
+    let dir = private_dir()?;
+    let path = dir.path().join("work.pending");
+    let journal = FileJournal::open(&path, PROJECT)?;
+    let initial = sparse_pending();
+    journal.save(&initial)?;
+    let checkpoint = fs::read(&path)?;
+
+    let mut accepted = initial;
+    accepted.local.insert("accepted".into(), Entry::Directory);
+    journal.save(&accepted)?;
+    let prefix = fs::read(&path)?;
+    assert!(prefix.starts_with(&checkpoint));
+    assert!(prefix.len() > checkpoint.len());
+
+    let mut rebased = accepted.clone();
+    rebased.base.revision += 1;
+    rebased.base.tree.clear();
+    rebased.sparse_base = Some([2; 32]);
+    rebased.local.insert("new".into(), Entry::Directory);
+    journal.save(&rebased)?;
+    let complete = fs::read(&path)?;
+    assert!(complete.starts_with(&prefix));
+    assert!(complete.len() > prefix.len());
+    drop(journal);
+
+    for end in [
+        prefix.len() + 1,
+        prefix.len() + HEADER_BYTES,
+        complete.len() - 1,
+    ] {
+        fs::write(&path, &complete[..end])?;
+        let journal = FileJournal::open(&path, PROJECT)?;
+        assert_eq!(journal.load()?, Some(accepted.clone()));
+        assert_eq!(fs::read(&path)?, prefix);
+        journal.save(&rebased)?;
+        assert_eq!(fs::read(&path)?, complete);
+    }
+    assert_eq!(FileJournal::open(&path, PROJECT)?.load()?, Some(rebased));
+    Ok(())
+}
+
+#[test]
+fn spec_lazy_005_legacy() -> io::Result<()> {
+    let dir = private_dir()?;
+    let path = dir.path().join("work.pending");
+    let index = br#"{"identity":"s3://projects/first","base":{"revision":1,"author":"alice","entries":[["base","directory"]]},"local":[["base","directory"],["new","directory"]],"attempt":null}"#;
+    let mut legacy = index.to_vec();
+    legacy.extend_from_slice(&(index.len() as u64).to_le_bytes());
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)?
+        .write_all(&legacy)?;
+
+    let journal = FileJournal::open(&path, PROJECT)?;
+    let pending = journal.load()?.expect("legacy record");
+    assert_eq!(pending.sparse_base, None);
+    assert_eq!(pending.base.revision, 1);
+    assert_eq!(
+        pending.base.tree,
+        Tree::from([("base".into(), Entry::Directory)])
+    );
+    assert_eq!(
+        pending.local,
+        Tree::from([
+            ("base".into(), Entry::Directory),
+            ("new".into(), Entry::Directory)
+        ])
+    );
+    assert_eq!(fs::read(&path)?, legacy);
+
+    journal.save(&pending)?;
+    let flat_checkpoint = fs::read(&path)?;
+    assert!(flat_checkpoint.starts_with(MAGIC));
+    let sparse = sparse_pending();
+    journal.save(&sparse)?;
+    assert!(!fs::read(&path)?.starts_with(&flat_checkpoint));
+    drop(journal);
+
+    assert_eq!(FileJournal::open(&path, PROJECT)?.load()?, Some(sparse));
     Ok(())
 }
