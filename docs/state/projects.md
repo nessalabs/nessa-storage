@@ -5,8 +5,9 @@ kind: statechart
 status: implemented
 summary: A coordinator orders live file operations. Independent mounts exchange revisions. Both recover pending changes from private journals.
 parent: storage
-sourceRevision: "caa4b763fcf506c41d1b953719e4676cef9f1e56"
+sourceRevision: "1344017011eadb543de08591655d1c60edd98934"
 sources:
+  - crates/cli/src/project/clock.rs
   - crates/cli/src/project/link.rs
   - crates/cli/src/project/link/codec.rs
   - crates/cli/src/project/link/codec/tests.rs
@@ -22,6 +23,7 @@ sources:
   - crates/mount/src/fuse/coordinated/tests.rs
   - crates/project/src/coordinated.rs
   - crates/project/src/coordinated/directory.rs
+  - crates/project/src/coordinated/cache.rs
   - crates/project/src/coordinated/engine.rs
   - crates/project/src/coordinated/files.rs
   - crates/project/src/coordinated/names.rs
@@ -29,6 +31,7 @@ sources:
   - crates/project/tests/coordinated/directory.rs
   - crates/project/tests/coordinated/durability.rs
   - crates/project/tests/coordinated/fixture.rs
+  - crates/project/tests/coordinated/leases.rs
   - crates/project/tests/coordinated/locks.rs
   - crates/project/tests/coordinated/names.rs
   - crates/project/tests/coordinated/writes.rs
@@ -37,6 +40,7 @@ sources:
   - scripts/coordinated.py
   - scripts/coordinated.sh
   - design/features/storage/coordination.md
+  - design/features/storage/delegation.md
   - crates/cli/src/project.rs
   - crates/cli/src/project/native.rs
   - crates/core/src/project.rs
@@ -85,8 +89,10 @@ One server owns the [journal and private identity](../../crates/journal/src/coor
 ```mermaid card=lifecycle title="Coordinator"
 stateDiagram-v2
     [*] --> Starting
-    Starting --> Refused: recovery or socket bind fails
-    Starting --> Claiming: recovered and socket reserved
+    Starting --> Refused: recovery fails
+    Starting --> Grace: recovered under journal lock
+    Grace --> Refused: clock, wait or socket bind fails
+    Grace --> Claiming: full protection interval elapsed and socket reserved
     Claiming --> Refused: mismatched or unconfirmed claim
     Claiming --> Serving: admitted
     Serving --> Serving: publish pending changes or retain for retry
@@ -97,6 +103,7 @@ stateDiagram-v2
     Stopped --> [*]
     Refused --> [*]
     class Starting start
+    class Grace waiting
     class Claiming working
     class Serving working
     class Refused refused
@@ -108,7 +115,9 @@ A failed claim can have reached storage. Keep the original server state and rest
 
 ```mermaid card=lifecycle title="Client session"
 stateDiagram-v2
-    [*] --> Attached: private connection established
+    [*] --> Greeting: private connection established
+    Greeting --> Disconnected: incompatible protocol or connection failure
+    Greeting --> Attached: both peers confirm protocol
     Attached --> Pending: send one request
     Pending --> Attached: checked result or ordinary refusal
     Pending --> Unknown: lost or malformed reply
@@ -116,6 +125,7 @@ stateDiagram-v2
     Attached --> Disconnected: idle timeout or closed socket
     Unknown --> Disconnected: close without replay
     Disconnected --> [*]: release handles and advisory locks on server teardown
+    class Greeting start
     class Attached waiting
     class Pending working
     class Unknown uncertain
@@ -125,6 +135,56 @@ stateDiagram-v2
 A request already received can finish after a disconnect. Remount and inspect before repeating it. A lock created with exclusive file creation remains until unlinked. A Linux `flock` survives duplicate descriptor closes and ends on unlock, final close or session teardown. An open handle follows a rename. Replacement and unlink detach the previous file while references remain. Detached data lives only in memory.
 
 The [scenarios](../../design/features/storage/coordination.md) cover admission, ordering, identity, locking and failure. The [kernel workflow](../../scripts/coordinated.sh) checks restart while publication is unavailable. See the [two-host measurements and limits](../design.md#measurements-with-two-linux-hosts) for differences from ext4, including POSIX record locks and post-append file positions. This review excludes automatic takeover and native macOS execution.
+
+### Read permission
+
+The [client](../../crates/project/src/coordinated/cache.rs) keeps one range in memory. It checks containment on the same inode and open handle. Only a Linux mount started with `--read-delegations` can reuse the range without contacting the server. The [wire checks](../../crates/cli/src/project/link/tests.rs) cover late replies, a change in length without a change in generation, and loss of the connection.
+
+```mermaid card=lifecycle title="Read permission"
+stateDiagram-v2
+    [*] --> Empty
+    Empty --> Checking: request bytes
+    Cached --> Checking: validate or request another range
+    Checking --> Cached: receive exact bytes through EOF or confirm reuse
+    Checking --> Permitted: confirmed generation and grant within deadline
+    Permitted --> Permitted: contained read before deadline
+    Permitted --> Checking: missed range, expiry or faulty clock
+    Permitted --> Cached: surrender before another operation
+    Cached --> Empty: close the matching handle
+    Permitted --> Empty: close the matching handle
+    Checking --> Fenced: lost or invalid reply
+    Permitted --> Fenced: heartbeat failure
+    Cached --> Fenced: heartbeat failure
+    Fenced --> [*]: discard bytes and remount
+    class Empty start
+    class Checking working
+    class Cached waiting
+    class Permitted done
+    class Fenced uncertain
+```
+
+The client starts its deadline before sending. The server starts a longer protection interval when granting. A heartbeat never extends either deadline. The [clock requirements](../design.md#delegated-reads-on-a-live-checkout) must hold across a pause. A read that already started may overlap a later write.
+
+```mermaid card=lifecycle title="Writer admission"
+stateDiagram-v2
+    [*] --> Inspect
+    Inspect --> Waiting: conflicting or disconnected grant
+    Waiting --> Inspect: wake and check session, journal, live target and time again
+    Waiting --> Failed: wait or clock failure
+    Inspect --> Failed: session, journal or target invalid
+    Inspect --> Apply: no protection remains
+    Apply --> Failed: operation failed
+    Apply --> Accepted: linked edit journaled or detached file updated
+    Accepted --> [*]
+    Failed --> [*]
+    class Inspect working
+    class Waiting waiting
+    class Apply working
+    class Accepted done
+    class Failed refused
+```
+
+While a writer waits, the [coordinator](../../crates/project/src/coordinated/engine.rs) releases the operation lock and suppresses new grants. Validation continues. On a disconnect, it preserves the latest outstanding deadline across disconnected sessions before releasing any handles. Until then even a new inode binding is protected. The [ordering tests](../../crates/project/tests/coordinated/leases.rs) exercise wait and recovery paths from the [delegation plan](../../design/features/storage/delegation.md). The [two-mount test](../../scripts/coordinated.py) verifies bytes through open descriptors and after restart.
 
 ## Independent mounts
 

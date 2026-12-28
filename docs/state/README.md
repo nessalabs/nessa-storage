@@ -5,10 +5,12 @@ kind: system
 status: implemented
 summary: The CLI streams objects, exchanges revisions between independent mounts and orders live operations through a single project coordinator.
 parent: null
-sourceRevision: "caa4b763fcf506c41d1b953719e4676cef9f1e56"
+sourceRevision: "1344017011eadb543de08591655d1c60edd98934"
 sources:
+  - crates/cli/src/project/clock.rs
   - crates/cli/src/project/link.rs
   - crates/cli/src/project/link/server.rs
+  - crates/project/src/coordinated/cache.rs
   - crates/project/src/coordinated/engine.rs
   - crates/mount/src/fuse/coordinated.rs
   - crates/s3/src/project/claim.rs
@@ -47,7 +49,9 @@ flowchart LR
     Reader --> S3[S3 range source]
     CLI -->|Independent mount| Projects[Project workspace]
     CLI -->|Attach| Client[Live mount]
-    Client -->|Private stream| Owner[Coordinator]
+    Client -->|One range per connection| Range[Read cache]
+    Range -->|Validate or request permission| Owner[Coordinator]
+    Client -->|Other operations| Owner
     CLI -->|Serve| Owner
     Owner -->|Ordered calls| Projects
     Projects -->|Durable edits| Journal[Private recovery journal]
@@ -59,7 +63,7 @@ flowchart LR
 
 The [project workspace](projects.md) opens a paged revision from its root and verifies leaves as requested. An open directory retains its snapshot. For independent mounts the workspace journals changes with their base identity, shares a journal sync across overlapping flushes, publishes changed chunks and index pages, and adopts peer revisions. The CLI can also list history and read a specific version without a mount. The macOS launcher runs the single-object command.
 
-Live mounts share a [coordinator](projects.md#live-projects). The server owns the recovery state, orders changes before other mounts observe them and publishes revisions. A disconnected client must remount. The [Linux workflow](../../scripts/coordinated.sh) checks two mounts, claim refusal and recovery. This review covers the two project modes. The reader and launcher lifecycles are unchanged.
+Live mounts share a [coordinator](projects.md#live-projects). The server owns the recovery state, orders changes before other mounts observe them and publishes revisions. The client normally validates a cached range on each read. Linux clients can opt into [short read permissions](projects.md#read-permission). Writers wait for conflicting permissions. A disconnected client must remount. The [Linux workflow](../../scripts/coordinated.sh) checks two mounts, claim refusal and recovery. This review covers the two project modes. The reader and launcher lifecycles are unchanged.
 
 ## Mount one source
 
