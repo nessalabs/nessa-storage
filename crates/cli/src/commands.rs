@@ -10,7 +10,7 @@ use nessa_storage_core::{DomainError, ObjectLocation};
 use nessa_storage_reader::{RangeSource, Reader};
 use serde_json::{Value, json};
 
-use super::{CacheSettings, Command, MAX_PROBE_BYTES, Offsets};
+use super::{CacheSettings, MAX_PROBE_BYTES, ObjectCommand, Offsets};
 
 pub(super) struct OpenedSource {
     pub size: u64,
@@ -37,20 +37,24 @@ pub(super) struct CommandRunner<'a> {
     pub stderr: &'a mut dyn Write,
 }
 
-impl CommandRunner<'_> {
-    pub(super) fn run(&mut self, command: Command) -> ExitCode {
-        match self.execute(command) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => {
-                let _ = writeln!(self.stderr, "nessa-storage: {error}");
-                ExitCode::FAILURE
-            }
+pub(super) fn exit(result: io::Result<()>, stderr: &mut dyn Write) -> ExitCode {
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            let _ = writeln!(stderr, "nessa-storage: {error}");
+            ExitCode::FAILURE
         }
     }
+}
 
-    fn execute(&mut self, command: Command) -> io::Result<()> {
+impl CommandRunner<'_> {
+    pub(super) fn run(&mut self, command: ObjectCommand) -> ExitCode {
+        exit(self.execute(command), self.stderr)
+    }
+
+    fn execute(&mut self, command: ObjectCommand) -> io::Result<()> {
         match command {
-            Command::Mount {
+            ObjectCommand::Mount {
                 object,
                 mountpoint,
                 cache,
@@ -60,7 +64,7 @@ impl CommandRunner<'_> {
                 let reader = self.open_reader(&object, &cache)?;
                 self.mount.mount(Arc::new(reader), filename, &mountpoint)
             }
-            Command::Read {
+            ObjectCommand::Read {
                 object,
                 offset,
                 length,
@@ -76,7 +80,7 @@ impl CommandRunner<'_> {
                 }
                 Ok(())
             }
-            Command::Probe {
+            ObjectCommand::Probe {
                 object,
                 offsets: Offsets(offsets),
                 length,
@@ -126,7 +130,7 @@ impl CommandRunner<'_> {
     }
 }
 
-fn invalid_location(error: DomainError) -> io::Error {
+pub(super) fn invalid_location(error: DomainError) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, error)
 }
 
@@ -142,7 +146,7 @@ fn cache_stats(reader: &Reader) -> Value {
     })
 }
 
-fn write_json(mut writer: &mut dyn Write, value: &Value) -> io::Result<()> {
+pub(super) fn write_json(mut writer: &mut dyn Write, value: &Value) -> io::Result<()> {
     serde_json::to_writer(&mut writer, value)?;
     writer.write_all(b"\n")?;
     writer.flush()

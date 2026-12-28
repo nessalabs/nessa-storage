@@ -1,4 +1,4 @@
-# Reading a remote file
+# Streaming objects and sharing projects
 
 The first question is whether an unmodified application can seek in a remote source without staging the whole file. The Linux test compares decoded frames as well as byte ranges. This isolates the read path before introducing directory trees, mutation or conflict resolution.
 
@@ -49,13 +49,50 @@ For isolated seeks, smaller blocks saved bandwidth without reducing the number o
 
 - **Sequential playback followed by scrubbing.** Grow a small read-ahead window only after contiguous reads, cancel it on a distant seek and retain a short rewind window. See [Mountpoint](https://github.com/awslabs/mountpoint-s3/blob/main/mountpoint-s3-fs/src/prefetch.rs), [LayerFS](https://github.com/Ephemeral-AI-Lab/layerfs/blob/55f2f59f06e53a1b86b1828aaf352ad904d6f15e/engine/crates/layerfs-vfs/src/base/ahead.rs#L30-L82) and [AMP, FAST ’07](https://www.usenix.org/legacy/events/fast07/tech/gill.html). Compare time to first frame, p95 seek-to-frame time, dropped frames, wasted bytes and GET count for both long-GOP and intra-frame sources. [Sync samples](https://developer.apple.com/documentation/quicktime-file-format/sync_sample_atom) determine where decoding can start.
 - **A one-off scan competing with repeated reads.** Compare LRU with probation for first-time blocks from [S3-FIFO, SOSP ’23](https://doi.org/10.1145/3600006.3613147). Hold the memory budget fixed and track repeat misses, peak memory and latency under contention.
-- **A project with thousands of small files.** Put size and identity in directory entries, then test indexed packs of related files. See [EdenFS](https://github.com/meta/sapling/blob/main/eden/fs/docs/Data_Model.md), [Slacker, FAST ’16](https://www.usenix.org/conference/fast16/technical-sessions/presentation/harter) and [eStargz](https://github.com/containerd/stargz-snapshotter/blob/main/docs/estargz.md). Compare cold and warm `git status`, search and incremental builds with local disk. Track metadata requests and unused bytes per pack.
+- **A project with thousands of small files.** Put size and identity in directory entries, then compare project revision packs with a native tree. See [EdenFS](https://github.com/meta/sapling/blob/main/eden/fs/docs/Data_Model.md), [Slacker, FAST ’16](https://www.usenix.org/conference/fast16/technical-sessions/presentation/harter) and [eStargz](https://github.com/containerd/stargz-snapshotter/blob/main/docs/estargz.md). Compare cold and warm `git status`, search and incremental builds with local disk. Track metadata requests and unused bytes per pack.
 
 Run with realistic round-trip delay and bandwidth limits. Report cold and warm runs separately. Loopback tests establish correctness and transfer volume only.
 
 ## Shared workspaces
 
-A future writable mount could start at an immutable directory snapshot, keep each writer’s changes in a recoverable overlay and upload only changed blocks. Publish all referenced data before conditionally updating the shared head. If a concurrent writer wins, preserve both versions. If the reply is lost, reconcile the commit attempt before retrying. [Skywake’s ref updates](https://github.com/skywakehq/skywake/blob/f0725d0d9483eb1a5579deb3702b48f395e46908/crates/core/src/store/refs/bucket.rs#L41-L139) and [LayerFS’s commit flow](https://github.com/Ephemeral-AI-Lab/layerfs/blob/55f2f59f06e53a1b86b1828aaf352ad904d6f15e/docs/architecture/flows/commit.md#L45-L65) outline these concerns. The current mount has no write path.
+The [writable CLI](../README.md#share-a-project) uses an S3 prefix as a numbered sequence of immutable revisions. Only clients that follow this protocol should write to the prefix. An agent name is an attribution label. The bucket controls access. Use a dedicated prefix, trusted writers and conditional-write enforcement. The file digest checks byte integrity. Someone able to replace records can also replace their digests.
+
+### Publication and peer visibility
+
+1. A new mount lists one key. Each revision name is the 20-digit, zero-padded difference between the maximum unsigned 64-bit value and the revision number, so the newest sorts first. An empty prefix starts at zero.
+2. The mount keeps edits on the open handle until flush. A newly opened file reserves its name in memory. Flush, another durable mutation or publication capture checkpoints that reservation to the private journal. An immediate create, write and close can persist together. Even an empty close must succeed before relying on local recovery. Creation of names, moves and deletions are separate namespace operations. Polling can expose an empty new file before its first write closes. Use a temporary file and rename for atomic replacement.
+3. A worker or file fsync persists the attempted snapshot, then issues a [conditional PUT](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html) for the next number. This object contains changed files, a full ordered index and an index length. Unchanged files point at byte ranges in older versions. There is no separate head update. Keep the full revision history.
+4. A clean reader probes the next revision once per tick. A second consecutive hit triggers a check for a newer head. The default 100 ms interval can approach ten requests per second per idle mount. Include polling cost in deployment estimates. Open handles keep their versions. Reopen files to see changes. File timestamps track changes observed by this mount while it holds the inode. They are not shared commit times.
+5. Each index read starts with the last 64 KiB. Larger indexes require another range. Payloads from the suffix can satisfy small reads immediately. On a miss, files of up to 16 KiB share a rolling window of up to 256 KiB within one revision. Larger files use an exact file range. Check the digest of each requested file before admitting it to the verified cache. Cached payloads including the window are capped at 32 MiB per store. Indexes, open files, pending edits and in-flight transfers have separate memory costs.
+
+### Conflicts and recovery
+
+A writer can lose a conditional PUT or the reply to one. Compare the attempted revision with the stored object before retrying. If another writer won, merge based on the original tree. Independent changes combine. Identical edits converge. For different edits to one file, preserve the published version at the original name and create a conflict sibling, adding a number if needed. If a peer deletes a parent while a file is open, a single-file save can recover to a conflict file at the root. After four collisions a sync reports contention and keeps pending work for a later retry.
+
+A temporary file has no intrinsic connection to the document an editor read. Renaming it over an already visible peer change replaces that change. Inspect earlier versions with `project log` and `project cat`. The tree identifies a file by path, content and executable flag. Recreating identical content at the same path can be indistinguishable from leaving it there. The prototype does not provide shared locks, full POSIX metadata, symbolic links, remote filesystem notifications or automatic text merging.
+
+Local saves rewrite the pending journal, including the common base and any unresolved attempt. Disk, memory and processing costs therefore grow with tree size and pending data. Use persistent private storage. An accepted local flush survives a mount process restart with that journal. A successful file fsync waits for remote publication. If flush fails, save the draft separately before closing the application. Multi-path directory conflicts can block automatic publication. Preserve the journal and recover edits from the local view. Uncached remote data still needs the network. Losing the journal before publication can lose unsynced edits.
+
+[Skywake’s ref updates](https://github.com/skywakehq/skywake/blob/f0725d0d9483eb1a5579deb3702b48f395e46908/crates/core/src/store/refs/bucket.rs#L41-L139) and [LayerFS’s commit flow](https://github.com/Ephemeral-AI-Lab/layerfs/blob/55f2f59f06e53a1b86b1828aaf352ad904d6f15e/docs/architecture/flows/commit.md#L45-L65) informed the publication design. See the [project plan](../design/features/storage/projects.md) for checked failure orderings.
+
+### Two-machine experiment
+
+Two independent Linux VMs ran the same release binary, separate FUSE mounts and separate journals. A private HTTPS forwarding service connected machine A to a disposable Floci container on B. The mounts polled every 50 ms plus request time. The measurements include Linux FUSE. They exclude the initial mount. These are synthetic emulator results. Real S3, other regions, other devices and large projects can behave differently.
+
+For each of 64 turns, A wrote a new 4 KiB value and closed it. B reopened the path until every byte matched, then wrote the same bytes to a second path. A timed from close until it read the exact echo, using one monotonic clock. Each reader retried after 2 ms. The echo includes two publications, two observations and B's save. It gives an upper bound on one-way visibility for each turn. The read tests sampled 500 warm operations per machine. Percentiles use nearest rank.
+
+| Operation | A p50 / p95 | B p50 / p95 |
+| --- | ---: | ---: |
+| 4 KiB hot pread | 0.0066 / 0.0073 ms | 0.0227 / 0.0328 ms |
+| Open, read 4 KiB, close | 0.062 / 0.071 ms | 0.178 / 0.274 ms |
+| Open, write 4 KiB, close | 1.35 / 2.53 ms | 3.56 / 4.48 ms |
+| Close to verified echo on A | 231.8 / 252.4 ms | — |
+
+Creating 256 files of 4 KiB each on an empty project on A took 377 ms plus 138 ms for a final fsync. The previous implementation wrote the journal twice per new file and took 1,075 ms plus 149 ms for fsync in a separate trial. Native files took 5 ms plus 0.5 ms to fsync the last file. The native loop does not journal every close. Directory changes and repeated journal replacement still cost more than native writes.
+
+A separate scan opened and hashed 256 consecutive 4 KiB files (1 MiB total) on A after remount. With individual file requests the cold scan took 22,038 ms. With bounded adjacent reads the same snapshot took 957–1,061 ms cold and 15–27 ms warm over three trials. The digest matched the native directory. Each optimized run used twelve successful range responses including mount, transferring 1,423,001 body bytes. Grouping helps when nearby files are needed. An isolated read can fetch extra data.
+
+The first two-machine run, before removing redundant polling requests and an extra journal write on truncate, measured 524 ms p95 for 32 echo turns. Performance varies with disk sync latency, network delay and concurrent work. Run [the local kernel test](../scripts/project-smoke.sh) with `just test projects` to verify the behavior and measure direct peer visibility on one Linux host. The local test does not simulate the network path above.
 
 ## Dependency review
 

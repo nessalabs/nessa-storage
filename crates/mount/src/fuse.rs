@@ -13,6 +13,9 @@ use nessa_storage_core::{MAX_FILENAME_BYTES, validate_filename};
 use nessa_storage_reader::Reader;
 
 mod native;
+mod project;
+
+pub(super) use project::mount_project;
 
 const FILE: INodeNo = INodeNo(2);
 const TTL: Duration = Duration::from_secs(60);
@@ -75,6 +78,10 @@ fn config() -> Config {
         config.n_threads = Some(4);
     }
     config
+}
+
+pub(super) fn prepare_mountpoint(path: &Path) -> io::Result<PathBuf> {
+    empty_directory(&mut native::Native, path)
 }
 
 fn empty_directory(host: &mut impl MountHost, path: &Path) -> io::Result<PathBuf> {

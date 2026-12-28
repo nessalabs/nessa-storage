@@ -1,0 +1,686 @@
+use std::collections::{BTreeMap, HashMap};
+use std::io;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, SystemTime};
+
+use fuser::{FileAttr, FileHandle, FileType, INodeNo, OpenFlags};
+use nessa_storage_project::{Blob, Entry, MAX_FILE_BYTES, Tree, Workspace, local_blob};
+
+use super::{Project, check_directory, descendants, entry, kind, os, parent_of, under};
+
+type Handle = Arc<Mutex<File>>;
+pub(super) type DirEntries = Arc<[(INodeNo, FileType, String)]>;
+
+pub(super) struct State {
+    paths: BTreeMap<String, INodeNo>,
+    nodes: HashMap<INodeNo, Node>,
+    pub(super) files: HashMap<FileHandle, Handle>,
+    dirs: HashMap<FileHandle, (INodeNo, DirEntries)>,
+    next_ino: u64,
+    next_handle: u64,
+}
+
+struct Node {
+    name: Option<String>,
+    kind: FileType,
+    lookups: u64,
+    opens: u64,
+    observed: Option<ObservedFile>,
+}
+
+struct ObservedFile {
+    digest: [u8; 32],
+    executable: bool,
+    modified: SystemTime,
+}
+
+impl State {
+    pub(super) fn new() -> Self {
+        let mut state = Self {
+            paths: BTreeMap::new(),
+            nodes: HashMap::new(),
+            files: HashMap::new(),
+            dirs: HashMap::new(),
+            next_ino: INodeNo::ROOT.0,
+            next_handle: 1,
+        };
+        state.intern("", FileType::Directory);
+        state
+    }
+
+    pub(super) fn name(&self, ino: INodeNo) -> io::Result<&str> {
+        self.nodes
+            .get(&ino)
+            .and_then(|node| node.name.as_deref())
+            .ok_or_else(|| os(libc::ENOENT))
+    }
+
+    pub(super) fn named_entry<'a>(&self, ino: INodeNo, tree: &'a Tree) -> io::Result<&'a Entry> {
+        let found = entry(tree, self.name(ino)?)?;
+        if self.nodes[&ino].kind != kind(found) {
+            return Err(os(libc::ESTALE));
+        }
+        Ok(found)
+    }
+
+    fn intern(&mut self, path: &str, kind: FileType) -> INodeNo {
+        if let Some(ino) = self.paths.get(path) {
+            if self.nodes[ino].kind == kind {
+                return *ino;
+            }
+            self.detach_name(path);
+        }
+        let ino = INodeNo(self.next_ino);
+        self.next_ino += 1;
+        self.paths.insert(path.into(), ino);
+        self.nodes.insert(
+            ino,
+            Node {
+                name: Some(path.into()),
+                kind,
+                lookups: 0,
+                opens: 0,
+                observed: None,
+            },
+        );
+        ino
+    }
+
+    pub(super) fn reference(&mut self, path: &str, kind: FileType) -> INodeNo {
+        let ino = self.intern(path, kind);
+        self.nodes.get_mut(&ino).unwrap().lookups += 1;
+        ino
+    }
+
+    pub(super) fn observe(
+        &mut self,
+        ino: INodeNo,
+        entry: &Entry,
+        clock: fn() -> SystemTime,
+        mounted: SystemTime,
+    ) -> SystemTime {
+        let Entry::File { blob, executable } = entry else {
+            return mounted;
+        };
+        let digest = blob.digest();
+        let observed = &mut self.nodes.get_mut(&ino).unwrap().observed;
+        let Some(previous) = observed else {
+            let modified = clock().max(mounted);
+            *observed = Some(ObservedFile {
+                digest,
+                executable: *executable,
+                modified,
+            });
+            return modified;
+        };
+        if previous.digest != digest || previous.executable != *executable {
+            previous.digest = digest;
+            previous.executable = *executable;
+            previous.modified = next_time(previous.modified, clock());
+        }
+        previous.modified
+    }
+
+    pub(super) fn forget(&mut self, ino: INodeNo, count: u64) {
+        if let Some(node) = self.nodes.get_mut(&ino) {
+            node.lookups = node.lookups.saturating_sub(count);
+        }
+        self.collect(ino);
+    }
+
+    fn collect(&mut self, ino: INodeNo) {
+        if ino != INodeNo::ROOT
+            && self
+                .nodes
+                .get(&ino)
+                .is_some_and(|node| node.lookups == 0 && node.opens == 0)
+            && let Some(name) = self.nodes.remove(&ino).unwrap().name
+        {
+            self.paths.remove(&name);
+        }
+    }
+
+    fn next_handle(&mut self) -> FileHandle {
+        let id = FileHandle(self.next_handle);
+        self.next_handle += 1;
+        id
+    }
+
+    pub(super) fn open(&mut self, ino: INodeNo, file: File) -> FileHandle {
+        let id = self.next_handle();
+        self.nodes.get_mut(&ino).unwrap().opens += 1;
+        self.files.insert(id, Arc::new(Mutex::new(file)));
+        id
+    }
+
+    fn close_inode(&mut self, ino: INodeNo) {
+        self.nodes.get_mut(&ino).unwrap().opens -= 1;
+        self.collect(ino);
+    }
+
+    fn close_file(&mut self, id: FileHandle, ino: INodeNo) {
+        let binding = self.files.remove(&id).unwrap().lock().unwrap().binding;
+        if binding != ino {
+            self.close_inode(binding);
+        }
+        self.close_inode(ino);
+    }
+
+    pub(super) fn detach_name(&mut self, path: &str) {
+        if let Some(ino) = self.paths.remove(path) {
+            self.nodes.get_mut(&ino).unwrap().name = None;
+        }
+    }
+
+    pub(super) fn detach(&mut self, target: &str, entry: Option<&Entry>) {
+        let replaced = self.paths.get(target).copied();
+        self.detach_name(target);
+        for handle in self.files.values() {
+            let mut file = handle.lock().unwrap();
+            if Some(file.binding) == replaced
+                && file.target.as_deref() == Some(target)
+                && entry.is_some_and(|entry| file.starts_from(entry))
+            {
+                file.target = None;
+            }
+        }
+    }
+
+    fn move_paths(&mut self, source: &str, target: &str, replaced: Option<&Entry>) {
+        self.detach(target, replaced);
+        let moved: Vec<_> = self
+            .paths
+            .range(source.to_owned()..)
+            .take_while(|(path, _)| path.starts_with(source))
+            .filter(|(path, _)| under(path, source))
+            .map(|(path, ino)| (path.clone(), *ino))
+            .collect();
+        for handle in self.files.values() {
+            let mut file = handle.lock().unwrap();
+            let binding = file.binding;
+            if let Some(path) = &mut file.target
+                && self.paths.get(path) == Some(&binding)
+                && under(path, source)
+            {
+                *path = format!("{target}{}", &path[source.len()..]);
+            }
+        }
+        for (path, ino) in moved {
+            self.paths.remove(&path);
+            let path = format!("{target}{}", &path[source.len()..]);
+            self.nodes.get_mut(&ino).unwrap().name = Some(path.clone());
+            self.paths.insert(path, ino);
+        }
+    }
+
+    pub(super) fn rename_entries(
+        &mut self,
+        workspace: &Workspace,
+        source: &str,
+        target: &str,
+        change: impl FnOnce(&mut Tree) -> io::Result<Option<Entry>>,
+    ) -> io::Result<()> {
+        let mut drafts: Vec<_> = self
+            .files
+            .values()
+            .filter_map(|handle| {
+                let file = handle.lock().unwrap();
+                let path = file.target.as_deref()?;
+                if !file.dirty
+                    || self.paths.get(path) != Some(&file.binding)
+                    || !under(path, source)
+                {
+                    return None;
+                }
+                let blob = file.desired_blob();
+                Some((file, blob))
+            })
+            .collect();
+        let replaced = workspace.edit(|tree| {
+            for (file, blob) in &drafts {
+                let path = file.target.as_ref().unwrap();
+                let desired = file.entry_with(blob.clone(), file.executable);
+                let starting = file.entry_with(file.blob.clone(), file.starting_executable);
+                if !tree
+                    .get(path)
+                    .is_some_and(|entry| *entry == starting || *entry == desired)
+                {
+                    return Err(os(libc::EAGAIN));
+                }
+                tree.insert(path.clone(), desired);
+            }
+            change(tree)
+        })?;
+        for (file, blob) in &mut drafts {
+            file.accept(blob.clone());
+        }
+        drop(drafts);
+        self.move_paths(source, target, replaced.as_ref());
+        Ok(())
+    }
+
+    fn stage_file(&mut self, workspace: &Workspace, file: &mut File) -> io::Result<()> {
+        if file.stage(workspace)? {
+            if file.binding != file.ino {
+                self.close_inode(file.binding);
+            }
+            file.binding = self.intern(file.target.as_deref().unwrap(), FileType::RegularFile);
+            if file.binding != file.ino {
+                self.nodes.get_mut(&file.binding).unwrap().opens += 1;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn stage_released(
+        &mut self,
+        workspace: &Workspace,
+        closing: bool,
+    ) -> io::Result<()> {
+        let mut closed = Vec::new();
+        let mut result = Ok(());
+        let handles: Vec<_> = self
+            .files
+            .iter()
+            .map(|(id, handle)| (*id, Arc::clone(handle)))
+            .collect();
+        for (id, handle) in handles {
+            let mut file = handle.lock().unwrap();
+            if file.released || closing {
+                match self.stage_file(workspace, &mut file) {
+                    Ok(()) if file.released => closed.push((id, file.ino)),
+                    Ok(()) => {}
+                    Err(error) => result = Err(error),
+                }
+            }
+        }
+        for (id, ino) in closed {
+            self.close_file(id, ino);
+        }
+        result
+    }
+
+    fn open_directory(&mut self, tree: &Tree, ino: INodeNo) -> io::Result<FileHandle> {
+        let path = self.name(ino)?.to_owned();
+        check_directory(tree, &path)?;
+        let parent = self.intern(parent_of(&path), FileType::Directory);
+        let mut entries = vec![
+            (ino, FileType::Directory, ".".into()),
+            (parent, FileType::Directory, "..".into()),
+        ];
+        for (full_path, entry) in descendants(tree, &path) {
+            if parent_of(full_path) != path {
+                continue;
+            }
+            let kind = kind(entry);
+            let inode = self.intern(full_path, kind);
+            entries.push((inode, kind, full_path.rsplit('/').next().unwrap().into()));
+        }
+        for (ino, _, _) in &entries {
+            self.nodes.get_mut(ino).unwrap().opens += 1;
+        }
+        let id = self.next_handle();
+        self.dirs.insert(id, (ino, entries.into()));
+        Ok(id)
+    }
+
+    pub(super) fn directory(&self, ino: INodeNo, id: FileHandle) -> io::Result<DirEntries> {
+        match self.dirs.get(&id) {
+            Some((opened, entries)) if *opened == ino => Ok(Arc::clone(entries)),
+            _ => Err(os(libc::EBADF)),
+        }
+    }
+
+    pub(super) fn close_directory(&mut self, ino: INodeNo, id: FileHandle) -> io::Result<()> {
+        self.directory(ino, id)?;
+        for (ino, _, _) in self.dirs.remove(&id).unwrap().1.iter() {
+            self.close_inode(*ino);
+        }
+        Ok(())
+    }
+}
+
+pub(super) struct File {
+    ino: INodeNo,
+    target: Option<String>,
+    binding: INodeNo,
+    blob: Blob,
+    starting_executable: bool,
+    executable: bool,
+    edited: Option<Vec<u8>>,
+    dirty: bool,
+    pub(super) reserved: bool,
+    readable: bool,
+    writable: bool,
+    append: bool,
+    released: bool,
+    modified: SystemTime,
+}
+
+impl File {
+    pub(super) fn new(
+        ino: INodeNo,
+        path: String,
+        entry: &Entry,
+        flags: OpenFlags,
+        modified: SystemTime,
+    ) -> io::Result<Self> {
+        let Entry::File { blob, executable } = entry else {
+            return Err(os(libc::EISDIR));
+        };
+        let access = flags.0 & libc::O_ACCMODE;
+        Ok(Self {
+            ino,
+            target: Some(path),
+            binding: ino,
+            blob: blob.clone(),
+            starting_executable: *executable,
+            executable: *executable,
+            edited: None,
+            dirty: false,
+            reserved: false,
+            readable: access != libc::O_WRONLY,
+            writable: access != libc::O_RDONLY,
+            append: flags.0 & libc::O_APPEND != 0,
+            released: false,
+            modified,
+        })
+    }
+
+    fn size(&self) -> u64 {
+        self.edited
+            .as_ref()
+            .map_or_else(|| self.blob.size(), |bytes| bytes.len() as u64)
+    }
+
+    pub(super) fn attr(&self, project: &Project, ino: INodeNo) -> FileAttr {
+        let mode = if self.executable { 0o755 } else { 0o644 };
+        let mut attr = project.attributes(
+            ino,
+            self.size(),
+            mode,
+            u32::from(self.target.is_some()),
+            FileType::RegularFile,
+        );
+        attr.mtime = self.modified;
+        attr.ctime = self.modified;
+        attr
+    }
+
+    fn stage(&mut self, workspace: &Workspace) -> io::Result<bool> {
+        let Some(path) = self.target.as_deref() else {
+            self.dirty = false;
+            self.reserved = false;
+            return Ok(false);
+        };
+        if !self.dirty {
+            if self.reserved {
+                workspace.ensure_journaled()?;
+                self.reserved = false;
+            }
+            return Ok(false);
+        }
+        let mut base = Tree::new();
+        let mut parent = parent_of(path);
+        while !parent.is_empty() {
+            base.insert(parent.into(), Entry::Directory);
+            parent = parent_of(parent);
+        }
+        base.insert(
+            path.into(),
+            self.entry_with(self.blob.clone(), self.starting_executable),
+        );
+        let blob = self.desired_blob();
+        let mut desired = base.clone();
+        desired.insert(path.into(), self.entry_with(blob.clone(), self.executable));
+        let conflicts = workspace.stage(&base, &desired)?;
+        let conflicted = !conflicts.is_empty();
+        for conflict in conflicts {
+            eprintln!("Project edit preserved at {conflict:?}");
+            self.target = Some(conflict);
+        }
+        self.accept(blob);
+        Ok(conflicted)
+    }
+
+    fn desired_blob(&self) -> Blob {
+        self.edited
+            .as_ref()
+            .map_or_else(|| self.blob.clone(), |data| local_blob(data.clone()))
+    }
+
+    fn starts_from(&self, entry: &Entry) -> bool {
+        matches!(entry, Entry::File { blob, executable }
+            if *blob == self.blob && *executable == self.starting_executable)
+    }
+
+    fn entry_with(&self, blob: Blob, executable: bool) -> Entry {
+        Entry::File { blob, executable }
+    }
+
+    fn accept(&mut self, blob: Blob) {
+        self.blob = blob;
+        self.starting_executable = self.executable;
+        self.edited = None;
+        self.dirty = false;
+        self.reserved = false;
+    }
+}
+
+fn next_time(previous: SystemTime, now: SystemTime) -> SystemTime {
+    previous
+        .checked_add(Duration::from_nanos(1))
+        .unwrap_or(previous)
+        .max(now)
+}
+
+fn slice(bytes: &[u8], offset: u64, size: u32) -> &[u8] {
+    let offset = offset.min(bytes.len() as u64) as usize;
+    &bytes[offset..offset.saturating_add(size as usize).min(bytes.len())]
+}
+
+fn check_size(size: u64) -> io::Result<usize> {
+    if size > MAX_FILE_BYTES as u64 {
+        return Err(os(libc::EFBIG));
+    }
+    Ok(size as usize)
+}
+
+impl Project {
+    pub(super) fn open(&self, ino: INodeNo, flags: OpenFlags) -> io::Result<FileHandle> {
+        let mut state = self.state.lock().unwrap();
+        let path = state.name(ino)?.to_owned();
+        let tree = self.workspace.tree();
+        let entry = state.named_entry(ino, &tree)?;
+        let modified = state.observe(ino, entry, self.clock, self.attributes.now);
+        let mut file = File::new(ino, path, entry, flags, modified)?;
+        if file.writable && flags.0 & libc::O_TRUNC != 0 {
+            file.edited = Some(Vec::new());
+            file.dirty = true;
+            file.modified = next_time(file.modified, (self.clock)());
+        }
+        Ok(state.open(ino, file))
+    }
+
+    fn file(&self, ino: INodeNo, id: FileHandle) -> io::Result<Handle> {
+        let state = self.state.lock().unwrap();
+        let handle = state.files.get(&id).ok_or_else(|| os(libc::EBADF))?;
+        if handle.lock().unwrap().ino != ino {
+            return Err(os(libc::EBADF));
+        }
+        Ok(Arc::clone(handle))
+    }
+
+    pub(super) fn read(
+        &self,
+        ino: INodeNo,
+        id: FileHandle,
+        offset: u64,
+        size: u32,
+    ) -> io::Result<Vec<u8>> {
+        let handle = self.file(ino, id)?;
+        let file = handle.lock().unwrap();
+        if !file.readable {
+            return Err(os(libc::EBADF));
+        }
+        if let Some(bytes) = &file.edited {
+            return Ok(slice(bytes, offset, size).to_vec());
+        }
+        let blob = file.blob.clone();
+        drop(file);
+        if offset >= blob.size() || size == 0 {
+            return Ok(Vec::new());
+        }
+        let bytes = self.workspace.read(&blob)?;
+        Ok(slice(&bytes, offset, size).to_vec())
+    }
+
+    pub(super) fn write(
+        &self,
+        ino: INodeNo,
+        id: FileHandle,
+        offset: u64,
+        data: &[u8],
+    ) -> io::Result<u32> {
+        let handle = self.file(ino, id)?;
+        if !handle.lock().unwrap().writable {
+            return Err(os(libc::EBADF));
+        }
+        if data.is_empty() {
+            return Ok(0);
+        }
+        let mut file = self.buffer(&handle)?;
+        let offset = if file.append { file.size() } else { offset };
+        let end = offset
+            .checked_add(data.len() as u64)
+            .ok_or_else(|| os(libc::EFBIG))?;
+        let end = check_size(end)?;
+        let bytes = file.edited.as_mut().unwrap();
+        if end > bytes.len() {
+            bytes.resize(end, 0);
+        }
+        bytes[end - data.len()..end].copy_from_slice(data);
+        file.dirty = true;
+        file.modified = next_time(file.modified, (self.clock)());
+        Ok(data.len() as u32)
+    }
+
+    fn buffer<'a>(&self, handle: &'a Mutex<File>) -> io::Result<MutexGuard<'a, File>> {
+        let mut file = handle.lock().unwrap();
+        while file.edited.is_none() {
+            let blob = file.blob.clone();
+            drop(file);
+            let bytes = if blob.size() == 0 {
+                Vec::new()
+            } else {
+                self.workspace.read(&blob)?.to_vec()
+            };
+            file = handle.lock().unwrap();
+            if file.blob == blob {
+                file.edited.get_or_insert(bytes);
+            }
+        }
+        Ok(file)
+    }
+
+    pub(super) fn flush(&self, ino: INodeNo, id: FileHandle) -> io::Result<()> {
+        let mut state = self.state.lock().unwrap();
+        let handle = state
+            .files
+            .get(&id)
+            .cloned()
+            .ok_or_else(|| os(libc::EBADF))?;
+        let mut file = handle.lock().unwrap();
+        if file.ino != ino {
+            return Err(os(libc::EBADF));
+        }
+        state.stage_file(&self.workspace, &mut file)
+    }
+
+    pub(super) fn release(&self, ino: INodeNo, id: FileHandle) -> io::Result<()> {
+        let mut state = self.state.lock().unwrap();
+        let handle = state
+            .files
+            .get(&id)
+            .cloned()
+            .ok_or_else(|| os(libc::EBADF))?;
+        let mut file = handle.lock().unwrap();
+        if file.ino != ino {
+            return Err(os(libc::EBADF));
+        }
+        file.released = true;
+        state.stage_file(&self.workspace, &mut file)?;
+        drop(file);
+        state.close_file(id, ino);
+        Ok(())
+    }
+
+    pub(super) fn opendir(&self, ino: INodeNo) -> io::Result<FileHandle> {
+        self.state
+            .lock()
+            .unwrap()
+            .open_directory(&self.workspace.tree(), ino)
+    }
+
+    pub(super) fn setattr(
+        &self,
+        ino: INodeNo,
+        handle: Option<FileHandle>,
+        size: Option<u64>,
+        mode: Option<u32>,
+    ) -> io::Result<FileAttr> {
+        let size = size.map(check_size).transpose()?;
+        if size.is_none() && mode.is_none() {
+            return self.getattr(ino, handle);
+        }
+        let file = if let Some(id) = handle {
+            self.file(ino, id)?
+        } else {
+            let mut state = self.state.lock().unwrap();
+            let path = state.name(ino)?.to_owned();
+            let tree = self.workspace.tree();
+            let entry = state.named_entry(ino, &tree)?;
+            if matches!(entry, Entry::Directory) && size.is_none() {
+                return Ok(self.attr(ino, entry));
+            }
+            let modified = state.observe(ino, entry, self.clock, self.attributes.now);
+            Arc::new(Mutex::new(File::new(
+                ino,
+                path,
+                entry,
+                OpenFlags(libc::O_RDWR),
+                modified,
+            )?))
+        };
+        if size.is_some_and(|size| size > 0) {
+            drop(self.buffer(&file)?);
+        }
+        let state = self.state.lock().unwrap();
+        let mut file = file.lock().unwrap();
+        if handle.is_none() && file.target.as_deref() != Some(state.name(ino)?) {
+            return Err(os(libc::ENOENT));
+        }
+        if let Some(size) = size {
+            if !file.writable {
+                return Err(os(libc::EBADF));
+            }
+            if size == 0 {
+                file.edited = Some(Vec::new());
+            } else if let Some(bytes) = &mut file.edited {
+                bytes.resize(size, 0);
+            } else {
+                return Err(os(libc::EAGAIN));
+            }
+            file.dirty = true;
+        }
+        if let Some(mode) = mode {
+            file.executable = mode & 0o111 != 0;
+            file.dirty = true;
+        }
+        file.modified = next_time(file.modified, (self.clock)());
+        if handle.is_none() {
+            file.stage(&self.workspace)?;
+        }
+        Ok(file.attr(self, ino))
+    }
+}

@@ -1,0 +1,398 @@
+use std::ffi::OsStr;
+use std::io;
+use std::path::Path;
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread;
+use std::time::{Duration, SystemTime};
+
+use fuser::{Config, FileAttr, FileHandle, FileType, INodeNo, MountOption, OpenFlags};
+use nessa_storage_project::{Entry, MAX_ENTRIES, Tree, Workspace, validate_path};
+
+use super::{Attributes, BLOCK_SIZE, MountHost, native, prepare_mountpoint};
+use handles::{File, State};
+
+mod filesystem;
+mod handles;
+#[cfg(test)]
+mod tests;
+
+pub(crate) fn mount_project(
+    workspace: Arc<Workspace>,
+    mountpoint: &Path,
+    poll: Duration,
+) -> io::Result<()> {
+    let mut host = native::Native;
+    let mountpoint = prepare_mountpoint(mountpoint)?;
+    let project = Project::new(workspace, host.attributes(), native::now);
+    let mut config = Config::default();
+    config.mount_options = vec![
+        MountOption::FSName("nessa-storage-project".into()),
+        MountOption::RW,
+        MountOption::DefaultPermissions,
+        MountOption::NoDev,
+        MountOption::NoSuid,
+        MountOption::NoAtime,
+    ];
+    #[cfg(target_os = "linux")]
+    {
+        config.n_threads = Some(4);
+    }
+    project.serve(poll, |filesystem, attached| {
+        native::serve(filesystem, &mountpoint, &config, attached)
+    })
+}
+
+#[derive(Clone)]
+struct Project {
+    workspace: Arc<Workspace>,
+    state: Arc<Mutex<State>>,
+    attributes: Attributes,
+    clock: fn() -> SystemTime,
+}
+
+impl Project {
+    fn new(workspace: Arc<Workspace>, attributes: Attributes, clock: fn() -> SystemTime) -> Self {
+        Self {
+            workspace,
+            state: Arc::new(Mutex::new(State::new())),
+            attributes,
+            clock,
+        }
+    }
+
+    fn observed_attr(&self, state: &mut State, ino: INodeNo, entry: &Entry) -> FileAttr {
+        let mut attr = self.attr(ino, entry);
+        let modified = state.observe(ino, entry, self.clock, self.attributes.now);
+        attr.mtime = modified;
+        attr.ctime = modified;
+        attr
+    }
+
+    fn attr(&self, ino: INodeNo, entry: &Entry) -> FileAttr {
+        let (size, mode, links, kind) = match entry {
+            Entry::Directory => (0, 0o755, 2, FileType::Directory),
+            Entry::File { blob, executable } => (
+                blob.size(),
+                if *executable { 0o755 } else { 0o644 },
+                1,
+                FileType::RegularFile,
+            ),
+        };
+        self.attributes(ino, size, mode, links, kind)
+    }
+
+    fn attributes(
+        &self,
+        ino: INodeNo,
+        size: u64,
+        perm: u16,
+        nlink: u32,
+        kind: FileType,
+    ) -> FileAttr {
+        let Attributes { now, uid, gid } = self.attributes;
+        FileAttr {
+            ino,
+            size,
+            blocks: size.div_ceil(512),
+            atime: now,
+            mtime: now,
+            ctime: now,
+            crtime: now,
+            kind,
+            perm,
+            nlink,
+            uid,
+            gid,
+            rdev: 0,
+            blksize: BLOCK_SIZE,
+            flags: 0,
+        }
+    }
+
+    fn getattr(&self, ino: INodeNo, id: Option<FileHandle>) -> io::Result<FileAttr> {
+        let mut state = self.state.lock().unwrap();
+        if let Some(handle) = id.and_then(|id| state.files.get(&id)) {
+            return Ok(handle.lock().unwrap().attr(self, ino));
+        }
+        let tree = self.workspace.tree();
+        let entry = state.named_entry(ino, &tree)?;
+        Ok(self.observed_attr(&mut state, ino, entry))
+    }
+
+    fn lookup(&self, parent: INodeNo, name: &OsStr) -> io::Result<FileAttr> {
+        let mut state = self.state.lock().unwrap();
+        let tree = self.workspace.tree();
+        state.named_entry(parent, &tree)?;
+        let parent = state.name(parent)?;
+        check_directory(&tree, parent)?;
+        let path = match name.to_str() {
+            Some(".") => parent.to_owned(),
+            Some("..") => parent_of(parent).to_owned(),
+            _ => child(parent, name)?,
+        };
+        let entry = match entry(&tree, &path) {
+            Ok(entry) => entry,
+            Err(error) => {
+                state.detach_name(&path);
+                return Err(error);
+            }
+        };
+        let ino = state.reference(&path, kind(entry));
+        Ok(self.observed_attr(&mut state, ino, entry))
+    }
+
+    fn insert(
+        &self,
+        parent: INodeNo,
+        name: &OsStr,
+        entry: Entry,
+        open: Option<OpenFlags>,
+    ) -> io::Result<(FileAttr, Option<FileHandle>)> {
+        let mut state = self.state.lock().unwrap();
+        let parent = state.name(parent)?;
+        let path = child(parent, name)?;
+        if let Some(flags) = open {
+            let Entry::File { blob, executable } = &entry else {
+                return Err(os(libc::EISDIR));
+            };
+            if blob.size() != 0 || flags.0 & libc::O_ACCMODE == libc::O_ACCMODE {
+                return Err(os(libc::EINVAL));
+            }
+            self.workspace.reserve_file(&path, *executable)?;
+        } else {
+            self.workspace.edit(|tree| {
+                check_directory(tree, parent)?;
+                if tree.contains_key(&path) {
+                    return Err(os(libc::EEXIST));
+                }
+                if tree.len() == MAX_ENTRIES {
+                    return Err(os(libc::ENOSPC));
+                }
+                tree.insert(path.clone(), entry.clone());
+                Ok(())
+            })?;
+        }
+        state.detach_name(&path);
+        let ino = state.reference(&path, kind(&entry));
+        let attr = self.observed_attr(&mut state, ino, &entry);
+        let handle = match open {
+            Some(flags) => {
+                let mut file = File::new(ino, path, &entry, flags, attr.mtime)?;
+                file.reserved = true;
+                Some(state.open(ino, file))
+            }
+            None => None,
+        };
+        Ok((attr, handle))
+    }
+
+    fn remove(&self, parent: INodeNo, name: &OsStr, directory: bool) -> io::Result<()> {
+        let mut state = self.state.lock().unwrap();
+        let parent = state.name(parent)?;
+        let path = child(parent, name)?;
+        let removed = self.workspace.edit(|tree| {
+            check_directory(tree, parent)?;
+            match entry(tree, &path)? {
+                Entry::Directory if !directory => return Err(os(libc::EISDIR)),
+                Entry::File { .. } if directory => return Err(os(libc::ENOTDIR)),
+                _ => {}
+            }
+            if directory && descendants(tree, &path).next().is_some() {
+                return Err(os(libc::ENOTEMPTY));
+            }
+            Ok(tree.remove(&path))
+        })?;
+        state.detach(&path, removed.as_ref());
+        Ok(())
+    }
+
+    fn rename(
+        &self,
+        from: (INodeNo, &OsStr),
+        to: (INodeNo, &OsStr),
+        exclusive: bool,
+    ) -> io::Result<()> {
+        let mut state = self.state.lock().unwrap();
+        let from_parent = state.name(from.0)?.to_owned();
+        let to_parent = state.name(to.0)?.to_owned();
+        let source = child(&from_parent, from.1)?;
+        let target = child(&to_parent, to.1)?;
+        if target.starts_with(&format!("{source}/")) {
+            return Err(os(libc::EINVAL));
+        }
+        if source == target {
+            entry(&self.workspace.tree(), &source)?;
+            return Ok(());
+        }
+        state.rename_entries(&self.workspace, &source, &target, |tree| {
+            check_directory(tree, &from_parent)?;
+            check_directory(tree, &to_parent)?;
+            let moving = entry(tree, &source)?;
+            if let Some(replaced) = tree.get(&target) {
+                if exclusive {
+                    return Err(os(libc::EEXIST));
+                }
+                match (moving, replaced) {
+                    (Entry::File { .. }, Entry::Directory) => return Err(os(libc::EISDIR)),
+                    (Entry::Directory, Entry::File { .. }) => return Err(os(libc::ENOTDIR)),
+                    (Entry::Directory, Entry::Directory)
+                        if descendants(tree, &target).next().is_some() =>
+                    {
+                        return Err(os(libc::ENOTEMPTY));
+                    }
+                    _ => {}
+                }
+            }
+            let children: Vec<_> = descendants(tree, &source)
+                .map(|(path, _)| path.clone())
+                .collect();
+            let moving = tree.remove(&source).unwrap();
+            for path in children {
+                let entry = tree.remove(&path).unwrap();
+                let moved = format!("{target}{}", &path[source.len()..]);
+                validate_path(&moved).map_err(|_| os(libc::ENAMETOOLONG))?;
+                tree.insert(moved, entry);
+            }
+            Ok(tree.insert(target.clone(), moving))
+        })
+    }
+
+    fn serve(
+        &self,
+        poll: Duration,
+        serve: impl FnOnce(Self, Box<dyn FnOnce() -> io::Result<()> + '_>) -> io::Result<()>,
+    ) -> io::Result<()> {
+        thread::scope(|scope| {
+            let (stop, stopped) = mpsc::channel();
+            let poll_project = self.clone();
+            let mut worker = None;
+            let mounted = serve(
+                self.clone(),
+                Box::new(|| {
+                    worker = Some(
+                        thread::Builder::new()
+                            .name("nessa-project-sync".into())
+                            .spawn_scoped(scope, move || poll_project.poll(stopped, poll))?,
+                    );
+                    Ok(())
+                }),
+            );
+            let Some(worker) = worker else {
+                return mounted;
+            };
+            let _ = stop.send(());
+            worker
+                .join()
+                .map_err(|_| io::Error::other("project sync thread panicked"))?;
+            let synced = self.sync(true);
+            if let Err(error) = &synced
+                && mounted.is_err()
+            {
+                eprintln!("Final project sync failed: {error}");
+            }
+            mounted.and(synced)
+        })
+    }
+
+    fn poll(&self, stopped: mpsc::Receiver<()>, interval: Duration) {
+        let mut previous_error = None;
+        while let Err(mpsc::RecvTimeoutError::Timeout) = stopped.recv_timeout(interval) {
+            let error = self.sync(false).err().map(|error| error.to_string());
+            if let Some(error) = &error
+                && previous_error.as_ref() != Some(error)
+            {
+                eprintln!("Project sync failed: {error}");
+            }
+            previous_error = error;
+        }
+    }
+
+    fn sync(&self, closing: bool) -> io::Result<()> {
+        let staged = self.stage_released(closing);
+        let synced = sync_workspace(&self.workspace);
+        if closing && staged.is_err() && synced.is_ok() {
+            self.stage_released(true)?;
+            return sync_workspace(&self.workspace);
+        }
+        staged.and(synced)
+    }
+
+    fn stage_released(&self, closing: bool) -> io::Result<()> {
+        self.state
+            .lock()
+            .unwrap()
+            .stage_released(&self.workspace, closing)
+    }
+}
+
+fn sync_workspace(workspace: &Workspace) -> io::Result<()> {
+    workspace
+        .sync_reporting_conflicts(|conflicts| {
+            for path in conflicts {
+                eprintln!("Project edit preserved at {path:?}");
+            }
+        })
+        .map(|_| ())
+}
+
+fn kind(entry: &Entry) -> FileType {
+    match entry {
+        Entry::Directory => FileType::Directory,
+        Entry::File { .. } => FileType::RegularFile,
+    }
+}
+
+fn entry<'a>(tree: &'a Tree, path: &str) -> io::Result<&'a Entry> {
+    if path.is_empty() {
+        Ok(&Entry::Directory)
+    } else {
+        tree.get(path).ok_or_else(|| os(libc::ENOENT))
+    }
+}
+
+fn check_directory(tree: &Tree, path: &str) -> io::Result<()> {
+    if !matches!(entry(tree, path)?, Entry::Directory) {
+        return Err(os(libc::ENOTDIR));
+    }
+    Ok(())
+}
+
+fn child(parent: &str, name: &OsStr) -> io::Result<String> {
+    let name = name.to_str().ok_or_else(|| os(libc::EINVAL))?;
+    if name.contains('/') {
+        return Err(os(libc::EINVAL));
+    }
+    validate_path(name).map_err(|_| os(libc::EINVAL))?;
+    let path = if parent.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{parent}/{name}")
+    };
+    validate_path(&path).map_err(|_| os(libc::ENAMETOOLONG))?;
+    Ok(path)
+}
+
+fn parent_of(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(parent, _)| parent)
+}
+
+fn under(path: &str, root: &str) -> bool {
+    path == root
+        || path
+            .strip_prefix(root)
+            .is_some_and(|suffix| suffix.starts_with('/'))
+}
+
+fn descendants<'a>(tree: &'a Tree, path: &str) -> impl Iterator<Item = (&'a String, &'a Entry)> {
+    let prefix = if path.is_empty() {
+        String::new()
+    } else {
+        format!("{path}/")
+    };
+    tree.range(prefix.clone()..)
+        .take_while(move |(path, _)| path.starts_with(&prefix))
+}
+
+fn os(errno: i32) -> io::Error {
+    io::Error::from_raw_os_error(errno)
+}

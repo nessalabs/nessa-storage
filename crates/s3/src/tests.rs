@@ -1,9 +1,10 @@
 use std::{
+    collections::VecDeque,
     io::{self, ErrorKind},
     pin::Pin,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     task::{Context, Poll},
     time::Duration,
@@ -20,9 +21,11 @@ use aws_smithy_runtime_api::client::{
 use aws_smithy_types::{body::SdkBody, retry::RetryConfig};
 use bytes::Bytes;
 use http_body::{Body, Frame};
+use nessa_storage_project::{Blob, Entry, Snapshot, Span, Store, Tree, local_blob};
 use nessa_storage_reader::RangeSource;
+use nessa_storage_records::encode;
 
-use crate::{S3Object, aws::AwsTransport};
+use crate::{S3Object, S3Project, aws::AwsTransport, validate_project_location};
 
 const ETAG: &str = "\"fixture\"";
 const CONTENT_RANGE: &str = "bytes 2-4/8";
@@ -98,6 +101,11 @@ fn object(get_response: HttpResponse, timeout: Duration) -> S3Object {
         head_sent: AtomicBool::new(false),
         get_response: Mutex::new(Some(get_response)),
     });
+    let location = "s3://test-bucket/test-key".parse().unwrap();
+    S3Object::open_with_transport(&location, transport(connector, timeout)).unwrap()
+}
+
+fn transport(connector: SharedHttpConnector, timeout: Duration) -> AwsTransport {
     let sdk = Client::from_conf(
         Config::builder()
             .behavior_version_latest()
@@ -109,9 +117,7 @@ fn object(get_response: HttpResponse, timeout: Duration) -> S3Object {
             .retry_config(RetryConfig::disabled())
             .build(),
     );
-    let transport = AwsTransport::new(sdk, timeout).unwrap();
-    let location = "s3://test-bucket/test-key".parse().unwrap();
-    S3Object::open_with_transport(&location, transport).unwrap()
+    AwsTransport::new(sdk, timeout).unwrap()
 }
 
 #[test]
@@ -182,4 +188,226 @@ fn spec_read_003_timed_out() {
         .unwrap_err();
     assert!(read_attempted.load(Ordering::Relaxed));
     assert_eq!(error.kind(), ErrorKind::TimedOut);
+}
+
+#[derive(Debug)]
+struct ProjectGet {
+    range: String,
+    if_match: Option<&'static str>,
+    reply: HttpResponse,
+}
+
+#[derive(Debug)]
+struct ProjectConnector {
+    requests: Mutex<VecDeque<ProjectGet>>,
+    calls: Arc<AtomicUsize>,
+}
+
+impl HttpConnector for ProjectConnector {
+    fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        let expected = self.requests.lock().unwrap().pop_front().unwrap();
+        assert_eq!(request.method(), "GET");
+        assert_eq!(
+            request.headers().get("range"),
+            Some(expected.range.as_str())
+        );
+        assert_eq!(request.headers().get("if-match"), expected.if_match);
+        HttpConnectorFuture::ready(Ok(expected.reply))
+    }
+}
+
+fn project(reply: HttpResponse) -> S3Project {
+    project_requests([ProjectGet {
+        range: "bytes=-65536".into(),
+        if_match: None,
+        reply,
+    }])
+    .0
+}
+
+fn project_requests(
+    requests: impl IntoIterator<Item = ProjectGet>,
+) -> (S3Project, Arc<AtomicUsize>) {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let connector = SharedHttpConnector::new(ProjectConnector {
+        requests: Mutex::new(requests.into_iter().collect()),
+        calls: calls.clone(),
+    });
+    let location = "s3://test-bucket/test-key".parse().unwrap();
+    (
+        S3Project::with_transport(&location, transport(connector, TEST_TIMEOUT)),
+        calls,
+    )
+}
+
+fn project_range(size: usize, start: usize, bytes: Vec<u8>) -> HttpResponse {
+    let len = bytes.len();
+    let mut reply = response(206, [("etag", ETAG)], SdkBody::from(bytes));
+    reply
+        .headers_mut()
+        .insert("content-length", len.to_string());
+    reply.headers_mut().insert(
+        "content-range",
+        format!("bytes {start}-{}/{size}", start + len - 1),
+    );
+    reply
+}
+
+fn suffix_get(record: &[u8]) -> ProjectGet {
+    let start = record.len().saturating_sub(65_536);
+    ProjectGet {
+        range: "bytes=-65536".into(),
+        if_match: None,
+        reply: project_range(record.len(), start, record[start..].to_vec()),
+    }
+}
+
+fn record_get(record_size: usize, start: usize, bytes: &[u8]) -> ProjectGet {
+    ProjectGet {
+        range: format!("bytes={start}-{}", start + bytes.len() - 1),
+        if_match: Some(ETAG),
+        reply: project_range(record_size, start, bytes.to_vec()),
+    }
+}
+
+fn stored_span(snapshot: &Snapshot, path: &str) -> Span {
+    let Entry::File {
+        blob: Blob::Stored(span),
+        ..
+    } = &snapshot.tree[path]
+    else {
+        panic!("expected stored file");
+    };
+    *span
+}
+
+fn local_file(bytes: Vec<u8>) -> Entry {
+    Entry::File {
+        blob: local_blob(bytes),
+        executable: false,
+    }
+}
+
+#[test]
+fn project_caches_small_spans_from_one_suffix_request() {
+    let snapshot = Snapshot {
+        revision: 1,
+        author: "alice".into(),
+        tree: Tree::from([("file.txt".into(), local_file(b"warm data".to_vec()))]),
+    };
+    let (record, stored) = encode(&snapshot).unwrap();
+    let (project, calls) = project_requests([suffix_get(&record)]);
+    assert_eq!(project.revision(1).unwrap(), Some(stored.clone()));
+    assert_eq!(
+        &*project.read(stored_span(&stored, "file.txt")).unwrap(),
+        b"warm data"
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn project_suffix_rejects_wrong_range_etag_and_length() {
+    let body = || SdkBody::from("trailer!");
+    let invalid_range = range_response(206, ETAG, "bytes 1-8/9", "8", body());
+    let invalid_length = range_response(206, ETAG, "bytes 0-7/8", "9", body());
+    let invalid_etag = range_response(206, "W/\"fixture\"", "bytes 0-7/8", "8", body());
+    let oversized = range_response(206, ETAG, "bytes 0-7/999999999", "8", body());
+    for reply in [invalid_range, invalid_length, invalid_etag, oversized] {
+        assert_eq!(
+            project(reply).revision(1).unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
+    }
+    let invalid_status = range_response(200, ETAG, "bytes 0-7/8", "8", body());
+    assert!(project(invalid_status).revision(1).is_err());
+}
+
+#[test]
+fn project_prefix_reserves_nessa_components() {
+    for key in [
+        ".nessa/projects",
+        "team/.nessa",
+        "team/.nessa/revisions/00000000000000000000",
+    ] {
+        let location = format!("s3://test-bucket/{key}").parse().unwrap();
+        assert_eq!(
+            validate_project_location(&location).unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
+    }
+    let ordinary = "s3://test-bucket/team/.nessa-demo".parse().unwrap();
+    validate_project_location(&ordinary).unwrap();
+}
+
+#[test]
+fn project_scans_256_small_files_in_four_pinned_batches() {
+    let tree = (0..=255)
+        .map(|index| (format!("{index:03}.bin"), local_file(vec![index; 4096])))
+        .collect();
+    let snapshot = Snapshot {
+        revision: 1,
+        author: "alice".into(),
+        tree,
+    };
+    let (record, stored) = encode(&snapshot).unwrap();
+    let mut requests = vec![suffix_get(&record)];
+    let batch = 256 * 1024;
+    for start in (0..1024 * 1024).step_by(batch) {
+        requests.push(record_get(
+            record.len(),
+            start,
+            &record[start..start + batch],
+        ));
+    }
+
+    let (project, calls) = project_requests(requests);
+    assert_eq!(project.revision(1).unwrap(), Some(stored.clone()));
+    for index in 0..=255 {
+        let span = stored_span(&stored, &format!("{index:03}.bin"));
+        assert_eq!(&*project.read(span).unwrap(), &[index; 4096]);
+    }
+    assert_eq!(calls.load(Ordering::Relaxed), 5);
+    let first = stored_span(&stored, "000.bin");
+    assert_eq!(&*project.read(first).unwrap(), &[0; 4096]);
+    assert_eq!(calls.load(Ordering::Relaxed), 5);
+}
+
+#[test]
+fn project_rejects_corrupt_adjacent_bytes_and_reads_large_files_exactly() {
+    let large = vec![99; 96 * 1024];
+    let snapshot = Snapshot {
+        revision: 1,
+        author: "alice".into(),
+        tree: Tree::from([
+            ("a.bin".into(), local_file(vec![5; 4096])),
+            ("b.bin".into(), local_file(vec![6; 4096])),
+            ("c.bin".into(), local_file(large.clone())),
+        ]),
+    };
+    let (record, stored) = encode(&snapshot).unwrap();
+    let first = stored_span(&stored, "a.bin");
+    let corrupt = stored_span(&stored, "b.bin");
+    let third = stored_span(&stored, "c.bin");
+    let payload_size = (third.offset + third.size) as usize;
+    let mut batch = record[..payload_size].to_vec();
+    batch[corrupt.offset as usize] ^= 1;
+    let (project, calls) = project_requests([
+        suffix_get(&record),
+        record_get(
+            record.len(),
+            first.offset as usize,
+            &batch[first.offset as usize..],
+        ),
+        record_get(record.len(), third.offset as usize, &large),
+    ]);
+
+    assert_eq!(project.revision(1).unwrap(), Some(stored.clone()));
+    assert_eq!(&*project.read(first).unwrap(), &[5; 4096]);
+    let error = project.read(corrupt).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidData);
+    assert_eq!(error.to_string(), "S3 project span digest mismatch");
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    assert_eq!(&*project.read(third).unwrap(), &large);
+    assert_eq!(calls.load(Ordering::Relaxed), 3);
 }

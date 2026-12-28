@@ -1,0 +1,525 @@
+use nessa_storage_project::{
+    Blob, Entry, MAX_AUTHOR_BYTES, MAX_ENTRIES, MAX_FILE_BYTES, MAX_PATH_BYTES, MAX_PENDING_BYTES,
+    Pending, Snapshot, Span, Tree, digest, validate_author, validate_tree,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::fmt;
+use std::io::{self, Write};
+use std::sync::Arc;
+
+pub const MAX_INDEX_BYTES: usize = MAX_ENTRIES * MAX_ENTRY_JSON_BYTES + SNAPSHOT_JSON_BYTES;
+pub const MAX_JOURNAL_BYTES: usize = MAX_JOURNAL_PAYLOAD + MAX_JOURNAL_INDEX + TRAILER_BYTES;
+
+const TRAILER_BYTES: usize = size_of::<u64>();
+const MAX_RECORD_BYTES: usize = MAX_PENDING_BYTES + MAX_INDEX_BYTES + TRAILER_BYTES;
+const MAX_JOURNAL_PAYLOAD: usize = 3 * MAX_PENDING_BYTES;
+const MAX_JOURNAL_INDEX: usize = 3 * MAX_INDEX_BYTES + JOURNAL_JSON_BYTES;
+const JSON_ESCAPE_BYTES: usize = br"\u0000".len();
+const U64_JSON_BYTES: usize = u64::MAX.ilog10() as usize + 1;
+const DIGEST_JSON_BYTES: usize = 64;
+const MAX_IDENTITY_BYTES: usize = 256;
+const MAX_ENTRY_JSON_BYTES: usize = MAX_PATH_BYTES * JSON_ESCAPE_BYTES
+    + br#"["",{"file":{"span":{"revision":,"offset":,"size":,"digest":""},"executable":false}}],"#
+        .len()
+    + 3 * U64_JSON_BYTES
+    + DIGEST_JSON_BYTES;
+const SNAPSHOT_JSON_BYTES: usize =
+    br#"{"revision":,"author":"","entries":[]}"#.len() + U64_JSON_BYTES + MAX_AUTHOR_BYTES;
+const JOURNAL_JSON_BYTES: usize = br#"{"identity":"","base":,"local":[],"attempt":}"#.len()
+    + MAX_IDENTITY_BYTES * JSON_ESCAPE_BYTES;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WireSnapshot {
+    revision: u64,
+    author: String,
+    #[serde(deserialize_with = "read_entries")]
+    entries: WireTree,
+}
+
+type WireTree = Vec<(String, WireEntry)>;
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+enum WireEntry {
+    Directory,
+    File { span: WireSpan, executable: bool },
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WireSpan {
+    revision: u64,
+    offset: u64,
+    size: u64,
+    #[serde(with = "hex_digest")]
+    digest: [u8; 32],
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WirePending {
+    identity: String,
+    base: WireSnapshot,
+    #[serde(deserialize_with = "read_entries")]
+    local: WireTree,
+    attempt: Option<WireSnapshot>,
+}
+
+pub fn encode(snapshot: &Snapshot) -> io::Result<(Vec<u8>, Snapshot)> {
+    let mut pack = Pack::new(MAX_PENDING_BYTES);
+    let index = encode_snapshot(snapshot, false, |blob| match blob {
+        Blob::Local { data, digest } => pack.push(data, *digest, snapshot.revision),
+        Blob::Stored(span) if span.revision < snapshot.revision => Ok(*span),
+        Blob::Stored(_) => Err(invalid_input("stored span must precede its new revision")),
+    })?;
+    append_index(&mut pack.data, &index, MAX_INDEX_BYTES)?;
+    let normalized = decode_snapshot(index, false, |span| Ok(Blob::Stored(span)))?;
+    Ok((pack.data, normalized))
+}
+
+pub fn index_size(tail: &[u8]) -> io::Result<usize> {
+    read_index_size(tail, MAX_INDEX_BYTES)
+}
+
+pub fn decode(tail: &[u8], object_size: u64, revision: u64) -> io::Result<Snapshot> {
+    let size = index_size(tail)?;
+    if revision == 0 || object_size > MAX_RECORD_BYTES as u64 || object_size < tail.len() as u64 {
+        return Err(invalid_data("invalid revision record size or number"));
+    }
+    let payload_size = object_size
+        .checked_sub(size as u64)
+        .filter(|size| *size <= MAX_PENDING_BYTES as u64)
+        .ok_or_else(|| invalid_data("invalid revision payload size"))?;
+    let index: WireSnapshot = read_index(tail, size)?;
+    if index.revision != revision {
+        return Err(invalid_data("revision record number mismatch"));
+    }
+    decode_snapshot(index, false, |span| {
+        if span.revision > revision {
+            return Err(invalid_data("file span references a future revision"));
+        }
+        if span.revision == revision
+            && span
+                .offset
+                .checked_add(span.size)
+                .is_none_or(|end| end > payload_size)
+        {
+            return Err(invalid_data("file span exceeds revision payload"));
+        }
+        Ok(Blob::Stored(span))
+    })
+}
+
+pub fn encode_pending(identity: &str, pending: &Pending) -> io::Result<Vec<u8>> {
+    if identity.len() > MAX_IDENTITY_BYTES {
+        return Err(invalid_input("project identity exceeds size limit"));
+    }
+    let mut pack = Pack::new(MAX_JOURNAL_PAYLOAD);
+    let base = encode_snapshot(&pending.base, true, |blob| {
+        pack.journal_span(blob, pending.base.revision)
+    })?;
+    let attempt = pending
+        .attempt
+        .as_ref()
+        .map(|snapshot| {
+            encode_snapshot(snapshot, false, |blob| {
+                pack.journal_span(blob, snapshot.revision)
+            })
+        })
+        .transpose()?;
+    let latest = latest_pending_revision(&base, attempt.as_ref());
+    validate_tree(&pending.local)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    let local = encode_tree(&pending.local, |blob| pack.journal_span(blob, latest))?;
+    let index = WirePending {
+        identity: identity.to_owned(),
+        base,
+        local,
+        attempt,
+    };
+    append_index(&mut pack.data, &index, MAX_JOURNAL_INDEX)?;
+    Ok(pack.data)
+}
+
+pub fn decode_pending(identity: &str, bytes: &[u8]) -> io::Result<Pending> {
+    if bytes.len() > MAX_JOURNAL_BYTES {
+        return Err(invalid_data("journal record exceeds size limit"));
+    }
+    let size = read_index_size(bytes, MAX_JOURNAL_INDEX)?;
+    let data = bytes
+        .len()
+        .checked_sub(size)
+        .filter(|size| *size <= MAX_JOURNAL_PAYLOAD)
+        .map(|size| &bytes[..size])
+        .ok_or_else(|| invalid_data("invalid journal payload size"))?;
+    let index: WirePending = read_index(bytes, size)?;
+    if index.identity != identity || identity.len() > MAX_IDENTITY_BYTES {
+        return Err(invalid_data("journal belongs to another project"));
+    }
+    let mut reader = LocalData {
+        data,
+        consumed: 0,
+        files: HashMap::new(),
+    };
+    let latest = latest_pending_revision(&index.base, index.attempt.as_ref());
+    let base_revision = index.base.revision;
+    let base = decode_snapshot(index.base, true, |span| reader.read(span, base_revision))?;
+    let attempt = index
+        .attempt
+        .map(|snapshot| {
+            let revision = snapshot.revision;
+            decode_snapshot(snapshot, false, |span| reader.read(span, revision))
+        })
+        .transpose()?;
+    let local = decode_tree(index.local, |span| reader.read(span, latest))?;
+    if reader.consumed != data.len() as u64 {
+        return Err(invalid_data("journal payload has unreferenced bytes"));
+    }
+    Ok(Pending {
+        base,
+        local,
+        attempt,
+    })
+}
+
+fn latest_pending_revision(base: &WireSnapshot, attempt: Option<&WireSnapshot>) -> u64 {
+    attempt.map_or(base.revision, |attempt| attempt.revision.max(base.revision))
+}
+
+fn encode_snapshot(
+    snapshot: &Snapshot,
+    allow_empty: bool,
+    encode_blob: impl FnMut(&Blob) -> io::Result<Span>,
+) -> io::Result<WireSnapshot> {
+    check_snapshot(
+        snapshot.revision,
+        &snapshot.author,
+        snapshot.tree.is_empty(),
+        allow_empty,
+    )
+    .map_err(invalid_input)?;
+    validate_tree(&snapshot.tree)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    Ok(WireSnapshot {
+        revision: snapshot.revision,
+        author: snapshot.author.clone(),
+        entries: encode_tree(&snapshot.tree, encode_blob)?,
+    })
+}
+
+fn encode_tree(
+    tree: &Tree,
+    mut encode_blob: impl FnMut(&Blob) -> io::Result<Span>,
+) -> io::Result<WireTree> {
+    tree.iter()
+        .map(|(path, entry)| {
+            let entry = match entry {
+                Entry::Directory => WireEntry::Directory,
+                Entry::File { blob, executable } => WireEntry::File {
+                    span: encode_blob(blob)?.into(),
+                    executable: *executable,
+                },
+            };
+            Ok((path.clone(), entry))
+        })
+        .collect()
+}
+
+fn decode_snapshot(
+    index: WireSnapshot,
+    allow_empty: bool,
+    decode_blob: impl FnMut(Span) -> io::Result<Blob>,
+) -> io::Result<Snapshot> {
+    check_snapshot(
+        index.revision,
+        &index.author,
+        index.entries.is_empty(),
+        allow_empty,
+    )
+    .map_err(invalid_data)?;
+    Ok(Snapshot {
+        revision: index.revision,
+        author: index.author,
+        tree: decode_tree(index.entries, decode_blob)?,
+    })
+}
+
+fn check_snapshot(
+    revision: u64,
+    author: &str,
+    empty: bool,
+    allow_empty: bool,
+) -> Result<(), &'static str> {
+    if revision == 0 {
+        if allow_empty && empty && author.is_empty() {
+            return Ok(());
+        }
+        return Err("revision zero must be the empty project");
+    }
+    validate_author(author).map_err(|_| "invalid revision author")
+}
+
+fn decode_tree(
+    entries: WireTree,
+    mut decode_blob: impl FnMut(Span) -> io::Result<Blob>,
+) -> io::Result<Tree> {
+    let mut tree = Tree::new();
+    for (path, entry) in entries {
+        let entry = match entry {
+            WireEntry::Directory => Entry::Directory,
+            WireEntry::File { span, executable } => Entry::File {
+                blob: decode_blob(span.into())?,
+                executable,
+            },
+        };
+        if tree.insert(path, entry).is_some() {
+            return Err(invalid_data("duplicate project path"));
+        }
+    }
+    validate_tree(&tree).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    Ok(tree)
+}
+
+struct Pack {
+    data: Vec<u8>,
+    limit: usize,
+    offsets: HashMap<([u8; 32], usize), usize>,
+}
+
+impl Pack {
+    fn new(limit: usize) -> Self {
+        Self {
+            data: Vec::new(),
+            limit,
+            offsets: HashMap::new(),
+        }
+    }
+
+    fn push(&mut self, data: &[u8], hash: [u8; 32], revision: u64) -> io::Result<Span> {
+        let size = data.len();
+        let offset = match self.offsets.get(&(hash, size)) {
+            Some(&offset) if &self.data[offset..offset + size] == data => offset,
+            Some(_) => return Err(invalid_input("conflicting bytes for local file digest")),
+            None => {
+                let offset = self.data.len();
+                if size > self.limit - offset {
+                    return Err(invalid_input("packed file bytes exceed size limit"));
+                }
+                if digest(data) != hash {
+                    return Err(invalid_input("invalid local file digest"));
+                }
+                self.data.extend_from_slice(data);
+                self.offsets.insert((hash, size), offset);
+                offset
+            }
+        };
+        Ok(Span {
+            revision,
+            offset: offset as u64,
+            size: size as u64,
+            digest: hash,
+        })
+    }
+
+    fn journal_span(&mut self, blob: &Blob, latest: u64) -> io::Result<Span> {
+        match blob {
+            Blob::Local { data, digest } => self.push(data, *digest, 0),
+            Blob::Stored(span) if span.revision <= latest => Ok(*span),
+            Blob::Stored(_) => Err(invalid_input("journal span references a future revision")),
+        }
+    }
+}
+
+struct LocalData<'a> {
+    data: &'a [u8],
+    consumed: u64,
+    files: HashMap<(u64, u64), Blob>,
+}
+
+impl LocalData<'_> {
+    fn read(&mut self, span: Span, latest: u64) -> io::Result<Blob> {
+        if span.revision != 0 {
+            if span.revision > latest {
+                return Err(invalid_data("journal span references a future revision"));
+            }
+            return Ok(Blob::Stored(span));
+        }
+        let key = (span.offset, span.size);
+        if let Some(blob) = self.files.get(&key) {
+            if span.digest != blob.digest() {
+                return Err(invalid_data("conflicting digests for journal file"));
+            }
+            return Ok(blob.clone());
+        }
+        if span.offset != self.consumed || span.size > MAX_FILE_BYTES as u64 {
+            return Err(invalid_data("invalid journal file span"));
+        }
+        let end = span.offset + span.size;
+        let data = self
+            .data
+            .get(span.offset as usize..end as usize)
+            .ok_or_else(|| invalid_data("truncated journal file"))?;
+        if digest(data) != span.digest {
+            return Err(invalid_data("invalid journal file digest"));
+        }
+        let blob = Blob::Local {
+            data: Arc::from(data),
+            digest: span.digest,
+        };
+        self.files.insert(key, blob.clone());
+        self.consumed = end;
+        Ok(blob)
+    }
+}
+
+impl From<Span> for WireSpan {
+    fn from(span: Span) -> Self {
+        Self {
+            revision: span.revision,
+            offset: span.offset,
+            size: span.size,
+            digest: span.digest,
+        }
+    }
+}
+
+impl From<WireSpan> for Span {
+    fn from(span: WireSpan) -> Self {
+        Self {
+            revision: span.revision,
+            offset: span.offset,
+            size: span.size,
+            digest: span.digest,
+        }
+    }
+}
+
+fn append_index(data: &mut Vec<u8>, index: &impl Serialize, limit: usize) -> io::Result<()> {
+    let offset = data.len();
+    serde_json::to_writer(
+        IndexWriter {
+            data,
+            remaining: limit,
+        },
+        index,
+    )
+    .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    let size = (data.len() - offset) as u64;
+    data.extend_from_slice(&size.to_le_bytes());
+    Ok(())
+}
+
+struct IndexWriter<'a> {
+    data: &'a mut Vec<u8>,
+    remaining: usize,
+}
+
+impl Write for IndexWriter<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() > self.remaining {
+            return Err(invalid_input("project index exceeds size limit"));
+        }
+        self.data.extend_from_slice(bytes);
+        self.remaining -= bytes.len();
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn read_index_size(tail: &[u8], limit: usize) -> io::Result<usize> {
+    let (_, trailer) = tail
+        .split_last_chunk::<TRAILER_BYTES>()
+        .ok_or_else(|| invalid_data("missing project index length"))?;
+    let length = u64::from_le_bytes(*trailer);
+    if length == 0 || length > limit as u64 {
+        return Err(invalid_data("invalid project index length"));
+    }
+    Ok(length as usize + TRAILER_BYTES)
+}
+
+fn read_index<T: for<'a> Deserialize<'a>>(tail: &[u8], size: usize) -> io::Result<T> {
+    let start = tail
+        .len()
+        .checked_sub(size)
+        .ok_or_else(|| invalid_data("truncated project index"))?;
+    serde_json::from_slice(&tail[start..tail.len() - TRAILER_BYTES])
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
+fn invalid_data(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+fn invalid_input(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message)
+}
+
+fn read_entries<'a, D: serde::Deserializer<'a>>(deserializer: D) -> Result<WireTree, D::Error> {
+    struct Entries;
+
+    impl<'a> serde::de::Visitor<'a> for Entries {
+        type Value = WireTree;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(formatter, "a list of up to {MAX_ENTRIES} project entries")
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'a>>(self, mut seq: A) -> Result<WireTree, A::Error> {
+            let mut entries = Vec::new();
+            while let Some(entry) = seq.next_element::<(String, WireEntry)>()? {
+                if entries.len() == MAX_ENTRIES {
+                    return Err(serde::de::Error::invalid_length(entries.len() + 1, &self));
+                }
+                if entry.0.len() > MAX_PATH_BYTES {
+                    return Err(serde::de::Error::custom("project path exceeds size limit"));
+                }
+                entries.push(entry);
+            }
+            Ok(entries)
+        }
+    }
+
+    deserializer.deserialize_seq(Entries)
+}
+
+mod hex_digest {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(digest: &[u8; 32], serializer: S) -> Result<S::Ok, S::Error> {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut text = [0; 64];
+        let (digits, _) = text.as_chunks_mut::<2>();
+        for (byte, digits) in digest.iter().zip(digits) {
+            digits[0] = HEX[(byte >> 4) as usize];
+            digits[1] = HEX[(byte & 15) as usize];
+        }
+        let value = str::from_utf8(&text).map_err(serde::ser::Error::custom)?;
+        serializer.serialize_str(value)
+    }
+
+    pub fn deserialize<'a, D: Deserializer<'a>>(deserializer: D) -> Result<[u8; 32], D::Error> {
+        let text = <&str>::deserialize(deserializer)?;
+        let mut digest = [0; 32];
+        if text.len() != 64 {
+            return Err(serde::de::Error::custom("invalid file digest length"));
+        }
+        let (digits, _) = text.as_bytes().as_chunks::<2>();
+        for (byte, digits) in digest.iter_mut().zip(digits) {
+            let high = (digits[0] as char).to_digit(16);
+            let low = (digits[1] as char).to_digit(16);
+            let (Some(high), Some(low)) = (high, low) else {
+                return Err(serde::de::Error::custom("invalid file digest digit"));
+            };
+            *byte = ((high << 4) | low) as u8;
+        }
+        Ok(digest)
+    }
+}
+
+#[cfg(test)]
+mod tests;

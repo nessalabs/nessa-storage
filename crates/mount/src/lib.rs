@@ -1,9 +1,11 @@
-//! Exposes an immutable ranged reader as a seekable file in a read-only mount.
+//! Mounts immutable objects as seekable files and exposes writable storage projects.
 
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
+use nessa_storage_project::Workspace;
 use nessa_storage_reader::Reader;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -21,6 +23,40 @@ pub fn mount(reader: Arc<Reader>, filename: &str, mountpoint: &Path) -> io::Resu
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = (reader, filename, mountpoint);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "mounting is available on Linux and macOS",
+        ))
+    }
+}
+
+/// Mounts a project until unmount, polling for peer changes in the background.
+pub fn mount_project(
+    workspace: Arc<Workspace>,
+    mountpoint: &Path,
+    poll: Duration,
+) -> io::Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    return fuse::mount_project(workspace, mountpoint, poll);
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (workspace, mountpoint, poll);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "mounting is available on Linux and macOS",
+        ))
+    }
+}
+
+/// Verifies the mount point is an existing, empty directory and resolves its path.
+pub fn prepare_mountpoint(path: &Path) -> io::Result<PathBuf> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    return fuse::prepare_mountpoint(path);
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = path;
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "mounting is available on Linux and macOS",

@@ -5,7 +5,7 @@
 ## Before changing a feature
 
 1. Read [change size and gates](CODING_STANDARDS.md#change-size-and-gates) and [ownership](CODING_STANDARDS.md#ownership-and-dependencies).
-2. Find the affected layer in the [module map](docs/ARCHITECTURE.md) and the existing rule in [design/features](design/features). Start with [reading a remote object](design/features/storage/reads.md) for the example.
+2. Find the affected layer in the [module map](docs/ARCHITECTURE.md) and the existing rule in [design/features](design/features). Follow the [single-object read](design/features/storage/reads.md) or [writable project](design/features/storage/projects.md) plan.
 3. For a full change, follow [rules and evidence](CODING_STANDARDS.md#rules-and-evidence) and [ordering and failure](CODING_STANDARDS.md#ordering-and-failure) before implementing it. Review [external effects](CODING_STANDARDS.md#external-effects) when adding an adapter.
 4. For a dependency, support tool or CI change, read [dependency review](CODING_STANDARDS.md#dependency-review) and [public repository hygiene](CODING_STANDARDS.md#public-repository-hygiene).
 
@@ -15,4 +15,4 @@ Follow the [setup and command reference](README.md#development). Use `just test 
 
 ## Before handoff
 
-Follow [review and completion](CODING_STANDARDS.md#review-and-completion). Include the revision checked, the scenarios exercised, any real services or devices used, and any remaining gaps. Reconcile the [module map](docs/ARCHITECTURE.md), the [read design](docs/design.md) and affected [state pages](docs/state/README.md).
+Follow [review and completion](CODING_STANDARDS.md#review-and-completion). Include the revision checked, the scenarios exercised, any real services or devices used, and any remaining gaps. Reconcile the [module map](docs/ARCHITECTURE.md), the [storage design](docs/design.md) and affected [state pages](docs/state/README.md).

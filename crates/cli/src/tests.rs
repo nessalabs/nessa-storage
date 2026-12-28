@@ -87,10 +87,13 @@ struct Fixture {
 
 impl Fixture {
     fn run(&mut self, args: &[&str]) -> ExitCode {
-        let command =
+        let Command::Object(command) =
             Cli::try_parse_from(["nessa-storage"].into_iter().chain(args.iter().copied()))
                 .unwrap()
-                .command;
+                .command
+        else {
+            panic!("expected an object command");
+        };
         CommandRunner {
             opener: &self.opener,
             mount: &self.mount,

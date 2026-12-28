@@ -10,10 +10,21 @@ import sys
 
 WORKSPACE_EDGES = {
     "core": set(),
+    "project": {"core"},
     "reader": {"core"},
-    "s3": {"core", "reader"},
-    "mount": {"core", "reader"},
-    "cli": {"core", "reader", "s3", "mount"},
+    "records": {"project"},
+    "journal": {"project", "records"},
+    "s3": {"core", "reader", "project", "records"},
+    "mount": {"core", "reader", "project"},
+    "cli": {"core", "reader", "s3", "mount", "project", "journal"},
+}
+
+REGISTRY_EDGES = {
+    "core": set(),
+    "project": {"sha2"},
+    "reader": {"lru"},
+    "records": {"serde", "serde_json"},
+    "journal": {"tempfile"},
 }
 
 DOMAIN_EFFECTS = re.compile(
@@ -53,15 +64,19 @@ def main():
         present.add(layer)
         for dependency in package["dependencies"]:
             name = dependency["name"]
+            kind = dependency["kind"] or "normal"
             path = dependency.get("path")
             if path:
                 allowed = layers.get(Path(path)) in WORKSPACE_EDGES[layer]
-            elif layer == "reader":
-                allowed = name == "lru" and (dependency["source"] or "").startswith("registry+")
+            elif layer in REGISTRY_EDGES:
+                allowed = (
+                    name in REGISTRY_EDGES[layer]
+                    and (dependency["source"] or "").startswith("registry+")
+                    and (layer != "journal" or kind == "dev")
+                )
             else:
-                allowed = layer != "core"
+                allowed = True
             if not allowed:
-                kind = dependency["kind"] or "normal"
                 errors.append(f"{manifest_label}: {kind} dependency {name} is forbidden")
 
         if layer == "core":

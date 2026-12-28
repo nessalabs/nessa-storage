@@ -8,7 +8,10 @@ rust-version = "1.97"
 aws-sdk-s3 = { version = "1.167.0", default-features = false, features = ["default-https-client", "http-1x", "rt-tokio"] }
 aws-smithy-runtime-api = "1.23.1"
 aws-smithy-types = "1.10.1"
+lru = { version = "0.19.2", default-features = false }
 nessa-storage-core = { path = "../core" }
+nessa-storage-project = { path = "../project" }
+nessa-storage-records = { path = "../records" }
 nessa-storage-reader = { path = "../reader" }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time"] }
 url = "2"

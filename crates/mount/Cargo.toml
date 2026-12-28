@@ -6,6 +6,7 @@ rust-version = "1.97"
 
 [dependencies]
 nessa-storage-core = { path = "../core" }
+nessa-storage-project = { path = "../project" }
 nessa-storage-reader = { path = "../reader" }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]

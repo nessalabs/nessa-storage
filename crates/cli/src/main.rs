@@ -14,6 +14,7 @@ use nessa_storage_reader::Reader;
 use nessa_storage_s3::{S3Object, S3Settings};
 
 mod commands;
+mod project;
 
 #[cfg(test)]
 mod tests;
@@ -29,7 +30,7 @@ const MAX_PROBE_OFFSETS: usize = 256;
 const MAX_PROBE_BYTES: u64 = 256 * 1024 * 1024;
 
 #[derive(Parser)]
-#[command(version, about = "Read data from an S3 object by byte range")]
+#[command(version, about = "Read S3 objects and work with shared S3 projects")]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -37,6 +38,17 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    #[command(flatten)]
+    Object(ObjectCommand),
+    /// Mount a shared S3 project or inspect its history.
+    Project {
+        #[command(subcommand)]
+        command: project::ProjectCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum ObjectCommand {
     /// Mount a single S3 object as a read-only file in the foreground.
     Mount {
         #[arg(value_name = "S3_URI")]
@@ -144,13 +156,17 @@ fn aws_settings(mut lookup: impl FnMut(&str) -> Option<OsString>) -> io::Result<
     )
 }
 
+impl S3Opener {
+    fn settings(&self) -> io::Result<&S3Settings> {
+        self.0
+            .as_ref()
+            .map_err(|error| io::Error::new(error.kind(), error.to_string()))
+    }
+}
+
 impl SourceOpener for S3Opener {
     fn open(&self, location: &ObjectLocation) -> io::Result<OpenedSource> {
-        let settings = self
-            .0
-            .as_ref()
-            .map_err(|error| io::Error::new(error.kind(), error.to_string()))?;
-        let object = S3Object::open(location, settings)?;
+        let object = S3Object::open(location, self.settings()?)?;
         Ok(OpenedSource {
             size: object.size(),
             source: Arc::new(object),
@@ -176,14 +192,25 @@ impl Clock for SystemClock {
 
 fn main() -> ExitCode {
     let command = Cli::parse().command;
-    CommandRunner {
-        opener: &S3Opener(aws_settings(|name| env::var_os(name))),
-        mount: &FuseMount,
-        clock: &SystemClock(Instant::now()),
-        stdout: &mut io::stdout(),
-        stderr: &mut io::stderr(),
+    let opener = S3Opener(aws_settings(|name| env::var_os(name)));
+    match command {
+        Command::Object(command) => CommandRunner {
+            opener: &opener,
+            mount: &FuseMount,
+            clock: &SystemClock(Instant::now()),
+            stdout: &mut io::stdout(),
+            stderr: &mut io::stderr(),
+        }
+        .run(command),
+        Command::Project { command } => {
+            let result = project::execute(
+                command,
+                &project::native::Native(&opener),
+                &mut io::stdout(),
+            );
+            commands::exit(result, &mut io::stderr())
+        }
     }
-    .run(command)
 }
 
 #[cfg(test)]
@@ -213,7 +240,7 @@ mod settings_tests {
 
     #[test]
     fn invalid_location_precedes_settings_error() {
-        let command = Cli::parse_from([
+        let Command::Object(command) = Cli::parse_from([
             "nessa-storage",
             "read",
             "invalid-uri",
@@ -222,7 +249,10 @@ mod settings_tests {
             "--length",
             "1",
         ])
-        .command;
+        .command
+        else {
+            panic!("expected an object command");
+        };
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         let exit = CommandRunner {

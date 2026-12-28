@@ -8,6 +8,7 @@ use aws_sdk_s3::{
     Client, Config,
     config::{Credentials, Region, StalledStreamProtectionConfig},
     error::SdkError,
+    primitives::ByteStream,
 };
 use aws_smithy_runtime_api::{
     box_error::BoxError,
@@ -30,8 +31,8 @@ pub(super) struct Metadata {
 }
 
 pub(super) struct AwsTransport {
-    client: Client,
-    runtime: RequestRuntime,
+    pub(super) client: Client,
+    pub(super) runtime: RequestRuntime,
 }
 
 impl AwsTransport {
@@ -72,7 +73,8 @@ impl AwsTransport {
 
     pub fn read_range(
         &self,
-        location: &ObjectLocation,
+        bucket: &str,
+        key: &str,
         etag: &str,
         range: Range<u64>,
         size: u64,
@@ -85,14 +87,14 @@ impl AwsTransport {
         let request = self
             .client
             .get_object()
-            .bucket(location.bucket())
-            .key(location.key())
+            .bucket(bucket)
+            .key(key)
             .range(format!("bytes={start}-{last}"))
             .if_match(etag);
         let etag = etag.to_owned();
 
         self.runtime.run(async move {
-            let mut response = request
+            let response = request
                 .customize()
                 .interceptor(RequirePartialContent)
                 .send()
@@ -106,32 +108,38 @@ impl AwsTransport {
             if response.content_range() != Some(expected_range.as_str()) {
                 return Err(invalid_data("S3 returned an unexpected Content-Range"));
             }
-            if response.content_length() != i64::try_from(length).ok() {
-                return Err(invalid_data("S3 returned an unexpected Content-Length"));
-            }
-
-            let mut bytes = Vec::new();
-            while let Some(chunk) = response.body.next().await {
-                let chunk =
-                    chunk.map_err(|_| invalid_data("S3 response body ended with an error"))?;
-                if chunk.len() > length - bytes.len() {
-                    return Err(invalid_data("S3 response body exceeds the requested range"));
-                }
-                bytes.try_reserve(chunk.len()).map_err(io::Error::other)?;
-                bytes.extend_from_slice(&chunk);
-            }
-            if bytes.len() != length {
-                return Err(invalid_data(
-                    "S3 response body is shorter than the requested range",
-                ));
-            }
-            Ok(bytes)
+            range_body(response.content_length(), response.body, length).await
         })
     }
 }
 
+pub(super) async fn range_body(
+    content_length: Option<i64>,
+    mut body: ByteStream,
+    length: usize,
+) -> io::Result<Vec<u8>> {
+    if content_length != i64::try_from(length).ok() {
+        return Err(invalid_data("S3 returned an unexpected Content-Length"));
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = body.next().await {
+        let chunk = chunk.map_err(|_| invalid_data("S3 response body ended with an error"))?;
+        if chunk.len() > length - bytes.len() {
+            return Err(invalid_data("S3 response body exceeds the requested range"));
+        }
+        bytes.try_reserve(chunk.len()).map_err(io::Error::other)?;
+        bytes.extend_from_slice(&chunk);
+    }
+    if bytes.len() != length {
+        return Err(invalid_data(
+            "S3 response body is shorter than the requested range",
+        ));
+    }
+    Ok(bytes)
+}
+
 #[derive(Debug)]
-struct RequirePartialContent;
+pub(super) struct RequirePartialContent;
 
 impl Intercept for RequirePartialContent {
     fn name(&self) -> &'static str {
@@ -191,6 +199,14 @@ impl S3Settings {
         })
     }
 
+    pub fn endpoint(&self) -> Option<&str> {
+        self.endpoint.as_ref().map(Url::as_str)
+    }
+
+    pub fn region(&self) -> &str {
+        self.region.as_ref()
+    }
+
     fn client(&self) -> Client {
         let mut config = Config::builder()
             .behavior_version_latest()
@@ -231,7 +247,7 @@ fn validate_endpoint(value: &str) -> io::Result<Url> {
     Ok(endpoint)
 }
 
-fn is_strong_etag(value: &str) -> bool {
+pub(super) fn is_strong_etag(value: &str) -> bool {
     value
         .strip_prefix('"')
         .and_then(|value| value.strip_suffix('"'))
@@ -243,11 +259,11 @@ fn is_strong_etag(value: &str) -> bool {
         })
 }
 
-fn invalid_data(message: &'static str) -> io::Error {
+pub(super) fn invalid_data(message: &'static str) -> io::Error {
     io::Error::new(ErrorKind::InvalidData, message)
 }
 
-fn request_error<E>(
+pub(super) fn request_error<E>(
     operation: &'static str,
     error: SdkError<E, aws_sdk_s3::config::http::HttpResponse>,
 ) -> io::Error {

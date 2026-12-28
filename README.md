@@ -1,17 +1,60 @@
 # Nessa Storage
 
-Open a cloud object as a normal, seekable file. An editor can jump to a frame in a video while the source stays in S3. Nessa fetches aligned byte ranges on demand and keeps a bounded cache in memory.
+Mount a versioned project on two machines and edit it with ordinary filesystem tools. For large source media, mount a single S3 object as a read-only file and seek through it on demand.
 
-**Early prototype.** Each mount exposes one read-only object. Keep project files, render caches and exports in a writable directory elsewhere. Folder mounts, shared edits, background sync and Windows support are future work.
+**Early prototype.** Use disposable projects and trusted collaborators. The writable CLI has been exercised on Linux with FUSE and an S3 emulator. The macOS launcher handles single objects. Windows support is pending.
 
 ## Try it on Linux
 
-Use Rust 1.97 or newer, a C toolchain, CMake, and FUSE 3 with access to `/dev/fuse`. On macOS 14 or newer, follow the [macFUSE and SwiftUI launcher instructions](apps/macos/README.md).
+Use Rust 1.97 or newer, a C toolchain, CMake, and FUSE 3 with access to `/dev/fuse`. On macOS 14 or newer, see the [macFUSE and SwiftUI launcher instructions](apps/macos/README.md).
 
-Set `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` in the launching environment. Use short-lived, read-only credentials scoped to the object and set `AWS_SESSION_TOKEN` for temporary credentials. `AWS_REGION` defaults to `us-east-1`. The client reads these variables once and does not load profiles or renew credentials. For a trusted S3-compatible service, set `AWS_ENDPOINT_URL` to its HTTPS endpoint. Overrides use path-style addressing. Plain HTTP is restricted to loopback.
+Set `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` in the launching environment. Use short-lived credentials scoped to the example you run and set `AWS_SESSION_TOKEN` for temporary credentials. `AWS_REGION` defaults to `us-east-1`. The client reads these variables once and does not load profiles or renew credentials. For a trusted S3-compatible service, set `AWS_ENDPOINT_URL` to its HTTPS endpoint. Overrides use path-style addressing. Plain HTTP is restricted to loopback.
 
 ```sh
 cargo build --release --locked -p nessa-storage
+```
+
+## Share a project
+
+Use an existing bucket and a fresh prefix. The project stores its own revision objects under `.nessa/revisions/`. It cannot import an existing folder of S3 keys. Give each writer permission to list this prefix, read revisions and create new revisions. Require conditional creation with `If-None-Match: *` and prevent deletion and unconditional overwrite. The backend must offer strongly consistent reads and lexicographic listing. Existing revisions may contain bytes needed by the latest version. Exclude them from expiration policies.
+
+Run this in a terminal on each machine. Set `agent=bob` on the second one. Give each writer a unique name and a private, persistent journal outside the mount. On an ephemeral machine, a journal on ephemeral disk will disappear with the machine.
+
+```sh
+agent=alice
+project=s3://example-bucket/projects/demo
+state="$HOME/.local/state/nessa-storage/$agent"
+mkdir -p "$HOME/nessa-project"
+mkdir -m 700 -p "$state"
+./target/release/nessa-storage project mount "$project" "$HOME/nessa-project" \
+  --agent "$agent" --journal "$state/demo.pending"
+```
+
+In another terminal, save a file on Alice's machine. Reopen it on Bob's after it syncs.
+
+```sh
+mkdir -p "$HOME/nessa-project/src"
+printf 'fn main() {}\n' > "$HOME/nessa-project/src/main.rs"
+```
+
+A successful file flush on close records pending edits locally. The mount checks for work every 100 ms by default, plus request time. Shorter intervals with `--poll-ms` cost more requests even when idle. A successful `fsync` on the file waits for publication. Check errors on both close and fsync. Close files and use Ctrl+C to unmount. Keep the journal after any failure. To retry, remount with the same project, endpoint, agent and journal.
+
+If both writers open the same version of `src/main.rs` and save different bytes, the first published edit keeps the name. The other becomes a sibling such as `src/main.rs.conflict-bob`. Both machines see both files. Review and merge them manually. An editor that replaces a file by renaming a temporary file uses the destination visible at rename time. A change already visible then can be replaced without a conflict copy. Previous published bytes remain in history.
+
+```sh
+./target/release/nessa-storage project log s3://example-bucket/projects/demo --limit 10
+./target/release/nessa-storage project cat s3://example-bucket/projects/demo src/main.rs
+```
+
+Add `--revision N` to `project cat` to read a file from a revision shown by the log. A revision can batch several saves. A file must exist at the selected revision.
+
+Projects support directories and regular files up to **16 MiB per file**, **32 MiB of pending file payload** and **16,384 entries**. Use them for small trees. File reads can fetch an entire project file. Keep large originals on the streaming mount below. See [project semantics and measurements](docs/design.md#shared-workspaces) for failure cases and limits.
+
+## Stream a single object
+
+Use read-only access to the source.
+
+```sh
 mkdir -p "$HOME/nessa-media"
 ./target/release/nessa-storage mount s3://example-bucket/media/clip.mov "$HOME/nessa-media"
 ```
@@ -35,10 +78,11 @@ Both `mount` and `probe` accept `--block-size` and `--cache-bytes` in bytes. The
 
 ```sh
 cargo test --locked --workspace
+./scripts/project-smoke.sh
 ./scripts/floci-media-smoke.sh
 ```
 
-The Linux smoke test also requires Docker Engine 28 or newer, FFmpeg, Python 3 with boto3, curl and the standard Linux command-line utilities including `fusermount3`. It starts an isolated [Floci](https://github.com/floci-io/floci) container on loopback, uploads a generated silent MOV, checks the bytes and read-only mount, compares three decoded frames against the original, and checks that the mount transferred less than the full object. The temporary media and container are removed on exit.
+The [project test](scripts/project-smoke.py) checks two real Linux mounts, historical reads, independent saves, conflicts and remount. It also measures local and peer-visible latency. The Linux smoke tests require Docker Engine 28 or newer, FFmpeg, Python 3 with boto3, curl and the standard Linux command-line utilities including `fusermount3`. The media test starts an isolated [Floci](https://github.com/floci-io/floci) container on loopback, uploads a generated silent MOV, checks the bytes and read-only mount, compares three decoded frames against the original, and checks that the mount transferred less than the full object. The temporary media and container are removed on exit.
 
 See [read semantics, design references and performance experiments](docs/design.md) for how the reader works and what to measure next.
 
@@ -59,11 +103,12 @@ just test unit
 | `just test plan` | Inspect the feature rules |
 | `just test spec` | Run Nextest and verify fresh evidence at a clean Git revision, including a missing-scenario negative control |
 | `just test ci` | Check architecture, formatting, Clippy, spec evidence and doctests |
-| `just test integration` | Exercise a Linux kernel mount, an isolated S3 emulator and video seeks |
+| `just test projects` | Run the two-writer FUSE test with isolated Floci |
+| `just test integration` | Run kernel, S3, media and project tests |
 | `just test all` | Combine the Rust CI and Linux integration checks |
 | `just test swift` | Check Swift boundaries and run the launcher domain and application scenarios with Swift 6 |
 | `just up` and `just down` | Start and remove the disposable development Floci container on `127.0.0.1:4566` |
 
 Use `just up` for interactive experiments with Docker Engine 28 or newer. Earlier versions have a [localhost publishing limitation](https://docs.docker.com/engine/network/port-publishing/). Its storage is temporary and `just down` discards its contents. For that emulator only, use a dedicated shell with `AWS_ENDPOINT_URL=http://127.0.0.1:4566`, `AWS_ACCESS_KEY_ID=test`, `AWS_SECRET_ACCESS_KEY=test` and `AWS_REGION=us-east-1`. The integration suite starts separate instances on ephemeral ports and supplies its own credentials. It does not require `just up`.
 
-The Swift suite runs separately on Linux and macOS. The desktop executable requires macOS. See [contributor guidance](AGENTS.md), [the module map](docs/ARCHITECTURE.md) and [the read specification](design/features/storage/reads.md) before changing behavior.
+The Swift suite runs separately on Linux and macOS. The desktop executable requires macOS. See [contributor guidance](AGENTS.md), [the module map](docs/ARCHITECTURE.md) and the [read](design/features/storage/reads.md) and [project](design/features/storage/projects.md) specifications before changing behavior.

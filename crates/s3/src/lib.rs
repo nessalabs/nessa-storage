@@ -1,9 +1,10 @@
-//! Read-only, version-checked byte range access to an S3 object.
+//! Version-checked S3 byte ranges and immutable project revisions.
 //!
-//! Each HEAD or range GET has a 30-second deadline, including retries and
+//! Each request has a 30-second deadline, including retries and
 //! response streaming.
 
 mod aws;
+mod project;
 mod runtime;
 
 #[cfg(test)]
@@ -15,6 +16,7 @@ use nessa_storage_core::ObjectLocation;
 use nessa_storage_reader::RangeSource;
 
 pub use aws::S3Settings;
+pub use project::{S3Project, validate_project_location};
 
 use aws::AwsTransport;
 
@@ -65,7 +67,12 @@ impl RangeSource for S3Object {
             return Ok(Vec::new());
         }
 
-        self.transport
-            .read_range(&self.location, &self.etag, start..end, self.size)
+        self.transport.read_range(
+            self.location.bucket(),
+            self.location.key(),
+            &self.etag,
+            start..end,
+            self.size,
+        )
     }
 }

@@ -1,0 +1,752 @@
+use std::collections::BTreeMap;
+use std::io::{self, ErrorKind};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+use nessa_storage_project::{
+    Blob, Entry, Journal, Pending, Publish, Snapshot, Span, Store, Tree, Workspace, local_blob,
+};
+
+#[derive(Default)]
+struct MemoryJournal {
+    pending: Mutex<Option<Pending>>,
+    unavailable: AtomicBool,
+    saves: AtomicUsize,
+    clears: AtomicUsize,
+}
+
+impl Journal for MemoryJournal {
+    fn load(&self) -> io::Result<Option<Pending>> {
+        Ok(self.pending.lock().unwrap().clone())
+    }
+
+    fn save(&self, pending: &Pending) -> io::Result<()> {
+        if self.unavailable.load(Ordering::SeqCst) {
+            return Err(io::Error::other("journal unavailable"));
+        }
+        *self.pending.lock().unwrap() = Some(pending.clone());
+        self.saves.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn clear(&self) -> io::Result<()> {
+        *self.pending.lock().unwrap() = None;
+        self.clears.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct MemoryStore {
+    history: Mutex<History>,
+    outcome: Mutex<Option<NextPublish>>,
+    next_probe: Mutex<Option<ProbeGate>>,
+    latest_calls: AtomicUsize,
+    competing: AtomicBool,
+    revisions_unavailable: AtomicBool,
+    queries: Mutex<Vec<u64>>,
+}
+
+#[derive(Default)]
+struct History {
+    snapshots: BTreeMap<u64, Snapshot>,
+    contents: BTreeMap<Span, Arc<[u8]>>,
+}
+
+struct ProbeGate {
+    started: SyncSender<()>,
+    resume: Receiver<()>,
+}
+
+enum NextPublish {
+    Fail,
+    LostReply {
+        advance_head: bool,
+        hide_revisions: bool,
+    },
+    Block {
+        started: SyncSender<()>,
+        resume: Receiver<()>,
+    },
+}
+
+impl History {
+    fn insert(&mut self, candidate: &Snapshot) -> Snapshot {
+        let mut snapshot = candidate.clone();
+        let mut offset = 0;
+        for entry in snapshot.tree.values_mut() {
+            let Entry::File {
+                blob: blob @ Blob::Local { .. },
+                ..
+            } = entry
+            else {
+                continue;
+            };
+            let Blob::Local { data, digest } = blob else {
+                unreachable!()
+            };
+            let span = Span {
+                revision: candidate.revision,
+                offset,
+                size: data.len() as u64,
+                digest: *digest,
+            };
+            self.contents.insert(span, data.clone());
+            offset += span.size;
+            *blob = Blob::Stored(span);
+        }
+        assert!(
+            self.snapshots
+                .insert(snapshot.revision, snapshot.clone())
+                .is_none()
+        );
+        snapshot
+    }
+}
+
+impl Store for MemoryStore {
+    fn latest(&self) -> io::Result<Snapshot> {
+        self.latest_calls.fetch_add(1, Ordering::SeqCst);
+        let history = self.history.lock().unwrap();
+        Ok(history
+            .snapshots
+            .last_key_value()
+            .map_or_else(Snapshot::empty, |(_, snapshot)| snapshot.clone()))
+    }
+
+    fn revision(&self, revision: u64) -> io::Result<Option<Snapshot>> {
+        self.queries.lock().unwrap().push(revision);
+        if let Some(gate) = self.next_probe.lock().unwrap().take() {
+            gate.started.send(()).unwrap();
+            gate.resume.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
+        if self.revisions_unavailable.load(Ordering::SeqCst) {
+            return Err(io::Error::other("revision unavailable"));
+        }
+        Ok(self
+            .history
+            .lock()
+            .unwrap()
+            .snapshots
+            .get(&revision)
+            .cloned())
+    }
+
+    fn publish(&self, candidate: &Snapshot) -> io::Result<Publish> {
+        let outcome = self.outcome.lock().unwrap().take();
+        let mut lost_reply = None;
+        match outcome {
+            Some(NextPublish::Fail) => return Err(io::Error::other("publish unavailable")),
+            Some(NextPublish::LostReply {
+                advance_head,
+                hide_revisions,
+            }) => {
+                lost_reply = Some((advance_head, hide_revisions));
+            }
+            Some(NextPublish::Block { started, resume }) => {
+                started.send(()).unwrap();
+                resume.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+            None => {}
+        }
+        let mut history = self.history.lock().unwrap();
+        if history.snapshots.contains_key(&candidate.revision) {
+            return Ok(Publish::Occupied);
+        }
+        if self.competing.load(Ordering::SeqCst) {
+            let mut peer = history
+                .snapshots
+                .last_key_value()
+                .map_or_else(Snapshot::empty, |(_, snapshot)| snapshot.clone());
+            peer.revision = candidate.revision;
+            peer.author = "peer".into();
+            peer.tree
+                .insert("peer".into(), file(&peer.revision.to_le_bytes()));
+            history.insert(&peer);
+            return Ok(Publish::Occupied);
+        }
+        let snapshot = history.insert(candidate);
+        if let Some((advance_head, hide_revisions)) = lost_reply {
+            if advance_head {
+                let mut newer = snapshot.clone();
+                newer.revision += 1;
+                newer.author = "peer".into();
+                newer.tree.insert("main".into(), file(b"peer update"));
+                history.insert(&newer);
+            }
+            self.revisions_unavailable
+                .store(hide_revisions, Ordering::SeqCst);
+            return Err(io::Error::new(ErrorKind::TimedOut, "lost publish reply"));
+        }
+        Ok(Publish::Created(snapshot))
+    }
+
+    fn read(&self, span: Span) -> io::Result<Arc<[u8]>> {
+        self.history
+            .lock()
+            .unwrap()
+            .contents
+            .get(&span)
+            .cloned()
+            .ok_or_else(|| io::Error::new(ErrorKind::NotFound, "missing span"))
+    }
+}
+
+fn open(store: &Arc<MemoryStore>, journal: &Arc<MemoryJournal>, author: &str) -> Workspace {
+    Workspace::open(store.clone(), journal.clone(), author.into()).unwrap()
+}
+
+fn file(data: &[u8]) -> Entry {
+    Entry::File {
+        blob: local_blob(data.to_vec()),
+        executable: false,
+    }
+}
+
+fn save(workspace: &Workspace, path: &str, data: &[u8]) {
+    workspace
+        .edit(|tree| {
+            tree.insert(path.into(), file(data));
+            Ok(())
+        })
+        .unwrap();
+}
+
+fn assert_file(workspace: &Workspace, path: &str, expected: &[u8]) {
+    let tree = workspace.tree();
+    let Entry::File { blob, .. } = &tree[path] else {
+        panic!("expected file at {path}")
+    };
+    assert_eq!(&*workspace.read(blob).unwrap(), expected);
+}
+
+#[test]
+fn spec_project_003_competing_writers() {
+    let store = Arc::new(MemoryStore::default());
+    let alice = open(&store, &Arc::default(), "alice");
+    let bob = open(&store, &Arc::default(), "bob");
+    save(&alice, "main", b"alice");
+    save(&bob, "main", b"bob");
+    save(&bob, "other", b"separate");
+    assert_eq!(alice.sync().unwrap(), 1);
+
+    let mut conflicts = Vec::new();
+    assert_eq!(
+        bob.sync_reporting_conflicts(|paths| conflicts.extend_from_slice(paths))
+            .unwrap(),
+        2
+    );
+    assert_eq!(conflicts, ["main.conflict-bob"]);
+    assert!(!bob.dirty());
+    assert_eq!(alice.sync().unwrap(), 2);
+    assert_file(&alice, "main", b"alice");
+    assert_file(&alice, "main.conflict-bob", b"bob");
+    assert_file(&alice, "other", b"separate");
+    let first = store.revision(1).unwrap().unwrap();
+    let second = store.revision(2).unwrap().unwrap();
+    let Entry::File {
+        blob: Blob::Stored(span),
+        ..
+    } = second.tree["main"]
+    else {
+        panic!()
+    };
+    assert_eq!(span.revision, 1);
+    assert_eq!(first.tree["main"], second.tree["main"]);
+}
+
+#[test]
+fn spec_project_003_lost_reply() {
+    let store = Arc::new(MemoryStore::default());
+    let journal = Arc::new(MemoryJournal::default());
+    let workspace = open(&store, &journal, "alice");
+    save(&workspace, "main", b"written at revision one");
+    *store.outcome.lock().unwrap() = Some(NextPublish::LostReply {
+        advance_head: true,
+        hide_revisions: false,
+    });
+    assert_eq!(workspace.sync().unwrap(), 2);
+    assert!(!workspace.dirty());
+    assert!(journal.load().unwrap().is_none());
+    assert_eq!(*store.queries.lock().unwrap(), [1]);
+    assert_eq!(workspace.tree().len(), 1);
+    assert_file(&workspace, "main", b"peer update");
+    assert_eq!(
+        store.revision(1).unwrap().unwrap().tree["main"],
+        file(b"written at revision one")
+    );
+}
+
+#[test]
+fn spec_project_003_overlapping_save() {
+    let store = Arc::new(MemoryStore::default());
+    let journal = Arc::new(MemoryJournal::default());
+    let workspace = Arc::new(open(&store, &journal, "alice"));
+    save(&workspace, "main", b"first");
+
+    let (started, publishing) = sync_channel(0);
+    let (resume, paused) = sync_channel(0);
+    *store.outcome.lock().unwrap() = Some(NextPublish::Block {
+        started,
+        resume: paused,
+    });
+    let syncing = {
+        let workspace = workspace.clone();
+        thread::spawn(move || workspace.sync())
+    };
+    publishing.recv_timeout(Duration::from_secs(5)).unwrap();
+    let attempt = journal.load().unwrap().unwrap().attempt.unwrap();
+    assert_eq!(attempt.revision, 1);
+    assert_eq!(attempt.tree["main"], file(b"first"));
+
+    assert_file(&workspace, "main", b"first");
+    save(&workspace, "main", b"second");
+    save(&workspace, "main", b"third");
+    save(&workspace, "other", b"later");
+    assert_file(&workspace, "main", b"third");
+    resume.send(()).unwrap();
+    assert_eq!(syncing.join().unwrap().unwrap(), 1);
+    let pending = journal.load().unwrap().unwrap();
+    assert_eq!(pending.base.revision, 1);
+    assert_eq!(pending.local["main"], file(b"third"));
+    assert!(pending.attempt.is_none());
+    assert!(workspace.dirty());
+    assert_eq!(workspace.sync().unwrap(), 2);
+    assert!(!workspace.dirty());
+    assert_eq!(workspace.tree().len(), 2);
+    assert_file(&workspace, "main", b"third");
+    assert_file(&workspace, "other", b"later");
+    assert_eq!(
+        store.revision(1).unwrap().unwrap().tree["main"],
+        file(b"first")
+    );
+}
+
+#[test]
+fn spec_project_003_failed_publish() {
+    let store = Arc::new(MemoryStore::default());
+    let journal = Arc::new(MemoryJournal::default());
+    let workspace = open(&store, &journal, "alice");
+    save(&workspace, "main", b"durable local");
+
+    *store.outcome.lock().unwrap() = Some(NextPublish::Fail);
+    assert_eq!(workspace.sync().unwrap_err().kind(), ErrorKind::Other);
+    assert!(workspace.dirty());
+    assert_eq!(workspace.revision(), 0);
+    assert_file(&workspace, "main", b"durable local");
+    let pending = journal.load().unwrap().unwrap();
+    assert_eq!(pending.local["main"], file(b"durable local"));
+    assert_eq!(pending.attempt.unwrap().revision, 1);
+    assert_eq!(workspace.sync().unwrap(), 1);
+    assert!(!workspace.dirty());
+    assert!(journal.load().unwrap().is_none());
+}
+
+#[test]
+fn restart_reconciles_exact_attempt_and_keeps_later_local_save() {
+    let store = Arc::new(MemoryStore::default());
+    let journal = Arc::new(MemoryJournal::default());
+    {
+        let workspace = open(&store, &journal, "alice");
+        save(&workspace, "main", b"first");
+        *store.outcome.lock().unwrap() = Some(NextPublish::LostReply {
+            advance_head: true,
+            hide_revisions: true,
+        });
+        assert_eq!(workspace.sync().unwrap_err().kind(), ErrorKind::TimedOut);
+        save(&workspace, "main", b"after lost reply");
+    }
+
+    let workspace = open(&store, &journal, "alice");
+    assert_eq!(workspace.revision(), 0);
+    assert_file(&workspace, "main", b"after lost reply");
+    store.revisions_unavailable.store(false, Ordering::SeqCst);
+    let mut conflicts = Vec::new();
+    assert_eq!(
+        workspace
+            .sync_reporting_conflicts(|paths| conflicts.extend_from_slice(paths))
+            .unwrap(),
+        3
+    );
+    assert_eq!(*store.queries.lock().unwrap(), [1, 1]);
+    assert_eq!(conflicts, ["main.conflict-alice"]);
+    assert_file(&workspace, "main", b"peer update");
+    assert_file(&workspace, "main.conflict-alice", b"after lost reply");
+    assert!(journal.load().unwrap().is_none());
+}
+
+#[test]
+fn publish_requires_successful_attempt_journaling() {
+    let store = Arc::new(MemoryStore::default());
+    let journal = Arc::new(MemoryJournal::default());
+    let workspace = open(&store, &journal, "alice");
+    save(&workspace, "main", b"first");
+    journal.unavailable.store(true, Ordering::SeqCst);
+    assert_eq!(
+        workspace.sync().unwrap_err().to_string(),
+        "journal unavailable"
+    );
+    assert_eq!(store.latest().unwrap().revision, 0);
+    assert_eq!(journal.load().unwrap().unwrap().attempt, None);
+    journal.unavailable.store(false, Ordering::SeqCst);
+    assert_eq!(workspace.sync().unwrap(), 1);
+}
+
+#[test]
+fn stage_applies_sparse_edits_to_current_tree() {
+    let store = Arc::new(MemoryStore::default());
+    let workspace = open(&store, &Arc::default(), "alice");
+    save(&workspace, "main", b"old");
+    save(&workspace, "unrelated", b"keep it");
+    let starting = Tree::from([("main".into(), file(b"old"))]);
+    let desired = Tree::from([("main".into(), file(b"new"))]);
+    assert!(workspace.stage(&starting, &desired).unwrap().is_empty());
+    assert_file(&workspace, "main", b"new");
+    assert_file(&workspace, "unrelated", b"keep it");
+}
+
+#[test]
+fn collision_preserves_latest_pending_save_under_one_sibling() {
+    let store = Arc::new(MemoryStore::default());
+    let alice = open(&store, &Arc::default(), "alice");
+    let bob = Arc::new(open(&store, &Arc::default(), "bob"));
+    save(&alice, "main", b"alice");
+    save(&bob, "main", b"bob first");
+
+    let (started, publishing) = sync_channel(0);
+    let (resume, paused) = sync_channel(0);
+    *store.outcome.lock().unwrap() = Some(NextPublish::Block {
+        started,
+        resume: paused,
+    });
+    let syncing = {
+        let bob = bob.clone();
+        thread::spawn(move || bob.sync())
+    };
+    publishing.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(alice.sync().unwrap(), 1);
+    save(&bob, "main", b"bob second");
+    save(&bob, "main", b"bob third");
+    resume.send(()).unwrap();
+    assert_eq!(syncing.join().unwrap().unwrap(), 2);
+    assert_eq!(bob.tree().len(), 2);
+    assert_file(&bob, "main", b"alice");
+    assert_file(&bob, "main.conflict-bob", b"bob third");
+    assert!(!bob.dirty());
+}
+
+#[test]
+fn isolated_peer_saves_require_one_probe_and_no_listing() {
+    let store = Arc::new(MemoryStore::default());
+    let reader = open(&store, &Arc::default(), "reader");
+    let writer = open(&store, &Arc::default(), "writer");
+    assert_eq!(reader.sync().unwrap(), 0);
+
+    save(&writer, "main", b"one");
+    assert_eq!(writer.sync().unwrap(), 1);
+    assert_eq!(reader.sync().unwrap(), 1);
+    assert_file(&reader, "main", b"one");
+    assert_eq!(reader.sync().unwrap(), 1);
+
+    save(&writer, "main", b"two");
+    assert_eq!(writer.sync().unwrap(), 2);
+    assert_eq!(reader.sync().unwrap(), 2);
+    assert_file(&reader, "main", b"two");
+    assert_eq!(*store.queries.lock().unwrap(), [1, 1, 2, 2]);
+    assert_eq!(store.latest_calls.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn consecutive_successful_probes_catch_up_to_head() {
+    let store = Arc::new(MemoryStore::default());
+    let reader = open(&store, &Arc::default(), "reader");
+    let writer = open(&store, &Arc::default(), "writer");
+    for revision in 1..=128 {
+        save(&writer, "main", &[revision as u8]);
+        assert_eq!(writer.sync().unwrap(), revision);
+    }
+
+    assert_eq!(reader.sync().unwrap(), 1);
+    assert_file(&reader, "main", &[1]);
+    assert_eq!(store.latest_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(reader.sync().unwrap(), 128);
+    assert_file(&reader, "main", &[128]);
+    assert_eq!(*store.queries.lock().unwrap(), [1, 2]);
+    assert_eq!(store.latest_calls.load(Ordering::SeqCst), 3);
+}
+
+#[test]
+fn clean_probe_rebases_edits_staged_while_request_is_pending() {
+    let store = Arc::new(MemoryStore::default());
+    let journal = Arc::new(MemoryJournal::default());
+    let reader = Arc::new(open(&store, &journal, "reader"));
+    let writer = open(&store, &Arc::default(), "writer");
+    save(&writer, "main", b"peer");
+    assert_eq!(writer.sync().unwrap(), 1);
+
+    let (started, probing) = sync_channel(0);
+    let (resume, paused) = sync_channel(0);
+    *store.next_probe.lock().unwrap() = Some(ProbeGate {
+        started,
+        resume: paused,
+    });
+    let syncing = {
+        let reader = reader.clone();
+        thread::spawn(move || {
+            let mut conflicts = Vec::new();
+            let revision = reader
+                .sync_reporting_conflicts(|paths| conflicts.extend_from_slice(paths))
+                .unwrap();
+            (revision, conflicts)
+        })
+    };
+    probing.recv_timeout(Duration::from_secs(5)).unwrap();
+    save(&reader, "main", b"local");
+    assert_file(&reader, "main", b"local");
+    resume.send(()).unwrap();
+    assert_eq!(
+        syncing.join().unwrap(),
+        (1, vec!["main.conflict-reader".to_owned()])
+    );
+    assert_file(&reader, "main", b"peer");
+    assert_file(&reader, "main.conflict-reader", b"local");
+    let pending = journal.load().unwrap().unwrap();
+    assert_eq!(pending.base.revision, 1);
+    assert_eq!(pending.local["main.conflict-reader"], file(b"local"));
+    assert_eq!(reader.sync().unwrap(), 2);
+    assert!(!reader.dirty());
+    assert_eq!(store.latest_calls.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn stale_file_stage_recovers_after_parent_removal() {
+    let store = Arc::new(MemoryStore::default());
+    let journal = Arc::new(MemoryJournal::default());
+    let writer = open(&store, &Arc::default(), "writer");
+    writer
+        .edit(|tree| {
+            tree.insert("src".into(), Entry::Directory);
+            tree.insert("src/main".into(), file(b"starting"));
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(writer.sync().unwrap(), 1);
+
+    let reader = open(&store, &journal, "reader");
+    let starting = reader.tree();
+    writer
+        .edit(|tree| {
+            tree.clear();
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(writer.sync().unwrap(), 2);
+    assert_eq!(reader.sync().unwrap(), 2);
+    assert!(reader.tree().is_empty());
+
+    let mut desired = (*starting).clone();
+    desired.insert("src/main".into(), file(b"stale handle edit"));
+    let conflicts = reader.stage(&starting, &desired).unwrap();
+    let [recovery] = conflicts.as_slice() else {
+        panic!("expected one recovery path")
+    };
+    assert!(!recovery.contains('/'));
+    assert_file(&reader, recovery, b"stale handle edit");
+    assert!(!reader.tree().contains_key("src"));
+    let pending = journal.load().unwrap().unwrap();
+    assert_eq!(pending.base.revision, 2);
+    assert_eq!(pending.local[recovery], file(b"stale handle edit"));
+
+    drop(reader);
+    let reader = open(&store, &journal, "reader");
+    assert_file(&reader, recovery, b"stale handle edit");
+    assert_eq!(reader.sync().unwrap(), 3);
+    assert_eq!(writer.sync().unwrap(), 3);
+    assert_file(&writer, recovery, b"stale handle edit");
+}
+
+#[test]
+fn publication_contention_yields_with_durable_pending_work() {
+    let store = Arc::new(MemoryStore::default());
+    let journal = Arc::new(MemoryJournal::default());
+    let workspace = open(&store, &journal, "alice");
+    save(&workspace, "main", b"pending edit");
+    store.competing.store(true, Ordering::SeqCst);
+    assert_eq!(workspace.sync().unwrap_err().kind(), ErrorKind::WouldBlock);
+    assert_eq!(workspace.revision(), 4);
+    assert!(workspace.dirty());
+    let pending = journal.load().unwrap().unwrap();
+    assert_eq!(pending.base.revision, 4);
+    assert_eq!(pending.local["main"], file(b"pending edit"));
+    assert!(pending.attempt.is_none());
+    assert_file(&workspace, "peer", &4_u64.to_le_bytes());
+    assert_file(&workspace, "main", b"pending edit");
+
+    store.competing.store(false, Ordering::SeqCst);
+    assert_eq!(workspace.sync().unwrap(), 5);
+    assert_file(&workspace, "main", b"pending edit");
+    assert!(journal.load().unwrap().is_none());
+}
+
+#[test]
+fn created_file_and_first_content_share_one_journal_write() {
+    let store = Arc::new(MemoryStore::default());
+    let journal = Arc::new(MemoryJournal::default());
+    let workspace = open(&store, &journal, "alice");
+    workspace.reserve_file("created", false).unwrap();
+    assert_file(&workspace, "created", b"");
+    assert_eq!(journal.saves.load(Ordering::SeqCst), 0);
+    let starting = workspace.tree();
+    let desired = Tree::from([("created".into(), file(b"first content"))]);
+    assert!(workspace.stage(&starting, &desired).unwrap().is_empty());
+    workspace.ensure_journaled().unwrap();
+    assert_eq!(journal.saves.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        journal.load().unwrap().unwrap().local["created"],
+        file(b"first content")
+    );
+}
+
+#[test]
+fn empty_file_close_persists_reservation_and_is_idempotent() {
+    let store = Arc::new(MemoryStore::default());
+    let journal = Arc::new(MemoryJournal::default());
+    let workspace = open(&store, &journal, "alice");
+    workspace.reserve_file("empty", true).unwrap();
+    assert!(journal.load().unwrap().is_none());
+    workspace.ensure_journaled().unwrap();
+    workspace.ensure_journaled().unwrap();
+    assert_eq!(journal.saves.load(Ordering::SeqCst), 1);
+    drop(workspace);
+    let restarted = open(&store, &journal, "alice");
+    assert_file(&restarted, "empty", b"");
+    assert!(matches!(
+        restarted.tree()["empty"],
+        Entry::File {
+            executable: true,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn deferred_create_keeps_previous_pending_edit_and_attempt_after_restart() {
+    let store = Arc::new(MemoryStore::default());
+    let journal = Arc::new(MemoryJournal::default());
+    let workspace = open(&store, &journal, "alice");
+    save(&workspace, "old", b"acknowledged");
+    *store.outcome.lock().unwrap() = Some(NextPublish::Fail);
+    assert!(workspace.sync().is_err());
+    let previous = journal.load().unwrap().unwrap();
+    assert!(previous.attempt.is_some());
+    workspace.reserve_file("unclosed", false).unwrap();
+    assert_file(&workspace, "unclosed", b"");
+    assert_eq!(journal.load().unwrap().unwrap(), previous);
+
+    drop(workspace);
+    let restarted = open(&store, &journal, "alice");
+    assert!(!restarted.tree().contains_key("unclosed"));
+    assert_file(&restarted, "old", b"acknowledged");
+    assert_eq!(restarted.sync().unwrap(), 1);
+}
+
+#[test]
+fn ambient_sync_journals_reservation_and_attempt_before_publish() {
+    let store = Arc::new(MemoryStore::default());
+    let journal = Arc::new(MemoryJournal::default());
+    let workspace = Arc::new(open(&store, &journal, "alice"));
+    workspace.reserve_file("created", false).unwrap();
+
+    let (started, publishing) = sync_channel(0);
+    let (resume, paused) = sync_channel(0);
+    *store.outcome.lock().unwrap() = Some(NextPublish::Block {
+        started,
+        resume: paused,
+    });
+    let syncing = {
+        let workspace = workspace.clone();
+        thread::spawn(move || workspace.sync())
+    };
+    publishing.recv_timeout(Duration::from_secs(5)).unwrap();
+    let durable = journal.load().unwrap().unwrap();
+    assert_eq!(durable.local["created"], file(b""));
+    assert_eq!(durable.attempt.unwrap().tree["created"], file(b""));
+    assert_eq!(journal.saves.load(Ordering::SeqCst), 1);
+    resume.send(()).unwrap();
+    assert_eq!(syncing.join().unwrap().unwrap(), 1);
+    assert!(journal.load().unwrap().is_none());
+    assert_file(&workspace, "created", b"");
+}
+
+#[test]
+fn recreate_of_prior_empty_file_keeps_deletion_until_checkpoint() {
+    let store = Arc::new(MemoryStore::default());
+    let journal = Arc::new(MemoryJournal::default());
+    let workspace = open(&store, &journal, "alice");
+    save(&workspace, "empty", b"");
+    assert_eq!(workspace.sync().unwrap(), 1);
+    workspace
+        .edit(|tree| {
+            tree.remove("empty");
+            Ok(())
+        })
+        .unwrap();
+    let deletion = journal.load().unwrap().unwrap();
+    assert!(deletion.local.is_empty());
+    workspace.reserve_file("empty", false).unwrap();
+    assert_eq!(journal.load().unwrap().unwrap(), deletion);
+    drop(workspace);
+
+    let restarted = open(&store, &journal, "alice");
+    assert!(!restarted.tree().contains_key("empty"));
+    restarted.reserve_file("empty", false).unwrap();
+    assert_eq!(restarted.sync().unwrap(), 1);
+    assert_file(&restarted, "empty", b"");
+    assert!(journal.load().unwrap().is_none());
+    assert!(!restarted.dirty());
+    assert_eq!(journal.clears.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn invalid_reservations_do_not_change_local_or_durable_state() {
+    let store = Arc::new(MemoryStore::default());
+    let journal = Arc::new(MemoryJournal::default());
+    let workspace = open(&store, &journal, "alice");
+    save(&workspace, "file", b"existing");
+    let previous = journal.load().unwrap().unwrap();
+    for (path, kind) in [
+        ("file", ErrorKind::AlreadyExists),
+        ("file/child", ErrorKind::NotADirectory),
+        ("missing/child", ErrorKind::NotFound),
+        ("../escape", ErrorKind::InvalidInput),
+    ] {
+        assert_eq!(
+            workspace.reserve_file(path, false).unwrap_err().kind(),
+            kind
+        );
+    }
+    assert_eq!(journal.load().unwrap().unwrap(), previous);
+    assert_eq!(journal.saves.load(Ordering::SeqCst), 1);
+    assert_eq!(workspace.tree().len(), 1);
+    assert_file(&workspace, "file", b"existing");
+}
+
+#[test]
+fn deferred_file_remains_visible_after_failed_checkpoint_and_can_retry() {
+    let store = Arc::new(MemoryStore::default());
+    let journal = Arc::new(MemoryJournal::default());
+    let workspace = open(&store, &journal, "alice");
+    workspace.reserve_file("empty", false).unwrap();
+    journal.unavailable.store(true, Ordering::SeqCst);
+    assert!(workspace.ensure_journaled().is_err());
+    assert!(journal.load().unwrap().is_none());
+    assert_file(&workspace, "empty", b"");
+    assert!(workspace.dirty());
+    journal.unavailable.store(false, Ordering::SeqCst);
+    workspace.ensure_journaled().unwrap();
+    assert_eq!(journal.saves.load(Ordering::SeqCst), 1);
+    assert_eq!(journal.load().unwrap().unwrap().local["empty"], file(b""));
+}

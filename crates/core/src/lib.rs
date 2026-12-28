@@ -1,9 +1,11 @@
-//! Object naming and range arithmetic for immutable media objects.
+//! Object locations, byte ranges and versioned project trees.
 
 use std::fmt;
 use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::str::FromStr;
+
+pub mod project;
 
 const MAX_KEY_BYTES: usize = 1024;
 

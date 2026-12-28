@@ -1,0 +1,10 @@
+[package]
+name = "nessa-storage-project"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+description = "Workspace coordination for collaborative storage projects"
+
+[dependencies]
+nessa-storage-core = { path = "../core" }
+sha2 = "0.11"
