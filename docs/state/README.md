@@ -5,8 +5,10 @@ kind: system
 status: implemented
 summary: Clients use direct commands or filesystem mounts to access live projects, isolated forks, published snapshots and individual objects.
 parent: null
-sourceRevision: "48a104441a754738ba2ba372d9f20a8c6bc7f50a"
+sourceRevision: "031dcba38dc44b72d10c6478f7f45a20885e4645"
 sources:
+  - design/features/storage/density.md
+  - crates/project/src/coordinated/direct/scan.rs
   - crates/cli/src/project/link/audit.rs
   - crates/cli/src/project/scope.rs
   - crates/cli/src/project/tests/scope.rs
@@ -82,7 +84,8 @@ flowchart LR
     Direct --> Owner
     Owner -->|Check current content| Filters[Verified search summaries]
     Filters -->|Narrow candidate reads| Select[Trigrams and chunk summaries]
-    Filters -->|Optional replay and append| IndexFile[Private disposable index]
+    Select -->|Verify selected spans| Fetch[Bounded search reads]
+    Filters -->|Pack or replay filters| IndexFile[Private disposable index]
     CLI -->|Attach| Client[Live mount]
     Client -->|Same open handle| Range[Read cache]
     Client -->|Linux, optional| Pages[Anonymous pages]
@@ -116,7 +119,7 @@ A trusted operator can [bind a project to a private coordinator](projects.md#sco
 
 ## Mount a project
 
-A [snapshot](projects.md#read-only-snapshots) selects one published revision. It can share cached pages between opens because the root never advances. It omits live and unpublished edits. The writable modes below have different visibility guarantees.
+A [snapshot](projects.md#read-only-snapshots) selects one published revision. It can share cached pages between opens and remember confirmed Linux misses because the root never advances. It omits live and unpublished edits. The writable modes below have different visibility guarantees.
 
 The [project workspace](projects.md) opens a paged revision from its root and verifies leaves as requested. An open directory retains its snapshot. For independent mounts the workspace journals changes with their base identity, shares a journal sync across overlapping flushes, publishes changed chunks and index pages, and adopts peer revisions. The CLI can also list history and read a specific version without a mount. The macOS launcher runs the single-object command.
 

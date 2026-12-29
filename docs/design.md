@@ -130,6 +130,59 @@ Two Linux hosts used a coordinated fork with 8 MiB of pages per client. We check
 
 We held a revision upload and paused the emulator, then acknowledged a rename, mode change, truncate and 4,476 new bytes. Both the direct client and peer mount saw the pending bytes. After killing the coordinator the disconnected client received I/O errors and its direct command failed. We confirmed the old stored bytes before replay. Both hosts recovered the exact file and mode. Directory sync and a direct object-store read confirmed publication. The parent remained at revision 9. This checks process failure with the journal disk intact. It does not simulate loss of that disk or simultaneous storage failures.
 
+### Metadata validation and search costs
+
+We compared [the preceding build](https://github.com/nessalabs/nessa-storage/commit/b60706c6ed42bbe879d647c0ab4c4e367cd1e699) with the [four changes](../design/features/storage/density.md) on a Linux VM. The tree held 14,387 regular files, 2,167 directories and 182,631,278 file bytes from one application checkout. Three symbolic links were excluded. We verified the regular files against Git and compared complete matching path sets against an independent byte scan and native ripgrep. No project contents or query strings are required to interpret these measurements.
+
+#### Where time went
+
+These are elapsed milliseconds. Native ext4 benefited from the OS page cache. The direct client ran in a new process per invocation with a local coordinator and Floci. A fresh coordinator started with no search index or payload cache. We alternated the two builds over three pairs, taking the median of three initial searches, nine immediate repeats and three runs of each subsequent literal. Native literal medians use ten runs. Timing runs used the emulator directly. We counted S3 bodies separately through a proxy.
+
+| Workload | Native | Previous | Current |
+| --- | ---: | ---: | ---: |
+| First direct literal, 6,301 paths | 107.05 | 3,233.87 | 2,671.21 |
+| Immediate repeat | 107.05 | 19.62 | 20.08 |
+| Different literal, 157 paths | 83.93 | 138.59 | 155.46 |
+| Different literal, 46 paths | 80.85 | 68.08 | 76.62 |
+| Different literal, absent | 85.06 | 22.99 | 28.29 |
+| Different two-byte literal, 5,595 paths | 99.35 | 1,366.11 | 1,339.22 |
+| Warm Git grep on a writable attachment | 72.45 | 1,403.97 | 1,003.14 |
+| Warm ripgrep on a writable attachment | 108.48 | 2,779.23 | 2,557.28 |
+
+The first direct query used 1.87 coordinator CPU seconds at the median, down from 2.23. The five follow-up terms together took 2.63 s versus 2.59 s previously. In an earlier trial deferring chunk filters as well as trigram rows raised the cost of large candidates. Retaining chunk filters immediately reduced the five-term total from 3.13 s to 2.83 s in that comparison. The new policy reduces initial work. A change of query can still cost more. Host load varied, and the small repeat differences are within the observed spread.
+
+Writable runs used a 256 MiB client budget with delegations, a metered coordinator and two fresh mounts per build in alternating order. The mount code was unchanged across the two rounds of direct indexing adjustments. Git used a separate native Git directory and two worktree subtrees, returning 40 paths. Ripgrep scanned all files as bytes with hidden paths included and ignore rules disabled. Both used two workers. Warm medians use six Git and five ripgrep samples per build. Six warm Git runs together needed three GETs and 2,973,633 bytes on each build. The five warm ripgrep runs fetched zero bytes. First mounted Git medians were 4.82 s and 4.72 s, with 779 and 782 GETs in the new runs. First mounted ripgrep medians were 8.27 s and 6.97 s, with 1,597 and 1,589 GETs in the new runs. Native medians used ten and six samples respectively. The warm attachment remains substantially slower than native disk.
+
+Linux FUSE traces of the same Git workload showed 246,712 requests before and 140,758 after. Attribute requests fell from 114,661 to 8,705. Component lookups held at 97,256. Zero live validity protects readers after a peer mutation or a pause. A positive kernel lifetime would start when a delayed reply arrives. An immutable revision has no such race. On that mount, 5,000 lookups of the same missing name went from 5,000 FUSE requests to one, taking 138 ms and 10 ms in traced runs.
+
+#### Transfer and storage
+
+The meter counts range and tail GETs and their response bodies. It excludes list responses, protocol overhead, uploads and replies to clients. Each fresh service also read a 65,536-byte tail at startup. Floci measures transfer volume in this setup. A provider’s latency, minimum billing units and invoice can differ.
+
+| Direct workload | Previous GETs | Current GETs | Previous bytes | Current bytes |
+| --- | ---: | ---: | ---: | ---: |
+| First broad query | 1,240 | 1,240 | 206,427,400 | 206,427,400 |
+| Immediate repeat | 0 | 0 | 0 | 0 |
+| First use of each of 35 further literals | 19,104 | 19,146 | 2,834,583,849 | 2,840,401,872 |
+| First absent literal after restart | 17 | 17 | 3,447,508 | 3,447,508 |
+| Following selective literal after restart | 128 | 143 | 12,668,625 | 13,605,771 |
+| Three eligible sparse groups in the checkout | 6 | 3 | 77,987 | 89,488 |
+| Controlled sparse read on a separate fixture | 2 | 1 | 65,536 | 66,560 |
+
+The mixed workload included short, common, selective, absent and multibyte literals. GETs increased 0.22% and body bytes increased 0.21% across those 35 new terms. We also looked for ten consecutive paths with both end files larger than 300 bytes and at most 64 KiB, and eight inner paths within the gap limits. All three qualifying groups saved a GET each after warming the inner decisions. The extra 11,501 bytes bought three fewer requests. This deliberately selected test measures savings when a merge is possible. The mixed workload is the better indication of frequency. Combining two exact reads in the separate fixture cost 1,024 extra bytes and saved a GET. A second search needed no GETs. A cheaper individual batch does not establish lower total egress. Keep dense reads on their adaptive path. Measure provider costs before adjusting gap budgets.
+
+The disposable file shrank from 60,249,806 to 44,472,022 bytes, from 32.99% to 24.35% of source size. Both covered all 14,117 unique content identities. This measures filters and framing separately from payload caching. Hot summaries still use their original widths. Folding every size gave a smaller 32,331,893-byte file but raised that post-restart selective read to 25,602,347 bytes. Keeping full precision above 64 KiB recovered most of that difference. See [search and tenancy](search-and-tenancy.md) for runtime budgets and fallback costs.
+
+#### Cross-host checks and limits
+
+Two Linux VMs used the same live fork. One client connected through a private relay. An in-progress search returned the original 12,503 paths after a same-size edit. The following query returned exactly the current 12,502. An earlier run deliberately withheld output long enough to hit the delivery timeout. The caller received an error without terminal success. Repeating the race with the edit synchronized to the first output verified both complete lists.
+
+The relay exceeded the 80 ms client window. Repeated remote metadata checks had a 1.36 s median and failed our expectation of a warm cache. We retained the original timeout, reopened the verified state and continued the pause and replacement checks. We also reversed the test. A reader beside the coordinator had a 0.014 ms median for repeated metadata. We paused it, wrote from the remote host and changed the mode. After resume it saw current bytes, size, execute status and removal. The slower direction also passed a suspended reader, a detached file handle, pinned listings, rename, unlink and twelve replacements. These timings describe the relay used in this test. A faster path between compute and storage matters.
+
+We blocked a revision PUT and paused Floci. A peer confirmed the acknowledged rename, executable mode and 4,476 bytes. We killed the coordinator. The disconnected mount, direct command and established session refused to serve stale state. The published file still held its prior bytes before recovery. Replaying the 7,773-byte pending journal restored the edits, directory sync published them and both hosts verified the recovered view. The parent stayed at its original revision. This exercise assumes the coordinator's state disk survives.
+
+Two tenant roots used matching project, fork and file names, separate state directories and distinct Linux users. The marker bytes and search results stayed separate on restart. Each user was denied access to the other's socket, lock and search index. A separate check denied a foreign user listing, metadata and content through a traversable mount parent. We checked 266 distinct request IDs, expected scope and absence of test markers in audit logs. This covers local process separation with a trusted operator. The emulator does not test provider IAM, service authentication or a production network boundary.
+
 ### Selective search and scoped coordinators
 
 The [plan](../design/features/storage/scope.md) covers the [implementation](https://github.com/nessalabs/nessa-storage/commit/48a104441a754738ba2ba372d9f20a8c6bc7f50a). See [algorithms and memory budgets](search-and-tenancy.md#cost-of-exact-search) for the trade-offs. These Linux measurements use Floci. They do not predict provider latency or bills.
@@ -292,7 +345,7 @@ Use `project attach` for editing the current state. Use [a snapshot](../README.m
 
 #### Why the two mounts differ
 
-A live reader can stop running while a peer replaces a file. A positive kernel timeout on that name could outlive the coordinator's permission to reuse it. Keep direct I/O, kernel permission checks and zero metadata lifetimes for live mounts. A snapshot cannot change roots. It can keep pages across opens, retain positive names and attributes for 60 seconds and use Linux directory caching. On supporting Linux kernels the first file open negotiates handleless reads. Other kernels use explicit handles. The kernel can reclaim cached pages. A snapshot does not guarantee offline access.
+A live reader can stop running while a peer replaces a file. A positive kernel timeout on that name could outlive the coordinator's permission to reuse it. Keep direct I/O and zero kernel metadata lifetimes for live mounts. The [coordinated Linux attachment](../design/features/storage/density.md) enforces owner access and checks current mode. Other mounts retain kernel permission checks. A snapshot cannot change roots. It can keep pages across opens, retain names and attributes for 60 seconds, cache confirmed Linux misses for the same interval and use Linux directory caching. On supporting Linux kernels the first file open negotiates handleless reads. Other kernels use explicit handles. The kernel can reclaim cached pages. A snapshot does not guarantee offline access.
 
 The [FUSE study at FAST ’17](https://www.usenix.org/conference/fast17/technical-sessions/presentation/vangoor) and the [Linux I/O modes](https://docs.kernel.org/filesystems/fuse/fuse-io.html) motivated measuring kernel requests separately from the store. In one trace of the preceding live build, Git made 253,201 FUSE requests. Lookups and attribute checks accounted for 211,923, compared with 8,699 reads. In a separate instrumented run Git took 5.99 seconds. We measured 49,065 client exchanges totaling 3.80 seconds, including 1.67 seconds in object GETs. Waiting for the coordinator state lock totaled 5.87 ms. These intervals can overlap. The coordinator lock matters for competing clients but explains little of this single-client search.
 

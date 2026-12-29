@@ -5,8 +5,9 @@ kind: statechart
 status: implemented
 summary: Direct clients and mounts share a coordinator. Independent mounts exchange revisions. A writable fork starts at an immutable parent revision.
 parent: storage
-sourceRevision: "48a104441a754738ba2ba372d9f20a8c6bc7f50a"
+sourceRevision: "031dcba38dc44b72d10c6478f7f45a20885e4645"
 sources:
+  - design/features/storage/density.md
   - crates/cli/src/project/link/audit.rs
   - crates/cli/src/project/link/audit/tests.rs
   - crates/cli/src/project/link/server/tests.rs
@@ -185,7 +186,7 @@ An inherited tree needs no eager copy. New revisions can point to immutable pare
 
 ## Read-only snapshots
 
-`project snapshot` opens exactly one published revision through the [project layer](../../crates/project/src/workspace.rs). It needs no journal, write claim or background polling. The [mount](../../crates/mount/src/fuse/project/snapshot.rs) enforces read-only access. Cached pages, positive lookups and directory results refer to that same root. Another writer can publish without changing what this mount sees.
+`project snapshot` opens exactly one published revision through the [project layer](../../crates/project/src/workspace.rs). It needs no journal, write claim or background polling. The [mount](../../crates/mount/src/fuse/project/snapshot.rs) enforces read-only access. Cached pages, positive lookups, confirmed Linux misses and directory results refer to that same root. Another writer can publish without changing what this mount sees.
 
 ```mermaid card=lifecycle title="Published snapshot"
 stateDiagram-v2
@@ -193,6 +194,7 @@ stateDiagram-v2
     Selecting --> Refused: missing or mismatched root or mount failure
     Selecting --> Mounted: root verified and mount ready
     Mounted --> Mounted: serve pinned data or reject a write
+    Mounted --> Mounted: cache confirmed Linux miss for this revision
     Mounted --> Mounted: return an error on failed verification
     Mounted --> [*]: unmount
     Refused --> [*]
@@ -201,7 +203,7 @@ stateDiagram-v2
     class Refused refused
 ```
 
-A different revision needs a separate mount. Build outputs need a writable location. The [kernel exercise](../../scripts/project-smoke.py) checks pinned content and denied writes. See [concurrent reads and snapshots](../../design/features/storage/parallel.md) for the permission and failure scenarios.
+A different revision needs a separate mount. Build outputs need a writable location. The [kernel exercise](../../scripts/project-smoke.py) checks pinned content, a missing name created in the next revision and denied writes. See [concurrent reads and snapshots](../../design/features/storage/parallel.md) for the permission and failure scenarios.
 
 ## Live projects
 
@@ -300,12 +302,13 @@ stateDiagram-v2
     Reading --> Selecting: search current paths
     Selecting --> Reading: proven decision for current content
     Selecting --> Verifying: unresolved chunks or files
+    Verifying --> Verifying: combine eligible exact spans and check bytes
     Verifying --> Failed: invalid or missing bytes
     Verifying --> Reading: verified match or miss
     Reading --> Reading: send results or progress
     Reading --> Failed: read, connection or validation failure
     Reading --> Saving: search has verified new summaries
-    Saving --> Saving: check session and append bounded batch
+    Saving --> Saving: check session and append packed summaries
     Saving --> Failed: cancelled or fenced
     Saving --> Complete: healthy end even if cache write failed
     Reading --> Complete: receive final success without cache work
@@ -330,9 +333,11 @@ stateDiagram-v2
 
 The caller must check the final status. On a session the first reply to each command must acknowledge its sequence number. This identifies the command and carries no durability guarantee. Any failure ends the session. The server closes it after 60 seconds idle between commands. A long scan sends progress when it reaches a checkpoint. A single blocked interval can still exceed the 60-second wait for a reply. A disconnected client cannot assume a put failed. A confirmed put changes the existing inode in place, preserves executable status and reaches the same publication barrier as a synchronous write. The [put tests](../../crates/project/tests/coordinated/direct/put_tests.rs) include a replacement while waiting for recall. The [socket tests](../../crates/cli/src/project/link/direct/tests.rs) cover interruptions and malformed results.
 
-On startup [replay](../../crates/project/src/coordinated/direct/scan/cache/persistence.rs) accepts only complete summaries from the bound [index file](../../crates/journal/src/search_index.rs). Bad framing, checksum or identity discards the restored cache. A miss scans current bytes. A changed file cannot use the old content identity. Exact query decisions, trigram rows and chunk summaries disappear on restart. Subsequent required full reads can rebuild them. The planner can request exact spans for isolated candidates. Cache writes can be lost and never acknowledge a file edit. See [recovery scenarios](../../crates/project/src/coordinated/direct/scan/cache/persistence/tests.rs) and [private file checks](../../crates/journal/src/search_index/tests.rs).
+On startup [replay](../../crates/project/src/coordinated/direct/scan/cache/persistence.rs) accepts only complete summaries from the bound [index file](../../crates/journal/src/search_index.rs). Bad framing, checksum or identity discards the restored cache. A miss scans current bytes. A changed file cannot use the old content identity. Exact query decisions, trigram rows and chunk summaries disappear on restart. Subsequent required full reads can rebuild them. The current format skips old batches and restores full-width buffers. Folding small-file filters can only add candidates. [Admission and range planning](../../design/features/storage/density.md) limit optional work and the gaps between exact spans. Checks run against the current selection even when a prior result was cached. Cache writes can be lost and never acknowledge a file edit. See [recovery scenarios](../../crates/project/src/coordinated/direct/scan/cache/persistence/tests.rs) and [private file checks](../../crates/journal/src/search_index/tests.rs).
 
 ## Live reads and publication
+
+On Linux a coordinated mount is private to its owner. Mutable attributes and names have zero kernel validity. The current file model grants the owner read and write access and tracks executability separately. Explicit access and directory changes check current attributes. Revisit this shortcut before introducing other ownership or mode semantics.
 
 An admitted read pins the view and generation before resolving the file and fetching data. Another session can replace the file during that fetch. The earlier call may return its original bytes. A changed generation prevents a new grant for those bytes. A disconnected session or fenced server cannot finish the read successfully.
 

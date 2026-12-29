@@ -111,9 +111,9 @@ Use `--socket PATH` to override the environment for one command. Paths are relat
 
 Success exits with 0. An empty search exits with 1. Direct command errors exit with 2 and write diagnostics to stderr. Check status before trusting streamed output. A failed command may have emitted a partial result. An interrupted put can have taken effect. Inspect the file before deciding whether to try again. A successful put has reached publication.
 
-Each search selects one view and checks the current paths. The coordinator records compact summaries of fully verified files. A summary can answer a one-byte query exactly or rule out a longer term. In memory, a trigram index can exclude files and chunk filters narrow reads in large files. A common term may still read most of the data. See the [measurements](docs/design.md#selective-search-and-scoped-coordinators) for first use, repeat queries and restart.
+Each search selects one view and checks the current paths. The coordinator records compact summaries of fully verified files. Broad scans defer trigram indexing until a later search needs the bytes again. A summary can answer a one-byte query exactly or rule out a longer term. In memory, a trigram index can exclude files and chunk filters narrow reads in large files. A common term may still read most of the data. See the [measurements](docs/design.md#metadata-validation-and-search-costs) for first use, repeat queries and restart.
 
-The coordinator may use up to 96 MiB for `search-index` inside the journal’s private lock directory. The file contains digests and facts about bytes in the project. Protect it like project data. Restart can reuse intact summaries. A missing or damaged cache causes extra reads. If the file is damaged, stop the coordinator and inspect it before removing only that file. Preserve the journal, its lock directory and coordinator identity. See [search design and the proposed hosting boundary](docs/search-and-tenancy.md).
+The coordinator may use up to 96 MiB for `search-index` inside the journal’s private lock directory. The file contains digests and facts about bytes in the project. Protect it like project data. Restart can reuse intact summaries. The current format skips older batches and rebuilds on demand. Compact filters can cause extra checks after restart. A missing or damaged cache causes extra reads. If the file is damaged, stop the coordinator and inspect it before removing only that file. Preserve the journal, its lock directory and coordinator identity. See [search design and the proposed hosting boundary](docs/search-and-tenancy.md).
 
 ### Keep an agent connection open
 
@@ -132,6 +132,8 @@ Search accepts a `paths` array and listing accepts a directory `path`. Both defa
 Read through `{"done":true}` for each command, including a search with no matches. Commands run sequentially. Each sees a fresh view. A failure ends the session with status 2 and a diagnostic on stderr. Discard partial output if you see `{"done":false}` or lose the stream before success. A write might already have taken effect. Check its state before retrying. The coordinator closes an idle session after 60 seconds. Start a new session to resume.
 
 ### Reuse verified bytes on Linux
+
+The Linux attachment is private to the mounting user. Its kernel entries and attributes have zero validity. Directory grants can still save coordinator calls. Explicit access and executable checks use current permissions.
 
 Use `project attach --cache-mib 256 "$NESSA_SOCKET" "$HOME/live-project"` to give one client up to 256 MiB of anonymous kernel pages. The default is 0 and the maximum is 1,024 MiB. This uses memory and may use swap. The client keeps no persistent download directory. Every reopen still goes through the coordinator. With `--read-delegations`, that open can confirm resident bytes of the same generation and size under a current directory grant. Otherwise the client asks the coordinator to confirm the read. When space runs out, the client admits new ranges less often to keep some earlier reads through a scan. Large sweeps can still evict all useful entries.
 
@@ -164,7 +166,7 @@ mkdir -p "$HOME/project-at-9"
 
 The command stays in the foreground. It makes no write claim and creates no journal. A missing revision fails at startup. Keep the referenced objects immutable and available. Uncached reads can still fail if storage becomes unavailable.
 
-The snapshot excludes unpublished changes. It never switches to a newer revision. Mount a new revision to see later work or use the live mount for edits. Put build outputs in a separate writable directory. The kernel can retain data and directory entries in memory across opens. Cache eviction can cause another download. Close files and use Ctrl+C to unmount.
+The snapshot excludes unpublished changes. It never switches to a newer revision. Mount a new revision to see later work or use the live mount for edits. Put build outputs in a separate writable directory. The kernel can retain data and directory entries in memory across opens. Linux can also remember a confirmed missing name for 60 seconds within that revision. Cache eviction can cause another download. Close files and use Ctrl+C to unmount.
 
 ### Exchange revisions with independent mounts
 
