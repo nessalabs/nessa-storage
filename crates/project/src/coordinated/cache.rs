@@ -85,7 +85,16 @@ impl ReadCache {
         request: &Request,
         exchange: impl FnOnce(&Request) -> Result<Response, Fault>,
     ) -> Result<Response, Fault> {
-        let result = self.dispatch(request, exchange);
+        let result = match self.dispatch(request, exchange) {
+            Ok(Response::MissingChild) if matches!(request, Request::Lookup { .. }) => {
+                return Err(Fault::Missing);
+            }
+            Ok(Response::MissingChild | Response::Browsed { .. }) => Err(Fault::Disconnected),
+            Ok(Response::Handles(_)) if !matches!(request, Request::HandleBatch(..)) => {
+                Err(Fault::Disconnected)
+            }
+            result => result,
+        };
         if result == Err(Fault::Disconnected) {
             self.clear();
         } else if result.is_err() {
@@ -180,7 +189,10 @@ impl ReadCache {
         let mut response = if let Some((start, end)) = timing {
             let request_with_grant = Request::Browse(window, Box::new(request.clone()));
             let response = exchange(&request_with_grant)?;
-            if batch && !request_with_grant.accepts(&response) {
+            if (batch
+                || matches!(&response, Response::Browsed { reply, .. } if matches!(reply.as_ref(), Response::MissingChild)))
+                && !request_with_grant.accepts(&response)
+            {
                 return Err(Fault::Disconnected);
             }
             let Response::Browsed {
@@ -210,7 +222,7 @@ impl ReadCache {
             *reply
         } else {
             let response = exchange(request)?;
-            if batch && !request.accepts(&response) {
+            if response == Response::MissingChild || (batch && !request.accepts(&response)) {
                 return Err(Fault::Disconnected);
             }
             response

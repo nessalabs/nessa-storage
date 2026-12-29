@@ -31,8 +31,13 @@ impl State {
         let facts = match name {
             "." | ".." => self.metadata.get(&view, &path)?,
             _ => self.metadata.get_child(&view, parent_path, &path)?,
-        }
-        .ok_or(Fault::Missing)?;
+        };
+        let Some(facts) = facts else {
+            return match name {
+                "." | ".." => Err(Fault::Missing),
+                _ => Ok(Response::MissingChild),
+            };
+        };
         let ino = self.registry.bind(session, &path)?;
         self.attr_for(ino, facts).map(Response::Attr)
     }

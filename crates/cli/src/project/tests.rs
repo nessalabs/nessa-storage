@@ -51,7 +51,7 @@ enum Request {
     Claim(Option<[u8; 32]>),
     Serve(PathBuf),
     ServeScoped(PathBuf, String, String, Option<String>, Option<u64>, bool),
-    Attach(PathBuf, PathBuf, bool, u32),
+    Attach(PathBuf, PathBuf, bool, u32, CoordinatedWorkers),
     MountSnapshot(PathBuf, u64),
     Wait(Duration),
     Latest,
@@ -422,12 +422,14 @@ impl Effects for Fixture {
         mountpoint: &Path,
         clock: Option<Arc<dyn LeaseClock>>,
         cache_mib: u32,
+        workers: CoordinatedWorkers,
     ) -> io::Result<()> {
         self.store.requests.lock().unwrap().push(Request::Attach(
             socket.into(),
             mountpoint.into(),
             clock.is_some(),
             cache_mib,
+            workers,
         ));
         Ok(())
     }
@@ -1129,14 +1131,20 @@ fn project_mount_stops_after_claim_failure() {
 }
 
 #[test]
-fn project_attach_uses_only_socket_and_mountpoint() {
+fn spec_parallel_008_default() {
     let fixture = Fixture::default();
     let (result, stdout) = fixture.run(&["attach", SOCKET, "/mount"]);
     result.unwrap();
     assert!(stdout.is_empty());
     assert_eq!(
         *fixture.store.requests.lock().unwrap(),
-        [Request::Attach(SOCKET.into(), "/mount".into(), false, 0)],
+        [Request::Attach(
+            SOCKET.into(),
+            "/mount".into(),
+            false,
+            0,
+            CoordinatedWorkers::One
+        )],
     );
     assert!(fixture.store_locations.borrow().is_empty());
     assert!(fixture.journal_attempts.borrow().is_empty());
@@ -1151,7 +1159,13 @@ fn project_attach_injects_the_client_clock_when_read_delegations_are_enabled() {
     assert!(stdout.is_empty());
     assert_eq!(
         *fixture.store.requests.lock().unwrap(),
-        [Request::Attach(SOCKET.into(), "/mount".into(), true, 0)],
+        [Request::Attach(
+            SOCKET.into(),
+            "/mount".into(),
+            true,
+            0,
+            CoordinatedWorkers::One
+        )],
     );
 }
 
@@ -1183,7 +1197,8 @@ fn project_attach_passes_the_cache_budget_independently_of_read_delegations() {
                 SOCKET.into(),
                 "/mount".into(),
                 delegations,
-                budget
+                budget,
+                CoordinatedWorkers::One,
             )],
         );
     }
@@ -1197,4 +1212,41 @@ fn project_attach_passes_the_cache_budget_independently_of_read_delegations() {
 #[test]
 fn project_attach_rejects_the_cache_budget_on_other_platforms() {
     assert!(parse(&["attach", SOCKET, "/mount", "--cache-mib", "1"]).is_err());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn spec_parallel_008_selected() {
+    for (flag, workers) in [
+        ("1", CoordinatedWorkers::One),
+        ("2", CoordinatedWorkers::Two),
+        ("4", CoordinatedWorkers::Four),
+    ] {
+        let fixture = Fixture::default();
+        let (result, stdout) = fixture.run(&["attach", SOCKET, "/mount", "--workers", flag]);
+        result.unwrap();
+        assert!(stdout.is_empty());
+        assert_eq!(
+            *fixture.store.requests.lock().unwrap(),
+            [Request::Attach(
+                SOCKET.into(),
+                "/mount".into(),
+                false,
+                0,
+                workers
+            )],
+        );
+    }
+}
+
+#[test]
+fn spec_parallel_008_invalid() {
+    #[cfg(target_os = "linux")]
+    let invalid = ["0", "3", "5", "-1", "many"];
+    #[cfg(not(target_os = "linux"))]
+    let invalid = ["1", "2", "4"];
+
+    for workers in invalid {
+        assert!(parse(&["attach", SOCKET, "/mount", "--workers", workers]).is_err());
+    }
 }

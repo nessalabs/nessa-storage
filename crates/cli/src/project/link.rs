@@ -31,7 +31,7 @@ pub(crate) use pages::page_cache;
 pub(super) use server::{serve, serve_scoped};
 pub(super) use socket::BoundSocket;
 
-const PROTOCOL_VERSION: &[u8] = b"nessa-storage-coordinator/6";
+const PROTOCOL_VERSION: &[u8] = b"nessa-storage-coordinator/7";
 pub(super) const RECALL: &[u8] = b"recall";
 const HEARTBEAT: Duration = Duration::from_secs(3);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(12);

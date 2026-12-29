@@ -17,9 +17,14 @@ Let one application scan ordinary files while another edits a live project. Also
 - **PINNED-002**: Only an immutable project mount may retain project data and positive namespace results in the kernel across opens.
   Required scenarios: stable, access, handles, range, directory, errors
 
+- **PARALLEL-008**: On Linux a coordinated attach defaults to one FUSE worker and accepts only explicit counts of one, two or four.
+  Required scenarios: default, selected, invalid, configured
+
 ## Plan
 
 A kernel trace of an ordinary recursive search shows many more component permission and name checks than payload reads. A live lookup timeout can survive a recall, a stopped client or a writer's rename. Keep zero kernel lifetimes, direct I/O and ordered single-stream validation for live clients. The [coordinated Linux owner checks](density.md) replace default permissions only on that attachment. Measure whether multiple FUSE workers help a serialized connection. Keep writer barriers intact. Use the Linux [FUSE I/O modes](https://docs.kernel.org/filesystems/fuse/fuse-io.html) and [directory delegation semantics](https://www.rfc-editor.org/rfc/rfc8881.html#section-10.9) as guardrails.
+
+Use one Linux FUSE worker by default for a coordinated mount. In the measured search workloads, moving callbacks between workers added time while one ordered connection still serialized requests. Accept `project attach --workers 1|2|4` so concurrent workloads can choose more callback workers. Every worker count uses the same FIFO queue. Only four workers can batch handles because batching needs one active callback and at least two eligible waiters. Only Linux accepts a worker selection. Worker selection adds O(1) setup work and uses W FUSE worker threads and their working buffers for W in {1, 2, 4}.
 
 Add `project snapshot URI MOUNTPOINT --revision N` as an explicit read-only view of a positive published revision. Reuse the project index, view, inode and directory machinery and verified range reader. Bind once before serving. The kernel may cache attributes, positive names, confirmed Linux misses per [DENTRY-001](density.md), pages and directory results for this mount. Never use those flags to speed up a writable mount. Reject writes, truncate and modifications. Default permissions still apply. Use bounded directory windows and batched page reads. Compare cold and repeated searches separately.
 
@@ -35,6 +40,8 @@ For N changed entries and B changed bytes, a packing pass costs expected O(N + B
 
 | State | Event | Result | Evidence |
 | --- | --- | --- | --- |
+| Before attach | Linux worker count omitted or set to 1, 2 or 4 | Start the selected FUSE worker count with one ordered connection | PARALLEL-008 |
+| Before attach | Worker count is unsupported | Refuse before opening the connection | PARALLEL-008 |
 | Read waiting for storage | Another session reads or replaces the file | Other session progresses, original reader retains one immutable result | PARALLEL-001 |
 | Read outstanding | Failure or uncertain journal | Propagate failure or fence, no reusable grant | PARALLEL-001 |
 | Upload outstanding | Edit, sync or next tick | Journal the edit, serialize publication, confirm through the barrier | PARALLEL-002 |
@@ -46,6 +53,8 @@ For N changed entries and B changed bytes, a packing pass costs expected O(N + B
 ## Adversarial review
 
 Test a blocked read and a blocked publication independently. Include later edits to a sparse projection and replacement under a retained descriptor. Compare every file and result set against a native control. Pause the emulator and crash the coordinator after acknowledgment, then inspect the old published revision and recover from the journal. Keep fixtures and measurements containing private names out of this repository.
+
+A request can occupy the sole FUSE worker until its normal reply or deadline. The mount queue and connection already serialize the client operation with several workers. The signal unmount and recall loops have independent threads. On Linux, a contended blocking flock returns an error instead of holding admission until another callback releases the lock. Exercise the one-worker default alongside a four-worker mount in the kernel workflow, including lock and recall scenarios.
 
 ### Pre-implementation findings
 

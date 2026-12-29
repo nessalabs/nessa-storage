@@ -345,6 +345,7 @@ pub enum Response {
         capacity: u64,
     },
     Handles(Vec<Result<Response, Fault>>),
+    MissingChild,
     Browsed {
         window: BrowseWindow,
         epoch: u64,
@@ -431,14 +432,19 @@ impl Request {
                 Response::Browsed {
                     window,
                     epoch,
+                    delegated,
                     reply,
-                    ..
                 },
             ) => {
                 window == expected
                     && request.browsable()
-                    && reply.within_epoch(*epoch)
-                    && request.accepts(reply)
+                    && if matches!(reply.as_ref(), Response::MissingChild) {
+                        *delegated
+                            && matches!(request.as_ref(), Lookup { parent, name }
+                                if real_ino(*parent) && validate_filename(name).is_ok())
+                    } else {
+                        reply.within_epoch(*epoch) && request.accepts(reply)
+                    }
             }
             (_, Response::Opened { handle: 0, .. } | Response::Directory { handle: 0, .. }) => {
                 false

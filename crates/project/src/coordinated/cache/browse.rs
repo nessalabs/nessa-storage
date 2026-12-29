@@ -72,9 +72,8 @@ impl Eq for dyn Component + '_ {}
 
 #[derive(Clone, Copy)]
 struct Name {
-    attr: Attr,
     parent_stamp: u64,
-    child_stamp: u64,
+    child: Option<ObservedAttr>,
 }
 
 #[derive(Clone, Copy)]
@@ -104,14 +103,18 @@ impl Browse {
             Request::Lookup { parent, name } => {
                 let key = (*parent, name.as_str());
                 let found = self.names.get(&key as &dyn Component)?;
-                if self.anchor(*parent) != Some(found.parent_stamp)
-                    || self.anchor(found.attr.ino) != Some(found.child_stamp)
-                    || !self.credit(found.attr.ino)
+                if self.anchor(*parent) != Some(found.parent_stamp) {
+                    return None;
+                }
+                let Some(child) = found.child else {
+                    return Some(Response::MissingChild);
+                };
+                if self.anchor(child.attr.ino) != Some(child.stamp) || !self.credit(child.attr.ino)
                 {
                     return None;
                 }
-                self.remember_attr(found.attr, found.child_stamp);
-                found.attr
+                self.remember_attr(child.attr, child.stamp);
+                child.attr
             }
             Request::Attr {
                 ino: ROOT,
@@ -176,6 +179,11 @@ impl Browse {
         {
             self.opens.insert((*ino, *handle), *attr);
         }
+        if granted
+            && let (Request::Lookup { parent, name }, Response::MissingChild) = (request, response)
+        {
+            self.remember_name(*parent, name, None);
+        }
         let Response::Attr(attr) = *response else {
             return;
         };
@@ -185,18 +193,8 @@ impl Browse {
 
         if let Request::Lookup { parent, name } = request {
             self.retain(attr.ino);
-            if name.len() <= MAX_FILENAME_BYTES
-                && let Some(parent_stamp) = self.anchor(*parent)
-                && let Some(child_stamp) = self.anchor(attr.ino)
-            {
-                self.names.insert(
-                    NameKey(*parent, name.as_str().into()),
-                    Name {
-                        attr,
-                        parent_stamp,
-                        child_stamp,
-                    },
-                );
+            if let Some(stamp) = self.anchor(attr.ino) {
+                self.remember_name(*parent, name, Some(ObservedAttr { attr, stamp }));
             }
         }
         if let Some(stamp) = self.anchor(attr.ino) {
@@ -223,6 +221,20 @@ impl Browse {
             self.attrs.remove(&ino);
         }
         count
+    }
+
+    fn remember_name(&mut self, parent: u64, name: &str, child: Option<ObservedAttr>) {
+        if name.len() <= MAX_FILENAME_BYTES
+            && let Some(parent_stamp) = self.anchor(parent)
+        {
+            self.names.insert(
+                NameKey(parent, name.into()),
+                Name {
+                    parent_stamp,
+                    child,
+                },
+            );
+        }
     }
 
     fn remember_attr(&mut self, attr: Attr, stamp: u64) {

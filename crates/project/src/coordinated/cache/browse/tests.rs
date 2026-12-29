@@ -540,3 +540,221 @@ fn spec_component_001_attribute_reuse() {
     local(&mut cache, &stat(3), updated);
     forget(&mut cache, 3, 2, 1);
 }
+
+fn missing_child(epoch: u64, window: BrowseWindow) -> Response {
+    Response::Browsed {
+        window,
+        epoch,
+        delegated: true,
+        reply: Box::new(Response::MissingChild),
+    }
+}
+
+fn probe_missing(cache: &mut ReadCache, request: &Request, epoch: u64) {
+    let window = BrowseWindow::Short;
+    let wire = Request::Browse(window, Box::new(request.clone()));
+    assert_eq!(
+        exchange(cache, request, &wire, Ok(missing_child(epoch, window))),
+        Err(Fault::Missing)
+    );
+}
+
+fn local_missing(cache: &mut ReadCache, request: &Request) {
+    assert_eq!(
+        cache.call(request, |_| panic!("expected local answer for {request:?}")),
+        Err(Fault::Missing)
+    );
+}
+
+#[test]
+fn spec_browse_004_hits() {
+    let (mut cache, _) = setup();
+    let name = lookup(ROOT, "missing");
+    let entry = lookup(ROOT, "entry");
+    let file = Response::Attr(attr(2, Kind::File));
+    browsed(&mut cache, &entry, file.clone(), 1, true);
+
+    probe_missing(&mut cache, &name, 1);
+    for _ in 0..8 {
+        local_missing(&mut cache, &name);
+    }
+    assert!(cache.has_grant());
+    assert!(cache.browse.credits.is_empty());
+    local(&mut cache, &entry, file);
+    forget(&mut cache, 2, 2, 1);
+
+    for index in 0..2 * COMPONENT_GENERATION_CAPACITY {
+        probe_missing(&mut cache, &lookup(ROOT, &format!("missing-{index}")), 1);
+    }
+    probe_missing(&mut cache, &name, 1);
+    local_missing(&mut cache, &name);
+}
+
+#[test]
+fn spec_browse_004_ownership() {
+    let (mut cache, _) = setup();
+    let (mut other, _) = setup();
+    let dir_name = lookup(ROOT, "dir");
+    let dir = Response::Attr(attr(2, Kind::Directory));
+    let child = lookup(2, "missing");
+    probe_missing(&mut cache, &child, 1);
+    probe_missing(&mut cache, &child, 1);
+    browsed(&mut cache, &dir_name, dir.clone(), 1, true);
+    probe_missing(&mut cache, &child, 1);
+    local_missing(&mut cache, &child);
+    probe_missing(&mut cache, &lookup(ROOT, "missing"), 1);
+
+    browsed(&mut other, &dir_name, dir.clone(), 1, true);
+    probe_missing(&mut other, &child, 1);
+    local_missing(&mut other, &child);
+    forget(&mut cache, 2, 1, 1);
+    browsed(&mut cache, &dir_name, dir, 1, true);
+    probe_missing(&mut cache, &child, 1);
+    local_missing(&mut cache, &child);
+}
+
+#[test]
+fn spec_browse_004_expiry() {
+    let (mut cache, clock) = setup();
+    let name = lookup(ROOT, "missing");
+    let window = BrowseWindow::Short;
+    let wire = Request::Browse(window, Box::new(name.clone()));
+    let deadline = CLIENT_WINDOW.as_millis() as u64;
+
+    assert_eq!(
+        cache.call(&name, |actual| {
+            assert_eq!(actual, &wire);
+            clock.0.store(deadline, Relaxed);
+            Ok(missing_child(1, window))
+        }),
+        Err(Fault::Missing)
+    );
+    assert!(!cache.has_grant());
+    let root = Response::Attr(attr(ROOT, Kind::Directory));
+    browsed_with(&mut cache, &stat(ROOT), root, 1, true, BrowseWindow::Long);
+    probe_missing(&mut cache, &name, 1);
+    local_missing(&mut cache, &name);
+
+    clock.0.store(deadline * 2, Relaxed);
+    probe_missing(&mut cache, &name, 1);
+    plain(&mut cache, &Request::YieldRead, Response::Done);
+    probe_missing(&mut cache, &name, 1);
+    clock.0.store(u64::MAX, Relaxed);
+    assert_eq!(
+        exchange(&mut cache, &name, &name, Err(Fault::Missing)),
+        Err(Fault::Missing)
+    );
+}
+
+#[test]
+fn spec_browse_004_epoch() {
+    let (mut cache, _) = setup();
+    let name = lookup(ROOT, "missing");
+    let root = Response::Attr(attr(ROOT, Kind::Directory));
+    probe_missing(&mut cache, &name, 1);
+    plain(&mut cache, &Request::YieldRead, Response::Done);
+    browsed(&mut cache, &stat(ROOT), root.clone(), 1, true);
+    local_missing(&mut cache, &name);
+
+    plain(&mut cache, &Request::YieldRead, Response::Done);
+    browsed(&mut cache, &stat(ROOT), root, 2, true);
+    let file = Response::Attr(attr(2, Kind::File));
+    browsed(&mut cache, &name, file.clone(), 2, true);
+    local(&mut cache, &name, file);
+
+    let second = lookup(ROOT, "another");
+    let wire = Request::Browse(BrowseWindow::Short, Box::new(second.clone()));
+    assert_eq!(
+        exchange(
+            &mut cache,
+            &second,
+            &wire,
+            Ok(missing_child(1, BrowseWindow::Short)),
+        ),
+        Err(Fault::Disconnected)
+    );
+    assert!(!cache.has_grant());
+}
+
+#[test]
+fn spec_browse_004_faults() {
+    let (mut cache, _) = setup();
+    let name = lookup(ROOT, "missing");
+    let stat = stat(ROOT);
+    let wire = Request::Browse(BrowseWindow::Short, Box::new(name.clone()));
+    let root = Response::Attr(attr(ROOT, Kind::Directory));
+    for fault in [
+        Fault::Missing,
+        Fault::Stale,
+        Fault::NotDirectory,
+        Fault::Io,
+        Fault::Disconnected,
+    ] {
+        assert_eq!(exchange(&mut cache, &name, &wire, Err(fault)), Err(fault));
+        browsed(&mut cache, &stat, root.clone(), 1, true);
+    }
+    probe_missing(&mut cache, &name, 1);
+
+    assert_eq!(
+        exchange(
+            &mut cache,
+            &Request::YieldRead,
+            &Request::YieldRead,
+            Err(Fault::Disconnected)
+        ),
+        Err(Fault::Disconnected)
+    );
+    browsed(&mut cache, &stat, root, 1, true);
+    probe_missing(&mut cache, &name, 1);
+
+    let mut uncached = ReadCache::new(None);
+    assert_eq!(
+        uncached.call(&name, |_| Ok(Response::MissingChild)),
+        Err(Fault::Disconnected)
+    );
+    assert_eq!(
+        cache.call(&lookup(ROOT, "different"), |_| {
+            Ok(Response::Browsed {
+                window: BrowseWindow::Short,
+                epoch: 1,
+                delegated: false,
+                reply: Box::new(Response::MissingChild),
+            })
+        }),
+        Err(Fault::Disconnected)
+    );
+    assert_eq!(
+        cache.call(&stat, |_| Ok(missing_child(1, BrowseWindow::Short))),
+        Err(Fault::Disconnected)
+    );
+}
+
+#[test]
+fn spec_browse_004_open_reuse() {
+    let (mut cache, _) = setup();
+    let file = attr(2, Kind::File);
+    let handle = 1;
+    let open = Request::Open {
+        ino: file.ino,
+        access: Access {
+            read: true,
+            write: false,
+            truncate: false,
+        },
+    };
+    let stat = Request::Attr {
+        ino: file.ino,
+        handle: Some(handle),
+    };
+    browsed(
+        &mut cache,
+        &open,
+        Response::Opened { attr: file, handle },
+        1,
+        true,
+    );
+    let missing = lookup(ROOT, "missing");
+    probe_missing(&mut cache, &missing, 1);
+    local_missing(&mut cache, &missing);
+    local(&mut cache, &stat, Response::Attr(file));
+}

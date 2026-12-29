@@ -890,3 +890,97 @@ fn exhausted_long_deadlines_preserve_the_underlying_operation() {
     );
     assert!(!cache.has_grant());
 }
+
+#[test]
+fn spec_browse_004_mutation() {
+    let fixture = Fixture::default();
+    let clock = Arc::new(TestClock::default());
+    let coordinator = fixture.start_with_clock(clock.clone()).unwrap();
+    let reader = coordinator.connect().unwrap();
+    let writer = coordinator.connect().unwrap();
+    let target = lookup(ROOT, "target");
+    let wire = Request::Browse(BrowseWindow::Short, Box::new(target.clone()));
+    let mut cache = ReadCache::new(Some(clock.clone()));
+    let exchange = |request: &Request| {
+        let response = reader.call(request)?;
+        assert!(request.accepts(&response));
+        Ok(response)
+    };
+
+    assert_eq!(reader.call(&target), Err(Fault::Missing));
+    assert_eq!(cache.call(&target, exchange), Err(Fault::Missing));
+    assert!(cache.has_grant());
+    let (gate, waiting, release) = Gate::new();
+    *clock.next_wait.lock().unwrap() = Some(Wait::Block(gate));
+    let (completed, result) = sync_channel(1);
+    let creation = create("target", true, READ_WRITE);
+    thread::scope(|scope| {
+        scope.spawn(|| completed.send(writer.call(&creation)).unwrap());
+        waiting.recv_timeout(WAIT).unwrap();
+        assert!(reader.recall_pending());
+        assert_eq!(result.try_recv(), Err(TryRecvError::Empty));
+        let other = coordinator.connect().unwrap();
+        assert_eq!(other.call(&wire), Err(Fault::Missing));
+        assert_eq!(
+            cache.call(&target, |_| panic!("expected a protected miss")),
+            Err(Fault::Missing)
+        );
+        assert_eq!(
+            cache.call(&Request::YieldRead, exchange),
+            Ok(Response::Done)
+        );
+        release.send(()).unwrap();
+        assert!(matches!(
+            result.recv_timeout(WAIT).unwrap(),
+            Ok(Response::Opened { .. })
+        ));
+    });
+    let created = attr(&reader, &target);
+    assert_eq!(cache.call(&target, exchange), Ok(Response::Attr(created)));
+    assert_eq!(
+        cache.call(&Request::YieldRead, exchange),
+        Ok(Response::Done)
+    );
+    assert_eq!(
+        writer.call(&rename(ROOT, "target", ROOT, "moved")),
+        Ok(Response::Done)
+    );
+    assert_eq!(cache.call(&target, exchange), Err(Fault::Missing));
+    assert_eq!(
+        cache.call(&Request::YieldRead, exchange),
+        Ok(Response::Done)
+    );
+    let recreated = File::create(&writer, ROOT, "target");
+    assert_ne!(created.ino, recreated.ino);
+    assert!(matches!(
+        cache.call(&target, exchange),
+        Ok(Response::Attr(attr)) if attr.ino == recreated.ino
+    ));
+
+    let destination = lookup(ROOT, "destination");
+    assert_eq!(cache.call(&destination, exchange), Err(Fault::Missing));
+    assert_eq!(
+        cache.call(&destination, |_| panic!("expected a protected miss")),
+        Err(Fault::Missing)
+    );
+    assert_eq!(
+        cache.call(&Request::YieldRead, exchange),
+        Ok(Response::Done)
+    );
+    assert_eq!(
+        writer.call(&rename(ROOT, "moved", ROOT, "destination")),
+        Ok(Response::Done)
+    );
+    assert!(matches!(
+        cache.call(&target, exchange),
+        Ok(Response::Attr(attr)) if attr.ino == recreated.ino
+    ));
+    assert!(cache.has_grant());
+    assert!(matches!(
+        cache.call(&destination, |request| {
+            assert!(matches!(request, Request::Browse(_, inner) if **inner == destination));
+            exchange(request)
+        }),
+        Ok(Response::Attr(attr)) if attr.ino == created.ino
+    ));
+}

@@ -323,6 +323,9 @@ impl Client for Session {
                 return result?.finish(&mut state);
             }
         };
+        if reply == Response::MissingChild && browse.is_none() {
+            return Err(Fault::Missing);
+        }
         if ticket.is_some() {
             let published = self.coordinator.publish_admitted(state, true);
             if published.is_err() && synchronous_write {
@@ -335,6 +338,9 @@ impl Client for Session {
                 .leases
                 .grant(self.id, GrantScope::Directory(window))
                 .unwrap_or(false);
+            if !delegated && reply == Response::MissingChild {
+                return Err(Fault::Missing);
+            }
             return Ok(Response::Browsed {
                 window,
                 epoch: state.generation,

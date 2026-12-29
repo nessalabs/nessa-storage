@@ -67,10 +67,41 @@ pub fn mount_snapshot(published: PublishedView, mountpoint: &Path) -> io::Result
     }
 }
 
-/// Mounts an attached session until unmount or termination.
+/// Worker count for a coordinated FUSE session.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum CoordinatedWorkers {
+    /// Single worker, supported on Linux and macOS.
+    #[default]
+    One,
+    /// Two workers, supported on Linux.
+    Two,
+    /// Four workers, supported on Linux.
+    Four,
+}
+
+/// Mounts an attached session with one FUSE worker until unmount or termination.
 pub fn mount_coordinated(client: Arc<dyn Client>, mountpoint: &Path) -> io::Result<()> {
+    mount_coordinated_with_workers(client, mountpoint, CoordinatedWorkers::default())
+}
+
+/// Mounts an attached session until unmount or termination with the requested worker count.
+///
+/// Counts above one require Linux.
+pub fn mount_coordinated_with_workers(
+    client: Arc<dyn Client>,
+    mountpoint: &Path,
+    workers: CoordinatedWorkers,
+) -> io::Result<()> {
+    #[cfg(not(target_os = "linux"))]
+    if workers != CoordinatedWorkers::One {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "multiple coordinated mount workers require Linux",
+        ));
+    }
+
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    return fuse::mount_coordinated(client, mountpoint);
+    return fuse::mount_coordinated(client, mountpoint, workers);
 
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {

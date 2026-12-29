@@ -289,8 +289,15 @@ impl MountSpans<'_> {
         response: Option<&Result<Response, Fault>>,
         delivery: Result<(), &io::Error>,
     ) {
-        let execution =
-            response.map(|response| response.as_ref().map(|_| ()).map_err(|fault| *fault));
+        let execution = response.map(|response| match response {
+            Ok(Response::Browsed { reply, .. })
+                if matches!(reply.as_ref(), Response::MissingChild) =>
+            {
+                Err(Fault::Missing)
+            }
+            Ok(_) => Ok(()),
+            Err(fault) => Err(*fault),
+        });
         match self {
             Self::Single(span) => span.finish(execution, delivery),
             Self::Batch(spans) => {

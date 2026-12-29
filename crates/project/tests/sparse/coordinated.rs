@@ -5,7 +5,7 @@ use std::thread;
 use std::time::Duration;
 
 use nessa_storage_project::coordinated::{
-    Access, Client, Coordinator, Fault, LeaseClock, ROOT, Request, Response,
+    Access, BrowseWindow, Client, Coordinator, Fault, LeaseClock, ROOT, Request, Response,
 };
 use nessa_storage_project::{Entry, Journal, Pending};
 
@@ -338,4 +338,30 @@ fn spec_parallel_005_index() {
             delegated: true,
         })
     );
+}
+
+#[test]
+fn spec_browse_004_store_fault() {
+    let (store, journal) = fixture();
+    let coordinator = start(&store, &journal);
+    let reader = coordinator.connect().unwrap();
+    let parent = inode(&reader, ROOT, "dir");
+    let window = BrowseWindow::Short;
+    let existing = Request::Browse(window, Box::new(lookup(parent, "main")));
+    let (waiting, resume) = store.pause_lookup(store.latest_revision(), "dir/main");
+    thread::scope(|scope| {
+        let response = scope.spawn(|| reader.call(&existing));
+        waiting.recv_timeout(WAIT).unwrap();
+        resume.send(Err(ErrorKind::NotFound.into())).unwrap();
+        assert_eq!(response.join().unwrap(), Err(Fault::Missing));
+    });
+    assert!(matches!(
+        reader.call(&existing),
+        Ok(Response::Browsed { reply, delegated: true, .. }) if matches!(*reply, Response::Attr(_))
+    ));
+    let absent = Request::Browse(window, Box::new(lookup(parent, "missing")));
+    assert!(matches!(
+        reader.call(&absent),
+        Ok(Response::Browsed { reply, delegated: true, .. }) if *reply == Response::MissingChild
+    ));
 }

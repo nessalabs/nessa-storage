@@ -674,3 +674,36 @@ fn handle_batch_audit_records_each_operation_and_fault() {
         assert!(records.recv_timeout(TIMEOUT).is_err());
     }
 }
+
+#[test]
+fn spec_browse_004_audit() {
+    let (audit, records) = captured(26, false);
+    let session = audit.session().unwrap();
+    let window = BrowseWindow::Short;
+    let request = Request::Browse(
+        window,
+        Box::new(Request::Lookup {
+            parent: 1,
+            name: "private_child".into(),
+        }),
+    );
+    let reply = Ok(Response::Browsed {
+        window,
+        epoch: 1,
+        delegated: true,
+        reply: Box::new(Response::MissingChild),
+    });
+    let lost = io::Error::from(io::ErrorKind::BrokenPipe);
+    for (delivery, expected) in [(Ok(()), "delivered"), (Err(&lost), "disconnected")] {
+        session
+            .start_mount_request(&request)
+            .unwrap()
+            .finish(Some(&reply), delivery);
+        let finished = receive(&records);
+        assert_eq!(finished["operation"], "lookup");
+        assert_eq!(finished["outcome"], "fault");
+        assert_eq!(finished["fault"], "missing");
+        assert_eq!(finished["delivery"], expected);
+        assert!(!finished.to_string().contains("private_child"));
+    }
+}

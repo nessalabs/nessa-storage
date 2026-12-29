@@ -64,6 +64,7 @@ mod response_tag {
     pub(super) const DIRECTORY: u8 = 137;
     pub(super) const BROWSED: u8 = 138;
     pub(super) const HANDLES: u8 = 139;
+    pub(super) const MISSING_CHILD: u8 = 140;
 }
 
 pub(super) fn encode_request(sequence: u64, value: &Request) -> io::Result<Vec<u8>> {
@@ -424,14 +425,20 @@ pub(super) fn encode_response(
             delegated,
             reply,
         }) => {
-            if !browse_reply(reply) {
+            if !browse_reply(reply, *delegated) {
                 return Err(invalid_message());
             }
             writer.byte(response_tag::BROWSED);
             writer.browse_window(*window);
             writer.u64(*epoch);
             writer.flag(*delegated);
-            writer.payload(MAX_BROWSE_REPLY, |writer| write_response(writer, reply))?;
+            writer.payload(MAX_BROWSE_REPLY, |writer| match reply.as_ref() {
+                Response::MissingChild => {
+                    writer.byte(response_tag::MISSING_CHILD);
+                    Ok(())
+                }
+                reply => write_response(writer, reply),
+            })?;
         }
         Ok(response) => write_response(&mut writer, response)?,
     }
@@ -504,7 +511,7 @@ fn write_response(writer: &mut Writer, value: &Response) -> io::Result<()> {
                 }
             }
         }
-        Browsed { .. } => return Err(invalid_message()),
+        MissingChild | Browsed { .. } => return Err(invalid_message()),
     }
     Ok(())
 }
@@ -519,9 +526,12 @@ pub(super) fn decode_response(body: &[u8]) -> io::Result<(u64, Result<Response, 
             let delegated = reader.flag()?;
             let mut payload = Reader(reader.bytes(MAX_BROWSE_REPLY)?);
             let tag = payload.byte()?;
-            let reply = read_response(&mut payload, tag)?;
+            let reply = match tag {
+                response_tag::MISSING_CHILD => Response::MissingChild,
+                _ => read_response(&mut payload, tag)?,
+            };
             payload.finish()?;
-            if !browse_reply(&reply) {
+            if !browse_reply(&reply, delegated) {
                 return Err(invalid_frame());
             }
             Ok(Response::Browsed {
@@ -537,7 +547,7 @@ pub(super) fn decode_response(body: &[u8]) -> io::Result<(u64, Result<Response, 
     Ok((sequence, response))
 }
 
-fn browse_reply(reply: &Response) -> bool {
+fn browse_reply(reply: &Response, delegated: bool) -> bool {
     matches!(
         reply,
         Response::Done
@@ -546,7 +556,7 @@ fn browse_reply(reply: &Response) -> bool {
             | Response::Directory { .. }
             | Response::Rows(_)
             | Response::Handles(_)
-    )
+    ) || (delegated && matches!(reply, Response::MissingChild))
 }
 
 fn read_response(reader: &mut Reader<'_>, tag: u8) -> io::Result<Response> {

@@ -1101,3 +1101,58 @@ fn handle_batch_rejects_reordered_error_slots() {
     body[HEADER_BYTES + 1..].rotate_left(3);
     assert!(decode_response(&body).is_err());
 }
+
+#[test]
+fn spec_browse_004_roundtrip() {
+    let window = BrowseWindow::Short;
+    let lookup = Request::Lookup {
+        parent: ROOT,
+        name: "missing".into(),
+    };
+    let wrap = |request| Request::Browse(window, Box::new(request));
+    let response = Response::Browsed {
+        window,
+        epoch: 7,
+        delegated: true,
+        reply: Box::new(Response::MissingChild),
+    };
+    let mut encoded = encode_response(ID, &Ok(response.clone())).unwrap();
+    assert_eq!(
+        decode_response(&encoded).unwrap(),
+        (ID, Ok(response.clone()))
+    );
+    assert!(wrap(lookup.clone()).accepts(&response));
+    assert!(!lookup.accepts(&Response::MissingChild));
+    assert!(!wrap(Request::Stat).accepts(&response));
+    assert!(
+        !wrap(Request::Lookup {
+            parent: ROOT,
+            name: "..".into()
+        })
+        .accepts(&response)
+    );
+    assert!(
+        !wrap(Request::Lookup {
+            parent: INODE_HINT_BIT,
+            name: "missing".into()
+        })
+        .accepts(&response)
+    );
+
+    let bare = Writer::new(ID).unwrap();
+    let mut malformed = bare.0;
+    malformed.push(response_tag::MISSING_CHILD);
+    assert!(decode_response(&malformed).is_err());
+    assert!(encode_response(ID, &Ok(Response::MissingChild)).is_err());
+
+    encoded[HEADER_BYTES + 1 + ID_BYTES] = 0;
+    assert!(decode_response(&encoded).is_err());
+    let denied = Response::Browsed {
+        window,
+        epoch: 7,
+        delegated: false,
+        reply: Box::new(Response::MissingChild),
+    };
+    assert!(encode_response(ID, &Ok(denied.clone())).is_err());
+    assert!(!wrap(lookup).accepts(&denied));
+}

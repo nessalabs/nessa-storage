@@ -8,7 +8,10 @@ use std::{
 
 use nessa_storage_core::ObjectLocation;
 use nessa_storage_journal::FileJournal;
-use nessa_storage_mount::{mount_coordinated, mount_project, mount_snapshot, prepare_mountpoint};
+use nessa_storage_mount::{
+    CoordinatedWorkers, mount_coordinated_with_workers, mount_project, mount_snapshot,
+    prepare_mountpoint,
+};
 use nessa_storage_project::coordinated::{Coordinator, LeaseClock};
 use nessa_storage_project::{Journal, PublishedView, Store, Workspace, digest};
 use nessa_storage_s3::{S3Project, S3Settings};
@@ -93,11 +96,13 @@ impl Effects for Native<'_> {
         mountpoint: &Path,
         clock: Option<Arc<dyn LeaseClock>>,
         cache_mib: u32,
+        workers: CoordinatedWorkers,
     ) -> io::Result<()> {
         let mountpoint = prepare_mountpoint(mountpoint)?;
-        mount_coordinated(
+        mount_coordinated_with_workers(
             Arc::new(link::Remote::connect_cached(socket, clock, cache_mib)?),
             &mountpoint,
+            workers,
         )
     }
 }
@@ -278,7 +283,13 @@ mod tests {
         fs::create_dir(&mount).unwrap();
         let opener = S3Opener(Err(io::ErrorKind::PermissionDenied.into()));
         let error = Native(&opener)
-            .attach(&fixture.0.join("missing.sock"), &mount, None, 0)
+            .attach(
+                &fixture.0.join("missing.sock"),
+                &mount,
+                None,
+                0,
+                CoordinatedWorkers::One,
+            )
             .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::NotFound);
     }

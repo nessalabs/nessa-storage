@@ -16,13 +16,18 @@ use nessa_storage_project::coordinated::{
 
 use self::queue::{Action, Queue};
 use super::{Attributes, BLOCK_SIZE, MountHost, native, prepare_mountpoint};
+use crate::CoordinatedWorkers;
 
 mod filesystem;
 mod queue;
 #[cfg(test)]
 mod tests;
 
-pub(crate) fn mount_coordinated(client: Arc<dyn Client>, mountpoint: &Path) -> io::Result<()> {
+pub(crate) fn mount_coordinated(
+    client: Arc<dyn Client>,
+    mountpoint: &Path,
+    workers: CoordinatedWorkers,
+) -> io::Result<()> {
     let mountpoint = prepare_mountpoint(mountpoint)?;
     let queue = Arc::new(Queue::default());
     let filesystem = Coordinated {
@@ -30,14 +35,14 @@ pub(crate) fn mount_coordinated(client: Arc<dyn Client>, mountpoint: &Path) -> i
         attributes: native::Native.attributes(),
         queue: queue.clone(),
     };
-    native::serve(filesystem, &mountpoint, &config(), || Ok(()))?;
+    native::serve(filesystem, &mountpoint, &config(workers), || Ok(()))?;
     if queue.fenced() {
         return Err(io::Error::from_raw_os_error(libc::EIO));
     }
     Ok(())
 }
 
-fn config() -> Config {
+fn config(workers: CoordinatedWorkers) -> Config {
     let mut config = Config::default();
     config.mount_options = vec![
         MountOption::FSName("nessa-storage-coordinated".to_owned()),
@@ -48,10 +53,14 @@ fn config() -> Config {
         MountOption::NoSuid,
         MountOption::NoAtime,
     ];
+    config.n_threads = match workers {
+        CoordinatedWorkers::One => None,
+        CoordinatedWorkers::Two => Some(2),
+        CoordinatedWorkers::Four => Some(4),
+    };
     #[cfg(target_os = "linux")]
     {
         config.acl = SessionACL::Owner;
-        config.n_threads = Some(4);
     }
     config
 }

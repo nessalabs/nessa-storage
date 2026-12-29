@@ -5,8 +5,8 @@ test suite="unit":
     case "$1" in
         plan) spec-test list-specs ;;
         unit) cargo test --workspace --locked ;;
-        spec|ci|swift|integration|projects|coordinated|providers|all) {{ quote(just_executable()) }} "_$1" ;;
-        *) printf '%s\n' 'Usage: just test [plan|unit|spec|ci|swift|integration|projects|coordinated|providers|all]' >&2; exit 2 ;;
+        spec|ci|swift|integration|projects|coordinated|providers|fuse-profile|all) {{ quote(just_executable()) }} "_$1" ;;
+        *) printf '%s\n' 'Usage: just test [plan|unit|spec|ci|swift|integration|projects|coordinated|providers|fuse-profile|all]' >&2; exit 2 ;;
     esac
 
 [script]
@@ -17,6 +17,9 @@ bench suite="projects":
         coordinated) ./scripts/coordinated.sh bench ;;
         *) printf '%s\n' 'Usage: just bench [projects|scale|coordinated]' >&2; exit 2 ;;
     esac
+
+profile-fuse:
+    @python3 -B scripts/fuse_profile.py
 
 up:
     ./scripts/floci.sh up
@@ -35,7 +38,10 @@ _lint:
     cargo fmt --all --check
     cargo clippy --workspace --all-targets --locked -- -D warnings
 
-_ci: _lint _offline
+_ci: _lint _offline _fuse-profile
+
+_fuse-profile:
+    python3 -B -m unittest discover -s scripts -p test_fuse_profile.py
 
 _swift:
     python3 scripts/check-swift-architecture.py

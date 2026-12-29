@@ -894,7 +894,11 @@ fn ordinary_requests_surrender_read_permission_and_close_discards_bytes() {
 
 #[test]
 fn mixed_protocols_refuse_attach_and_never_admit_requests() {
-    for incompatible in [b"".as_slice(), b"nessa-storage-coordinator/5".as_slice()] {
+    for incompatible in [
+        b"".as_slice(),
+        b"nessa-storage-coordinator/5".as_slice(),
+        b"nessa-storage-coordinator/6".as_slice(),
+    ] {
         let fixture = Fixture::private();
         let path = fixture.0.join("rpc");
         let bound = BoundSocket::bind(&path).unwrap();
@@ -981,6 +985,12 @@ fn unexpected_browse_replies_fence_the_connection() {
         handle: None,
     };
     let responses = [
+        Response::Browsed {
+            window: BrowseWindow::Short,
+            epoch: 1,
+            delegated: true,
+            reply: Box::new(Response::MissingChild),
+        },
         Response::Browsed {
             window: BrowseWindow::Short,
             epoch: 1,
@@ -1111,4 +1121,53 @@ fn spec_browse_003_lost() {
         panic!("expected the linked directory to remain reachable");
     };
     assert_ne!(rebound.ino, lost_ino);
+}
+
+#[test]
+fn spec_browse_004_connection() {
+    let (client, server) = UnixStream::pair().unwrap();
+    let remote = Remote::from_stream(
+        client,
+        NO_HEARTBEAT,
+        TEST_TIMEOUT,
+        TEST_TIMEOUT,
+        Some(Arc::new(FakeClock::default())),
+    )
+    .unwrap();
+    let request = Request::Lookup {
+        parent: ROOT,
+        name: "missing".into(),
+    };
+    let window = BrowseWindow::Short;
+    let wrapped = Request::Browse(window, Box::new(request.clone()));
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            let body = frame::read_frame(&server, test_deadline()).unwrap();
+            assert_eq!(codec::decode_request(&body).unwrap(), (1, wrapped));
+            send_result(
+                &server,
+                1,
+                Ok(Response::Browsed {
+                    window,
+                    epoch: 1,
+                    delegated: true,
+                    reply: Box::new(Response::MissingChild),
+                }),
+            );
+            let body = frame::read_frame(&server, test_deadline()).unwrap();
+            assert_eq!(
+                codec::decode_request(&body).unwrap(),
+                (2, Request::YieldRead)
+            );
+            send_result(&server, 2, Ok(Response::Done));
+        });
+
+        assert_eq!(remote.call(&request), Err(Fault::Missing));
+        let watch = remote.connection.lock().unwrap().watch_until;
+        assert!(watch.is_some());
+        assert_eq!(remote.call(&request), Err(Fault::Missing));
+        assert_eq!(remote.connection.lock().unwrap().watch_until, watch);
+        assert_eq!(remote.call(&Request::YieldRead), Ok(Response::Done));
+        assert!(remote.connection.lock().unwrap().watch_until.is_none());
+    });
 }

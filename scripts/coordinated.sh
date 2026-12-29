@@ -170,7 +170,7 @@ start_mount() {
     if [[ $name = alice ]]; then
         flags+=(--read-delegations)
     elif [[ $mode = test ]]; then
-        flags+=(--cache-mib 2)
+        flags+=(--cache-mib 2 --workers 4)
     fi
     (
         local variable

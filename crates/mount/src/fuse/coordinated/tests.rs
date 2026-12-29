@@ -211,7 +211,7 @@ fn spec_coord_007_flags() {
     assert_eq!(fs.sync(FILE, ID), Ok(()));
     assert_eq!(fs.close(FILE, ID), Ok(()));
     assert_eq!(
-        config()
+        config(CoordinatedWorkers::One)
             .mount_options
             .contains(&MountOption::DefaultPermissions),
         cfg!(target_os = "macos")
@@ -219,10 +219,30 @@ fn spec_coord_007_flags() {
     assert!(script.0.lock().unwrap().is_empty());
 }
 
+#[test]
+fn spec_parallel_008_configured() {
+    assert_eq!(
+        config(CoordinatedWorkers::default()).n_threads.unwrap_or(1),
+        1
+    );
+    #[cfg(target_os = "linux")]
+    for (workers, expected) in [(CoordinatedWorkers::Two, 2), (CoordinatedWorkers::Four, 4)] {
+        assert_eq!(config(workers).n_threads, Some(expected));
+    }
+    #[cfg(target_os = "macos")]
+    for workers in [CoordinatedWorkers::Two, CoordinatedWorkers::Four] {
+        let (filesystem, _) = mount([]);
+        let error =
+            crate::mount_coordinated_with_workers(filesystem.client, Path::new(""), workers)
+                .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn spec_kernel_001_owner() {
-    let config = config();
+    let config = config(CoordinatedWorkers::One);
     assert_eq!(config.acl, SessionACL::Owner);
     assert!(
         !config
@@ -627,7 +647,8 @@ fn linux_kernel_flock_follows_the_open_file_description() {
         attributes: native::Native.attributes(),
         queue: Arc::default(),
     };
-    let mount = fuser::spawn_mount(fs, mountpoint.path(), &config()).unwrap();
+    let mount =
+        fuser::spawn_mount(fs, mountpoint.path(), &config(CoordinatedWorkers::One)).unwrap();
     let path = mountpoint.path().join("item");
     let first = File::open(&path).unwrap();
     let duplicate = first.try_clone().unwrap();
@@ -706,7 +727,8 @@ fn linux_kernel_write_follows_current_append_flag() {
         attributes: native::Native.attributes(),
         queue: Arc::default(),
     };
-    let mount = fuser::spawn_mount(fs, mountpoint.path(), &config()).unwrap();
+    let mount =
+        fuser::spawn_mount(fs, mountpoint.path(), &config(CoordinatedWorkers::One)).unwrap();
     let path = mountpoint.path().join("item");
     let mut file = OpenOptions::new().write(true).open(path).unwrap();
     let fd = file.as_raw_fd();

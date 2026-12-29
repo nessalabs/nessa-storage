@@ -11,6 +11,7 @@ use std::{
 
 use clap::{Args, Subcommand};
 use nessa_storage_core::ObjectLocation;
+use nessa_storage_mount::CoordinatedWorkers;
 use nessa_storage_project::coordinated::{Coordinator, LeaseClock};
 use nessa_storage_project::{
     Blob, Entry, Journal, ProjectRoot, PublishedView, Store, Workspace, read_range,
@@ -156,6 +157,10 @@ pub(super) enum ProjectCommand {
         #[cfg(target_os = "linux")]
         #[arg(long, value_name = "N", default_value_t = 0, value_parser = clap::value_parser!(u32).range(0..=i64::from(link::MAX_PAGE_CACHE_MIB)))]
         cache_mib: u32,
+        /// FUSE workers for this mount. The coordinator connection remains ordered.
+        #[cfg(target_os = "linux")]
+        #[arg(long, value_name = "1|2|4", default_value = "1", value_parser = parse_workers)]
+        workers: CoordinatedWorkers,
     },
     /// Write the latest revisions and their authors as a JSON array.
     #[command(after_help = "nessa-storage project log s3://bucket/project --fork build --from 42")]
@@ -183,6 +188,16 @@ pub(super) enum ProjectCommand {
         #[arg(long)]
         revision: Option<u64>,
     },
+}
+
+#[cfg(target_os = "linux")]
+fn parse_workers(value: &str) -> Result<CoordinatedWorkers, &'static str> {
+    match value {
+        "1" => Ok(CoordinatedWorkers::One),
+        "2" => Ok(CoordinatedWorkers::Two),
+        "4" => Ok(CoordinatedWorkers::Four),
+        _ => Err("workers must be 1, 2 or 4"),
+    }
 }
 
 pub(super) trait Effects {
@@ -221,6 +236,7 @@ pub(super) trait Effects {
         mountpoint: &Path,
         clock: Option<Arc<dyn LeaseClock>>,
         cache_mib: u32,
+        workers: CoordinatedWorkers,
     ) -> io::Result<()>;
 }
 
@@ -335,12 +351,14 @@ pub(super) fn execute(
             read_delegations,
             #[cfg(target_os = "linux")]
             cache_mib,
+            #[cfg(target_os = "linux")]
+            workers,
         } => {
             #[cfg(target_os = "linux")]
             let clock = read_delegations.then(|| effects.client_clock());
             #[cfg(not(target_os = "linux"))]
-            let (clock, cache_mib) = (None, 0);
-            effects.attach(&socket, &mountpoint, clock, cache_mib)
+            let (clock, cache_mib, workers) = (None, 0, CoordinatedWorkers::default());
+            effects.attach(&socket, &mountpoint, clock, cache_mib, workers)
         }
         ProjectCommand::Log {
             project,
