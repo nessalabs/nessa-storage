@@ -21,8 +21,8 @@ Export the credentials for your S3 service in the Terminal session that launches
 
 - `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` are required.
 - `AWS_SESSION_TOKEN` is required when using temporary AWS credentials.
-- `AWS_REGION` defaults to `us-east-1` when unset.
-- `AWS_ENDPOINT_URL` optionally overrides the AWS endpoint. For local Floci, set it to `http://127.0.0.1:4566` and export the access key and secret configured for your instance.
+- Use the [object store settings](../../README.md#choose-an-object-store) for your provider. `AWS_REGION` defaults to `auto` for recognized Cloudflare R2 and Railway endpoints and `us-east-1` elsewhere.
+- For R2 and current Railway buckets, set `AWS_ENDPOINT_URL` to the S3 API endpoint without the bucket name. Leave it unset for Amazon S3. For local Floci, set it to `http://127.0.0.1:4566` and export the access key and secret configured for your instance.
 
 Start the app from that session.
 

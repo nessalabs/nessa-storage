@@ -5,8 +5,19 @@ kind: statechart
 status: implemented
 summary: Direct clients and mounts share a coordinator. Independent mounts exchange revisions. A writable fork starts at an immutable parent revision.
 parent: storage
-sourceRevision: "948a7424084c16b45a2a8a785bb2d7b568bf41d9"
+sourceRevision: "2ad2f31627ddbb5d834f4de3240af3621ec77753"
 sources:
+  - design/features/storage/addressing.md
+  - crates/s3/src/tests/addressing.rs
+  - crates/s3/src/aws.rs
+  - design/features/storage/ranges.md
+  - design/features/storage/persistence.md
+  - design/features/storage/admission.md
+  - crates/cli/src/project/link/pages/linux/extents.rs
+  - crates/cli/src/project/link/pages/linux/tests/admission.rs
+  - crates/project/src/coordinated/direct/scan/cache/exact.rs
+  - crates/project/src/coordinated/direct/scan/cache/persistence/tests/exact.rs
+  - crates/s3/src/project/fetch/ranges.rs
   - crates/cli/src/project/link/tests/handles.rs
   - crates/mount/src/fuse/coordinated/queue.rs
   - crates/mount/src/fuse/coordinated/queue/tests.rs
@@ -175,6 +186,8 @@ diagramLinks: {}
 
 # From a local save to a shared revision
 
+Before any claim or revision request the [S3 client](../../crates/s3/src/aws.rs) selects the signing region and bucket address. The [signed request tests](../../crates/s3/src/tests/addressing.rs) check the destination and create-only header. Refused bucket names fail before a request. A fork uses its parent’s bucket.
+
 Choose the write mode on first use. Both commands recover their workspace before attempting a [permanent claim](../../crates/s3/src/project/claim.rs). A read through history needs no claim. Protect the marker and every revision from replacement or deletion. Stop older writers before using these modes.
 
 ## Writable forks
@@ -323,7 +336,7 @@ stateDiagram-v2
     Verifying --> Reading: verified match or miss
     Reading --> Reading: send results or progress
     Reading --> Failed: read, connection or validation failure
-    Reading --> Saving: new summary or signature ready
+    Reading --> Saving: new summary, signature or verified decision ready
     Saving --> Saving: check session and append bound cache batches
     Saving --> Failed: cancelled or fenced
     Saving --> Complete: healthy end even if cache write failed
@@ -351,7 +364,7 @@ The caller must check the final status. On a session the first reply to each com
 
 The [coordinator](../../crates/project/src/coordinated/engine.rs) can train the search index on [verified write bytes](../../design/features/storage/ingestion.md). The optional background flush follows publication and stops retrying after an append failure. An active search can retry. The [group table](../../design/features/storage/groups.md) excludes only complete windows in the selected immutable view. It is discarded on restart.
 
-On startup [replay](../../crates/project/src/coordinated/direct/scan/cache/persistence.rs) accepts only complete summaries and trigram signatures from the bound [index file](../../crates/journal/src/search_index.rs). Bad framing, checksum or identity discards the restored cache. A miss scans current bytes. A changed file cannot use the old content identity. Each valid signature recreates postings using fresh local slots. Training can add signatures after the summary was saved. Exact query decisions and chunk summaries disappear on restart. Subsequent required reads can rebuild them. The current format skips old batches and restores full-width buffers. Folding small-file filters can only add candidates. [Admission and range planning](../../design/features/storage/density.md) limit optional work and the gaps between exact spans. Checks run against the current selection even when a prior result was cached. Cache writes can be lost and never acknowledge a file edit. See [recovery scenarios](../../crates/project/src/coordinated/direct/scan/cache/persistence/tests.rs) and [private file checks](../../crates/journal/src/search_index/tests.rs).
+On startup [replay](../../crates/project/src/coordinated/direct/scan/cache/persistence.rs) accepts complete summaries, trigram signatures and [exact decision records](../../design/features/storage/persistence.md) from the bound [index file](../../crates/journal/src/search_index.rs). Bad framing, checksum or identity discards the restored cache. A miss scans current bytes. A changed file cannot use the old content identity. Each valid signature recreates postings using fresh local slots. Training can add signatures after the summary was saved. The private index can retain a verified match or miss against the literal digest and content identity. Its owner must be trusted. Slot and chunk summaries disappear on restart. Cache recovery is best effort. The current format skips old batches and restores full-width buffers. Folding small-file filters can only add candidates. [Admission and range planning](../../design/features/storage/density.md) limit optional work and the gaps between exact spans. Checks run against the current selection even when a prior result was cached. Cache writes can be lost and never acknowledge a file edit. See [recovery scenarios](../../crates/project/src/coordinated/direct/scan/cache/persistence/tests.rs) and [private file checks](../../crates/journal/src/search_index/tests.rs).
 
 ## Live reads and publication
 
@@ -443,11 +456,11 @@ The [directory window](../../design/features/storage/latency.md) starts before s
 
 ### Reading stored ranges
 
-The [S3 adapter](../../crates/s3/src/project/fetch.rs) groups missing immutable spans by revision and offset and joins adjacent ranges. It checks the response validator and range, verifies each demanded leaf and restores caller order. The store admits up to four concurrent payload GETs. Duplicate demand waits and checks the cache again. Two adjacent cached windows can satisfy a crossing read from one origin after verification. A failure drains started work and returns an error. Bytes from neighboring files can serve a later read only after that span passes its own checks. The [measured transfers](../design.md#directory-delegations-and-storage-traffic) include ordinary directory search and a fragmented binary.
+The [S3 adapter](../../crates/s3/src/project/fetch.rs) groups missing immutable spans by revision and offset and joins adjacent ranges. It checks the response validator and range, verifies each demanded leaf and restores caller order. The store admits up to four concurrent payload GETs. Duplicate demand waits and checks the cache again. Same-origin windows and the last chunk batch can supply [resident portions of the demand](../../crates/s3/src/project/fetch/ranges.rs). Fetch a single missing interval when possible, or the complete range when the missing parts are separated. On digest failure, retire the contributing speculative buffers. Consecutive full chunks can grow the horizon from 256 KiB to 1 MiB. A discontinuity resets growth. A failure drains started work and returns an error. Bytes from neighboring files can serve a later read only after that span passes its own checks. The [measured transfers](../design.md#directory-delegations-and-storage-traffic) include ordinary directory search and a fragmented binary.
 
 ### Validating anonymous pages
 
-On Linux the attached client can keep file bytes in a bounded [anonymous file](../../crates/cli/src/project/link/pages/linux.rs). Under byte or entry pressure the [admission policy](../../crates/project/src/coordinated/cache/admission.rs) throttles new insertions by size class. A replacement invalidates the old range even if insertion fails. Each open still goes through the coordinator. Up to four [resident ranges](../../design/features/storage/resident.md) can supply a candidate generation. Every piece must agree on inode, generation and size. A gap or failed read discards the candidate. A current directory grant and matching validated read-only open can confirm that candidate locally. Otherwise the coordinator must confirm the current handle, generation and size. A new generation returns new bytes. A failed cache read falls back to the regular read. A failed connection discards the cache. A second entry never inherits the first entry's permission. See [cache validation](../../crates/project/src/coordinated/cache/tests/pages.rs) and the [storage limits](../../crates/cli/src/project/link/pages/linux/tests.rs).
+On Linux the attached client can keep file bytes in a bounded [anonymous file](../../crates/cli/src/project/link/pages/linux.rs). Under byte or entry pressure the [admission policy](../../crates/project/src/coordinated/cache/admission.rs) throttles new insertions by size class. A replacement invalidates the old range even if insertion fails. Each open still goes through the coordinator. Up to four [resident ranges](../../design/features/storage/resident.md) can supply a candidate generation. Every piece must agree on inode, generation and size. A gap or failed read discards the candidate. A current directory grant and matching validated read-only open can confirm that candidate locally. Otherwise the coordinator must confirm the current handle, generation and size. Only a confirmed hit can earn [eviction protection](../../design/features/storage/admission.md). A changed generation or size retires the selected stale ranges on refill. A new generation returns new bytes. A failed cache read falls back to the regular read. A failed connection discards the cache. A second entry never inherits the first entry's permission. See [cache validation](../../crates/project/src/coordinated/cache/tests/pages.rs) and the [storage limits](../../crates/cli/src/project/link/pages/linux/tests.rs).
 
 ### Read permission
 

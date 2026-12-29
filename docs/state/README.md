@@ -5,8 +5,20 @@ kind: system
 status: implemented
 summary: Clients use direct commands or filesystem mounts to access live projects, isolated forks, published snapshots and individual objects.
 parent: null
-sourceRevision: "948a7424084c16b45a2a8a785bb2d7b568bf41d9"
+sourceRevision: "2ad2f31627ddbb5d834f4de3240af3621ec77753"
 sources:
+  - design/features/storage/addressing.md
+  - crates/s3/src/tests/addressing.rs
+  - crates/s3/src/aws.rs
+  - crates/s3/tests/providers/destination.rs
+  - design/features/storage/ranges.md
+  - design/features/storage/persistence.md
+  - design/features/storage/admission.md
+  - crates/cli/src/project/link/pages/linux/extents.rs
+  - crates/cli/src/project/link/pages/linux/tests/admission.rs
+  - crates/project/src/coordinated/direct/scan/cache/exact.rs
+  - crates/project/src/coordinated/direct/scan/cache/persistence/tests/exact.rs
+  - crates/s3/src/project/fetch/ranges.rs
   - crates/mount/src/fuse/coordinated/queue.rs
   - crates/project/src/coordinated/direct/scan/cache/ingestion.rs
   - crates/project/src/coordinated/direct/scan/cache/persistence/tests/ingestion.rs
@@ -78,6 +90,8 @@ diagramLinks:
 
 # Nessa Storage
 
+The [S3 endpoint](../../README.md#choose-an-object-store) selects the backing store at startup. Single objects, projects and forks share the same addressing and signing rules. Changing the endpoint leaves existing data in its original store.
+
 The command runner can handle a single operation or a sequence in an agent session. The macOS launcher starts a mount command and observes it. Other applications use normal file operations.
 
 ```mermaid card=map
@@ -91,15 +105,15 @@ flowchart LR
     CLI -->|Snapshot| Fixed[Read-only revision]
     CLI -->|Search, list, read or put| Direct[One command or sequential session]
     Direct --> Owner
-    Owner -->|Check current content| Filters[Verified search summaries]
+    Owner -->|Check current content| Filters[Verified summaries and decisions]
     Owner -->|Use verified write bytes| Filters
     Filters -->|Exclude complete windows| Groups[View bound groups]
     Filters -->|Narrow candidate reads| Select[Trigrams and chunk summaries]
     Select -->|Estimate costs and verify spans| Fetch[Bounded search reads]
-    Filters -->|Pack or replay filters and signatures| IndexFile[Private disposable index]
+    Filters -->|Pack or replay summaries, signatures and decisions| IndexFile[Private disposable index]
     CLI -->|Attach| Client[Live mount]
     Client -->|Same open handle| Range[Read cache]
-    Client -->|Linux, optional| Pages[Anonymous pages]
+    Client -->|Linux, optional| Pages[Anonymous pages with bounded reuse protection]
     Pages -->|Validate generation on reopen| Owner
     Range -->|Validate or request permission| Owner[Coordinator]
     Client -->|Read a pinned listing| Page[Directory window]
@@ -127,7 +141,7 @@ flowchart LR
 
 A trusted operator can [bind a project to a private coordinator](projects.md#scoped-coordinator) with its own object prefix, journal, caches and socket. Clients use the same filesystem and direct commands. All admitted clients share project access. A separate user policy service is still needed for remote sharing.
 
-[Direct commands](projects.md#direct-commands) and live mounts share the same coordinator. An agent can inspect a directory, stream bytes, find literal matches or replace a small file without starting FUSE. Each command selects the current view. The coordinator can recover verified summaries after restart, check them against the current view and skip downloads for excluded files. The optional index never determines which edits survive. A [writable fork](projects.md#writable-forks) uses its own history above an immutable base. Choose its write mode independently.
+[Direct commands](projects.md#direct-commands) and live mounts share the same coordinator. An agent can inspect a directory, stream bytes, find literal matches or replace a small file without starting FUSE. Each command selects the current view. After restart the coordinator can reuse verified summaries and literal decisions against the current content. It still resolves visible paths and verifies pending local data. The optional index never determines which edits survive. A [writable fork](projects.md#writable-forks) uses its own history above an immutable base. Choose its write mode independently.
 
 ## Mount a project
 

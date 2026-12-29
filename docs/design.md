@@ -75,7 +75,7 @@ Linux coordinated mounts use one FUSE worker by default. Use `project attach --w
 
 The [agent CLI](../README.md#use-a-live-project-without-a-mount) can search beside the coordinator. A search uses a dedicated or shared session socket and returns only matching paths. Clients do not need to download every candidate file. A [writable fork](../README.md#work-on-a-writable-fork) keeps the selected history available to ordinary filesystem tools. The [plan and scenarios](../design/features/storage/direct.md) cover the limits and failure modes.
 
-**Direct search.** Select one live view, then walk ordered pages outside writer admission. Bound the index scan by the requested directory. An unrelated failing page beyond that range shouldn't break a scoped search. Use a [linear byte matcher](https://doi.org/10.1137/0206024) across chunk boundaries and verify through EOF before caching a new decision. Include hidden and binary files. Keep two recent and two protected exact queries, keyed within each query by size, digest and whole-file or chunked representation. Recheck the chunk layout and pending bytes. Resolve visible names again for every query. A directory rename does not require a cache update. The [incremental index](#live-reads-and-reusable-search-indexes) can skip files on a new literal.
+**Direct search.** Select one live view, then walk ordered pages outside writer admission. Bound the index scan by the requested directory. An unrelated failing page beyond that range shouldn't break a scoped search. Use a [linear byte matcher](https://doi.org/10.1137/0206024) across chunk boundaries and verify through EOF before caching a new decision. Include hidden and binary files. Keep two recent and two protected query slots in memory. With the optional index, retain [verified match decisions](../design/features/storage/persistence.md) in a separate bounded table keyed by literal digest, content size, digest and whole-file or chunked representation. Recheck the chunk layout and pending bytes. Resolve visible names again for every query. A directory rename does not require a cache update. The [incremental index](#live-reads-and-reusable-search-indexes) can skip files on a new literal.
 
 **Writable copies.** A name and base revision identify one fork under a reserved S3 prefix. A read at or below the base uses the parent's immutable history. All newer reads and writes use the fork. An empty fork opens at its base. Check that base at startup and refuse records with invalid revision order. A fork shares existing chunks and index pages, owns its own write claim and journals under its own identity. Parent and child can write the same revision number without selecting each other's data. Protect every referenced parent revision from deletion.
 
@@ -131,6 +131,65 @@ Each remote path added nine revision objects with a median size of about 151 KB 
 Two Linux hosts used a coordinated fork with 8 MiB of pages per client. We checked same-size overwrites in both directions between direct commands and mounted files, including a descriptor held open, cached search decisions, a refused exclusive create, and a ranged read. A paused reader resumed after a peer changed the size and mode. Rename, replacement, unlink, name reuse and twelve replacement rounds preserved descriptor and listing behavior.
 
 We held a revision upload and paused the emulator, then acknowledged a rename, mode change, truncate and 4,476 new bytes. Both the direct client and peer mount saw the pending bytes. After killing the coordinator the disconnected client received I/O errors and its direct command failed. We confirmed the old stored bytes before replay. Both hosts recovered the exact file and mode. Directory sync and a direct object-store read confirmed publication. The parent remained at revision 9. This checks process failure with the journal disk intact. It does not simulate loss of that disk or simultaneous storage failures.
+
+### Searches above the cache budget
+
+This comparison uses [the previous build](https://github.com/nessalabs/nessa-storage/commit/369afc2ccf2f84c4169bdd9114f053972037f5c7) and [the four changes](https://github.com/nessalabs/nessa-storage/commit/ea875c13b8d9f62025f136e160e1969597393958). The workload contains 14,387 regular files in 2,167 directories. We excluded three symbolic links. The first tree is the actual checkout. Two larger trees repeat the contents of each file twice and four times under the same relative paths. They test cache pressure at a fixed file count. More directories, larger numbers of distinct files and unrelated media can behave differently.
+
+#### Ordinary applications
+
+Linux ext4, the writable Nessa mounts and [JuiceFS Community Edition 1.4.2](https://github.com/juicedata/juicefs/releases/tag/v1.4.2) used the same machine. Each mount, search tool and local coordinator shared one logical CPU. We used the same loopback Floci service with separate object namespaces. Nessa used read delegations and a 256 MiB client page budget. JuiceFS used SQLite metadata, default timeouts, a 256 MiB memory cache and no writeback. These are configured cache sizes. Kernel caches, metadata, in-flight buffers and the Nessa coordinator's separate 32 MiB payload cache also consume memory. We kept the OS cache enabled. We verified the files imported into JuiceFS byte for byte.
+
+Each pair ran fixed-string Git grep on two tracked subtrees followed by ripgrep over the entire tree. Git used the same native Git database. Both tools listed matching paths with two threads. Ripgrep included hidden files, disabled ignore rules and mmap, and treated all bytes as text. We checked every output against independent scans of the corresponding native bytes. Each pair returned 40 and 6,301 paths. Both commands may stop reading a file after its first match.
+
+The first pair used a fresh mount at each size. We then repeated the pair three times. Native pairs ran between mounted pairs. The table reports medians of the whole repeated pairs in seconds. Native includes all twelve interleaved runs per size. The runs were grouped by filesystem. Native variability was largest for the 730.5 MB tree, spanning 0.31 to 3.40 s. Avoid inferring small speed differences or production cloud latency from these samples.
+
+| Tree, decimal MB | ext4 | Previous | New | JuiceFS |
+| ---: | ---: | ---: | ---: | ---: |
+| 182.6 | 0.22 | 3.10 | 3.14 | 10.73 |
+| 365.3 | 0.27 | 8.21 | 8.54 | 19.32 |
+| 730.5 | 0.84 | 22.93 | 31.29 | 40.17 |
+
+A proxy counted data GETs and response bodies during each pair, including range and suffix reads. Startup, listings, headers, writes and peer traffic are outside these measurements. The object store was emulated. The byte totals are a proxy for egress and do not represent a provider invoice. Repeated GETs and repeated MB are separate medians of three pairs.
+
+| Tree MB | Mount | First seconds | First GETs | First MB | Repeat GETs | Repeat MB |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 182.6 | Previous | 12.39 | 1,562 | 239.57 | 0 | 0 |
+| 182.6 | New | 11.09 | 1,623 | 210.23 | 0 | 0 |
+| 182.6 | JuiceFS | 42.25 | 14,263 | 183.83 | 0 | 0 |
+| 365.3 | Previous | 18.11 | 2,907 | 456.03 | 780 | 141.54 |
+| 365.3 | New | 18.92 | 3,000 | 418.23 | 770 | 122.99 |
+| 365.3 | JuiceFS | 43.89 | 17,116 | 426.85 | 8,036 | 206.00 |
+| 730.5 | Previous | 31.81 | 6,172 | 956.45 | 4,143 | 669.10 |
+| 730.5 | New | 38.28 | 6,489 | 896.00 | 4,141 | 613.24 |
+| 730.5 | JuiceFS | 48.13 | 22,842 | 1,074.65 | 18,387 | 858.32 |
+
+The [range planner](../design/features/storage/ranges.md) can fill one hole from the object store and assemble resident edges from the same immutable origin. It checks every demanded span. Sequential full chunks grow speculative reads from 256 KiB to 1 MiB. Requests shrink on a seek. The first pairs used 6–12% fewer bytes, at the cost of 3–5% more GETs. In the 8 MiB sequential adapter fixture the smaller initial window costs one extra GET. A provider with high per-request latency may favor a different tradeoff.
+
+The largest repeated scan was slower on the new build even though it transferred 56 MB less per pair. To check for run order effects we remounted both builds, measured the new build first and alternated the order of the next two pairs. The first pair took 28.32 s on the new build and 26.39 s on the previous one. The repeated pairs took 18.39 and 18.15 s on the new build, versus 18.57 and 14.19 s previously. The size of the slowdown varies. The results support a transfer saving and show a latency risk for scans beyond the cache.
+
+To isolate [page retention](../design/features/storage/admission.md), we gave each mount 8 MiB. We opened and verified 24 files totaling 1.32 MB twice, read 137.83 MB across 27 other files and checked the original 24 files again. The first repeat before pressure took zero GETs on each version. After pressure the old mount used 24 GETs for 1.32 MB and took 79 ms. The new one used zero GETs and took 4.44 ms. This was one targeted trial. Protection helps when some files are demonstrably hot. It cannot hold an entire oversized scan.
+
+#### Search from the agent CLI
+
+We also compared a direct literal search over all files with the same 6,301 expected matches. Each measurement includes starting a CLI process. The coordinator was ready before timing. We checked two immediate repeats, restarted the coordinator with the same private state directory, then checked the first and second queries again. Restart timings exclude coordinator startup and reading the index from disk. Every immediate repeat used zero measured GETs.
+
+| Tree MB | Build | First ms | First GETs | First MB | Next ms | First after restart ms | GETs after restart | MB after restart | Index MB after first query |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 182.6 | Previous | 8,073 | 1,186 | 194.98 | 31 | 5,140 | 958 | 136.59 | 44.49 |
+| 182.6 | New | 7,950 | 1,186 | 191.56 | 28 | 109 | 17 | 3.44 | 45.54 |
+| 730.5 | Previous | 21,752 | 4,537 | 781.50 | 27 | 14,449 | 4,356 | 721.30 | 60.42 |
+| 730.5 | New | 25,809 | 4,537 | 769.90 | 32 | 218 | 43 | 4.41 | 61.48 |
+
+[Verified exact decisions](../design/features/storage/persistence.md) let an unchanged file skip a content read. The coordinator still walks the selected view, checks identity and verifies local drafts. A positive probabilistic filter result still requires verification. Each retained exact decision costs 75 encoded bytes. The optional index shares its 96 MiB cap with summaries and signatures. A missing index, an interrupted append or an eviction can cost reads. The journal remains responsible for acknowledged mutations.
+
+#### Peer edits and recovery
+
+Two Linux machines attached to one writable fork through a private test relay. We primed reads of 4 KiB and 64 KiB and positive and negative searches. After a same-size peer edit, after recovery and after another edit, each read and search returned the expected version. We also tested an open handle, a suspended reader, append, rename, unlink, recreation and twelve replacements with size and mode changes. Open directory handles kept their original listing. New listings reflected the edits.
+
+We blocked a revision upload and paused the object store. After the live project acknowledged a rename, permission change, truncation and 4,476 replacement bytes, we killed the coordinator. Disconnected clients refused metadata and search requests. The previously published data was still visible in the object store. We restarted with the same journal, synced and checked the new path, permissions, bytes and search results on both machines. An independent read from storage returned the new bytes. This exercise covered process loss with an intact journal disk.
+
+Two tenant workers ran under different OS users with the same project, fork and file names. Each returned only its own content and matches across restarts. Neither user could open the other's socket, lock directory or search index. The parent revision counts stayed unchanged. Across four coordinator logs we saw 199 distinct request starts, the expected tenant in each scoped event and no reported event drops. Isolation still depends on trusted operators, private directories, restricted bucket credentials and control over who can connect to a given socket.
 
 ### Linux lookup and scheduling costs
 

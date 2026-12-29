@@ -10,15 +10,40 @@ Search and edit live files directly from the command line, mount the same projec
 
 Use Rust 1.97 or newer, a C toolchain, CMake, and FUSE 3 with access to `/dev/fuse`. On macOS 14 or newer, see the [macFUSE and SwiftUI launcher instructions](apps/macos/README.md).
 
-Set `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` in the launching environment. Use short-lived credentials scoped to the example you run and set `AWS_SESSION_TOKEN` for temporary credentials. `AWS_REGION` defaults to `us-east-1`. The client reads these variables once and does not load profiles or renew credentials. For a trusted S3-compatible service, set `AWS_ENDPOINT_URL` to its HTTPS endpoint. Overrides use path-style addressing. Plain HTTP is restricted to loopback.
-
 ```sh
 cargo build --release --locked -p nessa-storage
 ```
 
+## Choose an object store
+
+The same `s3://bucket/key` and `s3://bucket/project` addresses work across providers. The endpoint selects the service. Keep the bucket name in the URI and supply the service's S3 API base URL separately. An AWS account is only needed for AWS.
+
+| Object store | `AWS_ENDPOINT_URL` | `AWS_REGION` | Where the bucket goes |
+| --- | --- | --- | --- |
+| Amazon S3 | Leave unset | Bucket's AWS region | AWS SDK default |
+| [Cloudflare R2](https://developers.cloudflare.com/r2/api/s3/api/) | `https://<account-id>.r2.cloudflarestorage.com` | `auto` | URL path |
+| [Railway Buckets](https://docs.railway.com/storage-buckets) | `https://t3.storageapi.dev` | `auto` | Hostname for current buckets |
+| Other compatible services | Trusted HTTPS base URL | Provider's signing region | URL path |
+| Local Floci | `http://127.0.0.1:4566` | `us-east-1` | URL path |
+
+Supply `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` through your secret manager. Use the S3 key pair from your bucket provider. Set `AWS_SESSION_TOKEN` only for credentials that come with a session token. Scope access to the required bucket and operations. Nessa reads these settings once when it starts. It does not load profiles or renew credentials. An explicit `AWS_REGION` wins. The default is `auto` for the recognized Railway and R2 endpoints and `us-east-1` elsewhere. Plain HTTP is restricted to loopback.
+
+For R2, copy the S3 API endpoint from the dashboard. Use the matching `.eu.r2.cloudflarestorage.com` or `.fedramp.r2.cloudflarestorage.com` endpoint for a jurisdiction-specific bucket. For Railway, use the endpoint and generated bucket name from **Credentials**. The name must form one lowercase DNS label without dots. Older Railway buckets marked path-style at the same endpoint are unsupported. Custom endpoints reject names ending in `--x-s3` or `--xa-s3` because the AWS SDK applies S3 Express signing rules to them.
+
+For example, with credentials already loaded, read a small range of an existing private object. Replace the account ID, bucket and key with your own values. For Railway change the endpoint to `https://t3.storageapi.dev`.
+
+```sh
+export AWS_ENDPOINT_URL="https://<account-id>.r2.cloudflarestorage.com"
+export AWS_REGION=auto
+./target/release/nessa-storage probe s3://example-bucket/media/clip.mov \
+  --offsets 0 --length 4096
+```
+
+Use [single-object streaming](#stream-a-single-object) for existing media. For an editable directory choose a fresh prefix and [check the provider](#check-an-object-storage-provider) in a dedicated scratch bucket first. A range read alone cannot establish safe writes. The [offline tests](crates/s3/src/tests/addressing.rs) inspect signed requests. The integration tests use Floci. Live R2 and Railway conformance remains unverified.
+
 ## Share a project
 
-Use an existing bucket and a fresh prefix. The project stores its own revision objects under `.nessa/revisions/`. It cannot import an existing folder of S3 keys. Give the server or independent writers permission to list this prefix, read and create revisions, and read and conditionally create `.nessa/write-claim`. Require conditional creation with `If-None-Match: *` and prevent deletion and unconditional overwrite. The backend must offer strongly consistent reads and lexicographic listing. Existing revisions may contain bytes needed by the latest version. Exclude them from expiration policies.
+Use an existing bucket and a fresh prefix. Give each project a dedicated local state directory. Changing the endpoint selects a separate destination and does not migrate existing files or pending edits. The project stores its own revision objects under `.nessa/revisions/`. It cannot import an existing folder of S3 keys. Give the server or independent writers permission to list this prefix, read and create revisions, and read and conditionally create `.nessa/write-claim`. Require conditional creation with `If-None-Match: *` and prevent deletion and unconditional overwrite. The backend must offer strongly consistent reads and lexicographic listing. Existing revisions may contain bytes needed by the latest version. Exclude them from expiration policies.
 
 The first successful claim permanently chooses independent mounts or binds the project to one coordinator identity. Protect the claim like the revisions. Even if startup later fails, the claim may exist. Upgrade all writers together and stop older binaries before starting. Direct bucket writers can bypass these rules.
 
@@ -115,7 +140,7 @@ Success exits with 0. An empty search exits with 1. Direct command errors exit w
 
 Each search selects one view and checks the current paths. The coordinator records compact summaries of fully verified files. Broad scans defer trigram indexing until a later search needs the bytes again. A summary can answer a one-byte query exactly or rule out a longer term. The trigram index can rule out more files. After a complete scan the coordinator can skip whole groups of files in the same view. Accepted direct puts and mounted writes can also supply verified bytes for indexing. Chunk filters narrow reads in large files. A common term may still read most of the data. See the [measurements](docs/design.md#coherent-reads-and-search-groups) for first use, repeat queries and restart.
 
-The coordinator may use up to 96 MiB for `search-index` inside the journal’s private lock directory. The file contains digests and facts about bytes in the project. Protect it like project data. Restart can reuse intact summaries and rebuild posting lists from verified trigram signatures. The current format skips older batches and rebuilds on demand. Compact filters can cause extra checks after restart. A missing or damaged cache causes extra reads. An append failure stops background cache writes for that coordinator. Searches can still retry. If the file is damaged, stop the coordinator and inspect it before removing only that file. Preserve the journal, its lock directory and coordinator identity. See [search design and the proposed hosting boundary](docs/search-and-tenancy.md).
+The coordinator may use up to 96 MiB for `search-index` inside the journal’s private lock directory. The file contains digests and facts about bytes in the project. Protect it like project data. Restart can reuse intact summaries, rebuild postings and recover verified matches and misses. The index stores a digest of each literal with the content identity and decision. Someone with the file can test guesses for a search term. Keep it private and writable only by the trusted coordinator owner. Checksums detect accidental damage. They cannot protect this cache from a malicious owner. A search can finish before its cache entries reach disk. The current format skips older batches and rebuilds on demand. Compact filters can cause extra checks after restart. A missing or damaged cache causes extra reads. An append failure stops background cache writes for that coordinator. Searches can still retry. If the file is damaged, stop the coordinator and inspect it before removing only that file. Preserve the journal, its lock directory and coordinator identity. See [search design and the proposed hosting boundary](docs/search-and-tenancy.md).
 
 ### Keep an agent connection open
 
@@ -137,7 +162,7 @@ Read through `{"done":true}` for each command, including a search with no matche
 
 The Linux attachment is private to the mounting user. Its kernel entries and attributes have zero validity. Directory grants can still save coordinator calls. Explicit access and executable checks use current permissions.
 
-Use `project attach --cache-mib 256 "$NESSA_SOCKET" "$HOME/live-project"` to give one client up to 256 MiB of anonymous kernel pages. The default is 0 and the maximum is 1,024 MiB. This uses memory and may use swap. The client keeps no persistent download directory. Every reopen still goes through the coordinator. A read can use up to four adjacent resident ranges of one inode, generation and size. With `--read-delegations`, that open can confirm resident bytes of the same generation and size under a current directory grant. Otherwise the client asks the coordinator to confirm the read. When space runs out, the client admits new ranges less often to keep some earlier reads through a scan. Large sweeps can still evict all useful entries.
+Use `project attach --cache-mib 256 "$NESSA_SOCKET" "$HOME/live-project"` to give one client up to 256 MiB of anonymous kernel pages. The default is 0 and the maximum is 1,024 MiB. This uses memory and may use swap. The client keeps no persistent download directory. Every reopen still goes through the coordinator. A read can use up to four adjacent resident ranges of one inode, generation and size. With `--read-delegations`, that open can confirm resident bytes of the same generation and size under a current directory grant. Otherwise the client asks the coordinator to confirm the read. The client protects frequently reused, validated ranges within a quarter of its budget. A long scan can still displace them. The S3 adapter reuses overlapping bytes from the same immutable revision and grows sequential read-ahead up to 1 MiB. See [measurements above the cache budget](docs/design.md#searches-above-the-cache-budget).
 
 ### Work on a writable fork
 
@@ -262,7 +287,7 @@ Set those variables, `AWS_REGION`, `NESSA_S3_SCRATCH_BUCKET`, `AWS_ACCESS_KEY_ID
 NESSA_S3_ALLOW_SCRATCH_WRITES=1 just test providers
 ```
 
-The [probe](crates/s3/tests/providers.rs) races two create-only writes, retries the winner, checks listing, reads with matching and stale validators and checks cleanup. If a request fails or the version is uncertain, inspect the scratch bucket for leftover versions under `nessa-storage-conformance/`. The probe never provisions a live bucket. Passing covers the tested operations only. The project client currently uses path-style addressing for custom endpoints. A virtual-host check alone cannot establish mount support for [current Railway buckets](https://docs.railway.com/storage-buckets).
+The [probe](crates/s3/tests/providers.rs) races two create-only writes, retries the winner, checks listing, reads with matching and stale validators and checks cleanup. If a request fails or the version is uncertain, inspect the scratch bucket for leftover versions under `nessa-storage-conformance/`. The probe never provisions a live bucket. Passing covers the tested operations only. The probe and the application share [endpoint selection and signing defaults](design/features/storage/addressing.md). Only the live probe needs `NESSA_S3_PROVIDER` and scratch settings. Floci rejects `auto` because it requires a published AWS region.
 
 ## Development
 

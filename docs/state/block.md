@@ -5,8 +5,11 @@ kind: statechart
 status: implemented
 summary: Overlapping requests share pending data and a single result.
 parent: storage
-sourceRevision: "31cb724bdde224fc58f8a0697d43f385fd6d4951"
+sourceRevision: "2ad2f31627ddbb5d834f4de3240af3621ec77753"
 sources:
+  - design/features/storage/addressing.md
+  - crates/s3/src/tests/addressing.rs
+  - crates/s3/src/lib.rs
   - crates/reader/src/lib.rs
   - crates/reader/tests/reader.rs
   - crates/s3/src/aws.rs
@@ -16,6 +19,8 @@ diagramLinks: {}
 ---
 
 # One block in one reader
+
+Before a reader exists, the [S3 adapter](../../crates/s3/src/lib.rs) validates the bucket for the configured endpoint and obtains the size and strong ETag with HEAD. An invalid destination or failed HEAD stops the open. The [request tests](../../crates/s3/src/tests/addressing.rs) check the signing scope, bucket placement and range validator.
 
 A block number has meaning within one reader pinned to one object. The reader’s mutex protects lookup, admission, completion and eviction. A single source request can cover several adjacent blocks, so those blocks can share the same pending result.
 
