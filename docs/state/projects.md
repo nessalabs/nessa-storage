@@ -5,8 +5,10 @@ kind: statechart
 status: implemented
 summary: Direct clients and mounts share a coordinator. Independent mounts exchange revisions. A writable fork starts at an immutable parent revision.
 parent: storage
-sourceRevision: "031dcba38dc44b72d10c6478f7f45a20885e4645"
+sourceRevision: "6cd724a5959c14f5e650f21f683c85aa9fb10952"
 sources:
+  - design/features/storage/latency.md
+  - crates/project/src/coordinated/direct/scan/tests/cost.rs
   - design/features/storage/density.md
   - crates/cli/src/project/link/audit.rs
   - crates/cli/src/project/link/audit/tests.rs
@@ -215,7 +217,7 @@ stateDiagram-v2
     Starting --> Refused: recovery fails
     Starting --> Grace: recovered under journal lock
     Grace --> Refused: clock or wait fails
-    Grace --> Checking: full protection interval elapsed
+    Grace --> Checking: longest grant protection elapsed under lock
     Checking --> Refused: conflicting head, failed verification or socket bind failure
     Checking --> Claiming: recovery checked and socket reserved
     Claiming --> Refused: mismatched or unconfirmed claim
@@ -307,8 +309,8 @@ stateDiagram-v2
     Verifying --> Reading: verified match or miss
     Reading --> Reading: send results or progress
     Reading --> Failed: read, connection or validation failure
-    Reading --> Saving: search has verified new summaries
-    Saving --> Saving: check session and append packed summaries
+    Reading --> Saving: new summary or signature ready
+    Saving --> Saving: check session and append bound cache batches
     Saving --> Failed: cancelled or fenced
     Saving --> Complete: healthy end even if cache write failed
     Reading --> Complete: receive final success without cache work
@@ -333,7 +335,7 @@ stateDiagram-v2
 
 The caller must check the final status. On a session the first reply to each command must acknowledge its sequence number. This identifies the command and carries no durability guarantee. Any failure ends the session. The server closes it after 60 seconds idle between commands. A long scan sends progress when it reaches a checkpoint. A single blocked interval can still exceed the 60-second wait for a reply. A disconnected client cannot assume a put failed. A confirmed put changes the existing inode in place, preserves executable status and reaches the same publication barrier as a synchronous write. The [put tests](../../crates/project/tests/coordinated/direct/put_tests.rs) include a replacement while waiting for recall. The [socket tests](../../crates/cli/src/project/link/direct/tests.rs) cover interruptions and malformed results.
 
-On startup [replay](../../crates/project/src/coordinated/direct/scan/cache/persistence.rs) accepts only complete summaries from the bound [index file](../../crates/journal/src/search_index.rs). Bad framing, checksum or identity discards the restored cache. A miss scans current bytes. A changed file cannot use the old content identity. Exact query decisions, trigram rows and chunk summaries disappear on restart. Subsequent required full reads can rebuild them. The current format skips old batches and restores full-width buffers. Folding small-file filters can only add candidates. [Admission and range planning](../../design/features/storage/density.md) limit optional work and the gaps between exact spans. Checks run against the current selection even when a prior result was cached. Cache writes can be lost and never acknowledge a file edit. See [recovery scenarios](../../crates/project/src/coordinated/direct/scan/cache/persistence/tests.rs) and [private file checks](../../crates/journal/src/search_index/tests.rs).
+On startup [replay](../../crates/project/src/coordinated/direct/scan/cache/persistence.rs) accepts only complete summaries and trigram signatures from the bound [index file](../../crates/journal/src/search_index.rs). Bad framing, checksum or identity discards the restored cache. A miss scans current bytes. A changed file cannot use the old content identity. Each valid signature recreates postings using fresh local slots. Training can add signatures after the summary was saved. Exact query decisions and chunk summaries disappear on restart. Subsequent required reads can rebuild them. The current format skips old batches and restores full-width buffers. Folding small-file filters can only add candidates. [Admission and range planning](../../design/features/storage/density.md) limit optional work and the gaps between exact spans. Checks run against the current selection even when a prior result was cached. Cache writes can be lost and never acknowledge a file edit. See [recovery scenarios](../../crates/project/src/coordinated/direct/scan/cache/persistence/tests.rs) and [private file checks](../../crates/journal/src/search_index/tests.rs).
 
 ## Live reads and publication
 
@@ -396,14 +398,14 @@ An old handle can still list a name after a peer removes it. A fresh open sees t
 
 ### Directory permission
 
-A lookup can reuse an existing binding when the parent and child have live support in this session. Root is permanent. A hit adds a local reference. Forget pays off those references before releasing the server's count. The [client cache](../../crates/project/src/coordinated/cache/browse.rs) keeps that accounting even when it evicts the name.
+A lookup can reuse an existing binding when the parent and child have live support in this session. Root is permanent. A hit adds a local reference. Forget pays off those references before releasing the server's count. The [client cache](../../crates/project/src/coordinated/cache/browse.rs) keeps that accounting even when it evicts the name. A supported name hit refreshes the linked attribute with the same child stamp. This does not extend permission.
 
 ```mermaid card=lifecycle title="Directory permission"
 stateDiagram-v2
     [*] --> Online
     Online --> Checking: send an eligible operation
-    Checking --> Protected: verified reply and grant before local deadline
-    Checking --> Online: no grant or ordinary refusal
+    Checking --> Protected: matching grant class and epoch before deadline
+    Checking --> Online: missing or late grant or ordinary refusal
     Protected --> Protected: supported name or linked attribute hit
     Protected --> Protected: current read-only handle confirms metadata, EOF or resident bytes
     Protected --> Checking: surrender and send another eligible operation
@@ -421,7 +423,7 @@ stateDiagram-v2
     class Fenced uncertain
 ```
 
-Every logical mutation conflicts with directory permission. A new epoch drops saved observations. A file grant and a directory grant share one slot. A file grant cannot authorize a directory lookup. [Directory permission](../../design/features/storage/sweep.md) can also cover an open validated in the same epoch until close or loss of authority. Every mutation waits for this permission. The [client checks](../../crates/project/src/coordinated/cache/tests/pages/sweep.rs) require matching generation, size, handle, inode and range. The [session tests](../../crates/project/tests/coordinated/browse.rs) exercise orphaned identities and writer admission. The [feature plan](../../design/features/storage/browse.md) links the remaining cases.
+The [directory window](../../design/features/storage/latency.md) starts before sending. A slow exchange can request a longer window next time. A late grant remains subject to recall even when it cannot serve a hit. Restart under the journal lock waits 1,600 ms to cover either class. Every logical mutation conflicts with directory permission. A new epoch drops saved observations. A file grant and a directory grant share one slot. A file grant cannot authorize a directory lookup. [Directory permission](../../design/features/storage/sweep.md) can also cover an open validated in the same epoch until close or loss of authority. Every mutation waits for this permission. The [client checks](../../crates/project/src/coordinated/cache/tests/pages/sweep.rs) require matching generation, size, handle, inode and range. The [session tests](../../crates/project/tests/coordinated/browse.rs) exercise orphaned identities and writer admission. The [feature plan](../../design/features/storage/browse.md) links the remaining cases.
 
 ### Reading stored ranges
 

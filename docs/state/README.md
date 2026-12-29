@@ -5,8 +5,9 @@ kind: system
 status: implemented
 summary: Clients use direct commands or filesystem mounts to access live projects, isolated forks, published snapshots and individual objects.
 parent: null
-sourceRevision: "031dcba38dc44b72d10c6478f7f45a20885e4645"
+sourceRevision: "6cd724a5959c14f5e650f21f683c85aa9fb10952"
 sources:
+  - design/features/storage/latency.md
   - design/features/storage/density.md
   - crates/project/src/coordinated/direct/scan.rs
   - crates/cli/src/project/link/audit.rs
@@ -84,8 +85,8 @@ flowchart LR
     Direct --> Owner
     Owner -->|Check current content| Filters[Verified search summaries]
     Filters -->|Narrow candidate reads| Select[Trigrams and chunk summaries]
-    Select -->|Verify selected spans| Fetch[Bounded search reads]
-    Filters -->|Pack or replay filters| IndexFile[Private disposable index]
+    Select -->|Estimate costs and verify spans| Fetch[Bounded search reads]
+    Filters -->|Pack or replay filters and signatures| IndexFile[Private disposable index]
     CLI -->|Attach| Client[Live mount]
     Client -->|Same open handle| Range[Read cache]
     Client -->|Linux, optional| Pages[Anonymous pages]
@@ -94,7 +95,7 @@ flowchart LR
     Client -->|Read a pinned listing| Page[Directory window]
     Page -->|Missing rows| Owner
     Client -->|Names, attributes and validated read-only opens| Names[Directory permission]
-    Names -->|First lookup or expired permission| Owner
+    Names -->|Check identity and request a timed grant| Owner
     Client -->|Edits| Owner
     Owner -->|Request early return| Client
     CLI -->|Serve| Owner
