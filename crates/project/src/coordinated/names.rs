@@ -28,7 +28,11 @@ impl State {
             ".." => parent_name(parent_path).to_owned(),
             _ => child(parent_path, name)?,
         };
-        let facts = self.metadata.get(&view, &path)?.ok_or(Fault::Missing)?;
+        let facts = match name {
+            "." | ".." => self.metadata.get(&view, &path)?,
+            _ => self.metadata.get_child(&view, parent_path, &path)?,
+        }
+        .ok_or(Fault::Missing)?;
         let ino = self.registry.bind(session, &path)?;
         self.attr_for(ino, facts).map(Response::Attr)
     }

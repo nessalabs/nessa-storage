@@ -232,26 +232,18 @@ fn detached_stored_files_charge_descriptors_without_charging_remote_payload() {
 
 #[test]
 fn spec_meta_003_hit() {
-    let index = Arc::new(CountedIndex::default());
-    let workspace = Workspace::open(
-        index.clone(),
-        Arc::new(MemoryJournal::default()),
-        "coordinator".into(),
-    )
-    .unwrap();
-    let coordinator =
-        Arc::new(Coordinator::new(workspace, Arc::new(TestClock::default())).unwrap());
+    let (index, coordinator) = counted_project();
     let left = coordinator.connect().unwrap();
     let right = coordinator.connect().unwrap();
     let parent = attr(&left, &lookup(ROOT, "dir")).ino;
     let child = lookup(parent, "child");
     let first = attr(&left, &child);
     assert_eq!(first.kind, Kind::Directory);
-    assert_eq!(*index.gets.lock().unwrap(), ["dir", "dir", "dir/child"]);
+    assert_eq!(*index.gets.lock().unwrap(), ["dir", "dir/child"]);
     assert_eq!(attr(&left, &child), first);
     assert_eq!(attr(&right, &child), first);
     assert_eq!(attr(&right, &stat(first.ino)), first);
-    assert_eq!(*index.gets.lock().unwrap(), ["dir", "dir", "dir/child"]);
+    assert_eq!(*index.gets.lock().unwrap(), ["dir", "dir/child"]);
 
     assert_eq!(
         left.call(&Request::Forget {
@@ -372,6 +364,91 @@ fn spec_meta_003_negative() {
     assert_eq!(left.call(&lookup(file.ino, "child")), Err(Fault::Stale));
 }
 
+#[test]
+fn spec_parent_001_depth() {
+    let (index, coordinator) = counted_project();
+    let reader = coordinator.connect().unwrap();
+    let parent = attr(&reader, &lookup(ROOT, "dir")).ino;
+    let deep = attr(&reader, &lookup(parent, "deep")).ino;
+
+    assert_eq!(attr(&reader, &lookup(deep, ".")).ino, deep);
+    assert_eq!(attr(&reader, &lookup(deep, "..")).ino, parent);
+    assert_eq!(attr(&reader, &lookup(deep, "first")).kind, Kind::Directory);
+    assert_eq!(attr(&reader, &lookup(deep, "second")).kind, Kind::Directory);
+    assert_eq!(
+        *index.gets.lock().unwrap(),
+        ["dir", "dir/deep", "dir/deep/first", "dir/deep/second"]
+    );
+}
+
+#[test]
+fn spec_parent_001_change() {
+    let coordinator = Fixture::default().start();
+    let reader = coordinator.connect().unwrap();
+    let writer = coordinator.connect().unwrap();
+    let parent = attr(
+        &writer,
+        &Request::Mkdir {
+            parent: ROOT,
+            name: "parent".into(),
+        },
+    );
+    assert_eq!(attr(&reader, &lookup(ROOT, "parent")).ino, parent.ino);
+    let child = File::create(&writer, parent.ino, "child");
+    assert_eq!(attr(&reader, &lookup(parent.ino, "child")).ino, child.ino);
+
+    assert_eq!(
+        writer.call(&rename(ROOT, "parent", ROOT, "moved")),
+        Ok(Response::Done)
+    );
+    assert_eq!(attr(&reader, &lookup(parent.ino, "child")).ino, child.ino);
+    let replacement = File::create(&writer, ROOT, "parent");
+    assert_eq!(
+        reader.call(&lookup(replacement.ino, "child")),
+        Err(Fault::NotDirectory)
+    );
+    assert_eq!(
+        writer.call(&unlink(parent.ino, "child")),
+        Ok(Response::Done)
+    );
+    assert_eq!(
+        writer.call(&Request::Remove {
+            parent: ROOT,
+            name: "moved".into(),
+            directory: true,
+        }),
+        Ok(Response::Done)
+    );
+    assert_eq!(reader.call(&lookup(parent.ino, "child")), Err(Fault::Stale));
+}
+
+#[test]
+fn spec_parent_001_missing() {
+    let (index, coordinator) = counted_project();
+    let reader = coordinator.connect().unwrap();
+    let parent = attr(&reader, &lookup(ROOT, "dir")).ino;
+    assert_eq!(reader.call(&lookup(parent, "missing")), Err(Fault::Missing));
+    assert_eq!(reader.call(&lookup(parent, "missing")), Err(Fault::Missing));
+    assert_eq!(
+        reader.call(&lookup(parent, "bad/name")),
+        Err(Fault::Invalid)
+    );
+    assert_eq!(*index.gets.lock().unwrap(), ["dir", "dir/missing"]);
+}
+
+fn counted_project() -> (Arc<CountedIndex>, Arc<Coordinator>) {
+    let index = Arc::new(CountedIndex::default());
+    let workspace = Workspace::open(
+        index.clone(),
+        Arc::new(MemoryJournal::default()),
+        "coordinator".into(),
+    )
+    .unwrap();
+    let coordinator =
+        Arc::new(Coordinator::new(workspace, Arc::new(TestClock::default())).unwrap());
+    (index, coordinator)
+}
+
 fn stat(ino: u64) -> Request {
     Request::Attr { ino, handle: None }
 }
@@ -395,12 +472,16 @@ impl ProjectIndex for CountedIndex {
     }
 
     fn len(&self) -> usize {
-        2
+        5
     }
 
     fn get(&self, path: &str) -> io::Result<Option<Entry>> {
         self.gets.lock().unwrap().push(path.to_owned());
-        Ok(matches!(path, "dir" | "dir/child").then_some(Entry::Directory))
+        Ok(matches!(
+            path,
+            "dir" | "dir/child" | "dir/deep" | "dir/deep/first" | "dir/deep/second"
+        )
+        .then_some(Entry::Directory))
     }
 
     fn scan(&self, _: &str, _: usize) -> io::Result<Tree> {

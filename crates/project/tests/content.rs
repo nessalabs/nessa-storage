@@ -410,3 +410,37 @@ fn a_read_view_keeps_a_verified_layout_across_range_calls() {
     );
     assert_eq!(store.offsets(), [2 * CHUNK_BYTES as u64]);
 }
+
+#[test]
+fn exact_read_checks_local_and_default_store_bytes() {
+    let mut store = RecordingStore::default();
+    let local = local_blob(vec![1; CHUNK_BYTES]);
+    let stored = store.insert(vec![2; CHUNK_BYTES]);
+    let blob = chunks_blob(vec![local, stored]).unwrap();
+    let (workspace, store) = workspace(store);
+    let offset = CHUNK_BYTES as u64 - 1;
+
+    let view = ReadView::new(&blob).unwrap();
+    assert_eq!(
+        workspace.read_view_exact(&view, offset, 2).unwrap(),
+        vec![1, 2]
+    );
+    assert_eq!(store.offsets(), vec![0]);
+    assert!(
+        workspace
+            .read_view_exact(&view, blob.size(), 1)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(store.offsets().is_empty());
+
+    let local = Blob::Local {
+        data: vec![3; CHUNK_BYTES].into(),
+        digest: [0; 32],
+    };
+    let blob = chunks_blob(vec![local, blob.parts()[1].clone()]).unwrap();
+    let view = ReadView::new(&blob).unwrap();
+    let error = workspace.read_view_exact(&view, offset, 2).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidData);
+    assert!(store.offsets().is_empty());
+}

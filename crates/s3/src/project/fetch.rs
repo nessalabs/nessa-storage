@@ -6,7 +6,9 @@ use std::{
     thread,
 };
 
-use nessa_storage_project::{CHUNK_BYTES, MAX_PENDING_BYTES, MAX_WHOLE_BYTES, Span, verify_span};
+use nessa_storage_project::{
+    CHUNK_BYTES, MAX_PENDING_BYTES, MAX_WHOLE_BYTES, ReadMode, Span, verify_span,
+};
 
 use super::{
     CHUNK_BATCH_BYTES, Origin, ReadBatch, S3Project, SMALL_WINDOW_BYTES, invalid_data,
@@ -152,11 +154,12 @@ impl S3Project {
         }
     }
 
-    pub(super) fn read_span(&self, span: Span) -> io::Result<Arc<[u8]>> {
+    pub(super) fn read_span(&self, span: Span, mode: ReadMode) -> io::Result<Arc<[u8]>> {
         let end = span_end(span)?;
+        let adaptive = mode == ReadMode::Adaptive;
         let (hit, read_ahead) = {
             let mut cache = self.cache.lock().expect("project cache");
-            (cache.get(span), cache.observe_read(span))
+            (cache.get(span), adaptive && cache.observe_read(span))
         };
         if let Some(bytes) = self.cached_span(span, hit)? {
             return Ok(bytes);
@@ -165,14 +168,13 @@ impl S3Project {
         if end > origin.payload_size {
             return Err(invalid_data("S3 project span extends into the index"));
         }
-        let window = small_window_start(span, end);
         let (range, max_span_size, is_window) = if read_ahead {
             (
                 span.offset..(span.offset + CHUNK_BATCH_BYTES).min(origin.payload_size),
                 CHUNK_BYTES as u64,
                 false,
             )
-        } else if let Some(offset) = window {
+        } else if adaptive && let Some(offset) = small_window_start(span, end) {
             (
                 offset..(offset + SMALL_WINDOW_BYTES).min(origin.payload_size),
                 SMALL_WINDOW_BYTES,
@@ -233,7 +235,15 @@ impl S3Project {
         )
     }
 
-    pub(super) fn read_demanded(&self, spans: &[Span]) -> io::Result<Vec<Arc<[u8]>>> {
+    pub(super) fn read_spans(&self, spans: &[Span], mode: ReadMode) -> io::Result<Vec<Arc<[u8]>>> {
+        match spans {
+            [] => Ok(Vec::new()),
+            [span] => self.read_span(*span, mode).map(|bytes| vec![bytes]),
+            _ => self.read_demanded(spans, mode),
+        }
+    }
+
+    fn read_demanded(&self, spans: &[Span], mode: ReadMode) -> io::Result<Vec<Arc<[u8]>>> {
         let demands = spans
             .iter()
             .enumerate()
@@ -252,7 +262,7 @@ impl S3Project {
                 .iter()
                 .map(|&span| {
                     let hit = cache.get(span);
-                    read_ahead = cache.observe_read(span);
+                    read_ahead = mode == ReadMode::Adaptive && cache.observe_read(span);
                     hit
                 })
                 .collect::<Vec<_>>()

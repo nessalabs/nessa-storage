@@ -208,7 +208,7 @@ fn prop_index_001_enumerated_splits() {
 #[test]
 fn spec_filter_001_short() {
     let fixture = Fixture::new();
-    let data = b"\x00\xff\x80ab-bc".repeat(1024);
+    let data = b"\x00\xff\x80ab-abc-bcd".repeat(1024);
     let view = view([("binary", file(fixture.store.blob(1, &data)))]);
     assert_eq!(
         fixture.search(&view, b"\x00\xff\x80ab", &[]).unwrap(),
@@ -232,7 +232,7 @@ fn spec_filter_001_short() {
     ] {
         assert_eq!(fixture.search(&view, needle, &[]).unwrap(), ["binary"]);
     }
-    assert!(fixture.search(&view, b"abc", &[]).unwrap().is_empty());
+    assert!(fixture.search(&view, b"abcd", &[]).unwrap().is_empty());
     assert_eq!(fixture.store.reads(), 5);
 }
 

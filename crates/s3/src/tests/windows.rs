@@ -5,7 +5,7 @@ use std::{
     thread,
 };
 
-use nessa_storage_project::{Snapshot, Span, Store, Tree, digest};
+use nessa_storage_project::{CHUNK_BYTES, ReadMode, Snapshot, Span, Store, Tree, digest};
 use nessa_storage_records::encode;
 
 use super::{
@@ -139,7 +139,9 @@ fn spec_fetch_002_reuse() {
         record.span(3 * LARGE, LARGE),
         record.span(WINDOW + LARGE, LARGE),
     ];
-    let files = project.read_verified_batch(&demands).unwrap();
+    let files = project
+        .read_verified_batch(&demands, ReadMode::Adaptive)
+        .unwrap();
     for (span, bytes) in demands.iter().zip(files) {
         let offset = span.offset as usize;
         assert_eq!(&*bytes, &record.bytes[offset..offset + LARGE]);
@@ -297,4 +299,135 @@ fn spec_locality_003_corrupt() {
         assert_eq!(error.to_string(), "invalid project file span digest");
     }
     assert_eq!(calls.load(Ordering::Relaxed), 3);
+}
+
+#[test]
+fn spec_plan_001_sparse() {
+    let record = Record::new(1, 3 * WINDOW);
+    let offset = WINDOW + 3 * FILE;
+    let span = record.span(offset, FILE);
+    let (project, calls) = project_requests([record.suffix(), record.get(offset..offset + FILE)]);
+
+    let files = project
+        .read_verified_batch(&[span], ReadMode::Exact)
+        .unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(&*files[0], &record.bytes[offset..offset + FILE]);
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+}
+
+#[test]
+fn spec_plan_001_dense() {
+    let record = Record::new(1, 4 * WINDOW);
+    let isolated = 3 * WINDOW + FILE;
+    let (project, calls) = project_requests([
+        record.suffix(),
+        record.get(0..2 * CHUNK_BYTES),
+        record.get(isolated..isolated + FILE),
+        record.get(2 * CHUNK_BYTES..4 * CHUNK_BYTES),
+        record.get(4 * CHUNK_BYTES..record.payload),
+    ]);
+
+    let prefix = [
+        record.span(0, CHUNK_BYTES),
+        record.span(CHUNK_BYTES, CHUNK_BYTES),
+    ];
+    let files = project
+        .read_verified_batch(&prefix, ReadMode::Adaptive)
+        .unwrap();
+    assert_eq!(
+        [&*files[0], &*files[1]].concat(),
+        &record.bytes[..2 * CHUNK_BYTES]
+    );
+
+    let exact = project
+        .read_verified_batch(&[record.span(isolated, FILE)], ReadMode::Exact)
+        .unwrap();
+    assert_eq!(&*exact[0], &record.bytes[isolated..isolated + FILE]);
+    let middle = [
+        record.span(2 * CHUNK_BYTES, CHUNK_BYTES),
+        record.span(3 * CHUNK_BYTES, CHUNK_BYTES),
+    ];
+    let files = project
+        .read_verified_batch(&middle, ReadMode::Exact)
+        .unwrap();
+    assert_eq!(
+        [&*files[0], &*files[1]].concat(),
+        &record.bytes[2 * CHUNK_BYTES..4 * CHUNK_BYTES]
+    );
+
+    for chunk in 2..6 {
+        record.assert_read(&project, chunk * CHUNK_BYTES, CHUNK_BYTES);
+    }
+    assert_eq!(calls.load(Ordering::Relaxed), 5);
+}
+
+#[test]
+fn spec_plan_001_cached() {
+    let record = Record::new(1, 3 * WINDOW);
+    let (project, calls) = project_requests([record.suffix(), record.window(0), record.window(1)]);
+    record.assert_read(&project, FILE, FILE);
+    record.assert_read(&project, WINDOW + FILE, FILE);
+
+    let crossing = record.span(WINDOW - FILE, 2 * FILE);
+    let neighbor = record.span(WINDOW + 2 * FILE, FILE);
+    let files = project
+        .read_verified_batch(&[crossing, neighbor], ReadMode::Exact)
+        .unwrap();
+    assert_eq!(&*files[0], &record.bytes[WINDOW - FILE..WINDOW + FILE]);
+    assert_eq!(
+        &*files[1],
+        &record.bytes[WINDOW + 2 * FILE..WINDOW + 3 * FILE]
+    );
+
+    let mut wrong = crossing;
+    wrong.digest[0] ^= 1;
+    let error = project
+        .read_verified_batch(&[wrong], ReadMode::Exact)
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidData);
+    assert_eq!(error.to_string(), "invalid project file span digest");
+    assert_eq!(calls.load(Ordering::Relaxed), 3);
+}
+
+#[test]
+fn spec_plan_001_invalid() {
+    let record = Record::new(1, 2 * WINDOW);
+    let offset = FILE;
+    let span = record.span(offset, FILE);
+    let mut damaged = record.bytes[offset..offset + FILE].to_vec();
+    damaged[0] ^= 1;
+    let mut changed = record.get(offset..offset + FILE);
+    changed.reply.headers_mut().insert("etag", r#""changed""#);
+    let (project, calls) = project_requests([
+        record.suffix(),
+        changed,
+        paged_get(1, record_get(record.bytes.len(), offset, &damaged)),
+        record.get(offset..offset + FILE),
+    ]);
+
+    let invalid = Span {
+        offset: u64::MAX,
+        ..span
+    };
+    let error = project
+        .read_verified_batch(&[span, invalid], ReadMode::Exact)
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidData);
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+
+    let error = project
+        .read_verified_batch(&[span], ReadMode::Exact)
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidData);
+    let error = project
+        .read_verified_batch(&[span], ReadMode::Exact)
+        .unwrap_err();
+    assert_eq!(error.to_string(), "invalid project file span digest");
+
+    let files = project
+        .read_verified_batch(&[span], ReadMode::Exact)
+        .unwrap();
+    assert_eq!(&*files[0], &record.bytes[offset..offset + FILE]);
+    assert_eq!(calls.load(Ordering::Relaxed), 4);
 }

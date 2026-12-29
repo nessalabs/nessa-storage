@@ -1,17 +1,32 @@
+use std::sync::OnceLock;
+
 pub(super) struct Matcher<'a> {
     needle: &'a [u8],
-    fallback: Vec<usize>,
+    fallback: OnceLock<Vec<usize>>,
 }
 
 impl<'a> Matcher<'a> {
     pub(super) fn new(needle: &'a [u8]) -> Self {
-        let mut fallback = vec![0; needle.len()];
-        let mut prefix = 0;
-        for (index, &byte) in needle.iter().enumerate().skip(1) {
-            prefix = advance(needle, &fallback, prefix, byte);
-            fallback[index] = prefix;
+        Self {
+            needle,
+            fallback: OnceLock::new(),
         }
-        Self { needle, fallback }
+    }
+
+    fn fallback(&self) -> &[usize] {
+        self.fallback.get_or_init(|| {
+            let mut fallback = vec![0; self.needle.len()];
+            let mut prefix = 0;
+            for (index, &byte) in self.needle.iter().enumerate().skip(1) {
+                prefix = advance(self.needle, &fallback, prefix, byte);
+                fallback[index] = prefix;
+            }
+            fallback
+        })
+    }
+
+    pub(super) fn needle_len(&self) -> usize {
+        self.needle.len()
     }
 
     pub(super) fn contains(&self, bytes: &[u8], matched: &mut usize) -> bool {
@@ -19,12 +34,13 @@ impl<'a> Matcher<'a> {
         if self.needle.len() == 1 {
             return bytes.contains(&first);
         }
+        let fallback = self.fallback();
         for block in bytes.chunks(64) {
             if *matched == 0 && !block.contains(&first) {
                 continue;
             }
             for &byte in block {
-                *matched = advance(self.needle, &self.fallback, *matched, byte);
+                *matched = advance(self.needle, fallback, *matched, byte);
                 if *matched == self.needle.len() {
                     return true;
                 }

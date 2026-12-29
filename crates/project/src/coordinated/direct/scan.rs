@@ -1,11 +1,13 @@
 mod cache;
+mod leaves;
 mod matcher;
 mod parallel;
+mod slices;
 mod summary;
 #[cfg(test)]
 mod tests;
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use crate::view::exclusive_start;
 use crate::{Blob, CHUNK_BYTES, Entry, ProjectView, ReadView, Span, Workspace, digest};
@@ -39,8 +41,10 @@ pub(super) fn run(
                 workspace,
                 cache,
                 query: cache.query(needle),
+                needle,
+                slice_query: OnceLock::new(),
                 matcher: Matcher::new(needle),
-                probes: Probes::new(needle),
+                probes: OnceLock::new(),
             },
             view,
             paths,
@@ -133,11 +137,22 @@ struct Search<'a> {
     workspace: &'a Workspace,
     cache: &'a SearchCache,
     query: Arc<()>,
+    needle: &'a [u8],
+    slice_query: OnceLock<slices::Query>,
     matcher: Matcher<'a>,
-    probes: Probes,
+    probes: OnceLock<Probes>,
 }
 
 impl Search<'_> {
+    fn slice_query(&self) -> &slices::Query {
+        self.slice_query
+            .get_or_init(|| self.cache.slices.query(self.needle))
+    }
+
+    fn probes(&self) -> &Probes {
+        self.probes.get_or_init(|| Probes::new(self.needle))
+    }
+
     fn paths<'env>(
         &'env self,
         view: &ProjectView,
@@ -180,7 +195,8 @@ impl Search<'_> {
                     }
                     _ => None,
                 });
-                self.files(files, pool, output)?;
+                let mut plan = ReadPlan::new(group.len() == 1);
+                self.files(files, &mut plan, pool, output)?;
             }
         }
         Ok(())
@@ -194,6 +210,7 @@ impl Search<'_> {
         output: &mut dyn Output,
     ) -> Result<(), Fault> {
         let mut start = prefix.to_owned();
+        let mut plan = ReadPlan::new(false);
         loop {
             output.check()?;
             let entries = view.scan_prefix(&start, prefix, WINDOW)?;
@@ -201,7 +218,7 @@ impl Search<'_> {
                 Entry::File { blob, .. } => Some((path.as_str(), blob)),
                 Entry::Directory => None,
             });
-            self.files(files, pool, output)?;
+            self.files(files, &mut plan, pool, output)?;
             if entries.len() < WINDOW {
                 return Ok(());
             }
@@ -212,61 +229,105 @@ impl Search<'_> {
 
     fn files<'env, 'file>(
         &'env self,
-        files: impl Iterator<Item = (&'file str, &'file Blob)>,
+        mut files: impl Iterator<Item = (&'file str, &'file Blob)> + Clone,
+        plan: &mut ReadPlan,
         pool: &mut Pool<'_, 'env>,
         output: &mut dyn Output,
     ) -> Result<(), Fault> {
         let mut batch = Batch::default();
-        for (path, blob) in files {
+        let mut first_candidate = true;
+        while let Some((path, blob)) = files.next() {
             output.check()?;
-            if let Err(fault) = self.file(path, blob, &mut batch, pool, output) {
-                batch.flush(pool, output)?;
-                return Err(fault);
+            let mut candidate = match self.prepare(path, blob, &mut batch) {
+                Ok(Prepared::Decided(found)) => {
+                    plan.record_no_read();
+                    batch.decided(path, found, output)?;
+                    continue;
+                }
+                Ok(Prepared::Reused) => {
+                    plan.record_no_read();
+                    continue;
+                }
+                Ok(Prepared::Verify(candidate)) => candidate,
+                Err(fault) => {
+                    batch.flush(pool, output)?;
+                    return Err(fault);
+                }
+            };
+            let leading = std::mem::take(&mut first_candidate);
+            candidate.exact =
+                plan.candidate(|| leading && self.followed_by_decisions(files.clone()));
+            if let Some(span) = candidate.parallel_span()
+                && pool.available()
+            {
+                plan.record_read();
+                batch.schedule(path, candidate, span, pool, output)?;
+                continue;
             }
+            batch.flush(pool, output)?;
+            let content = candidate.content;
+            let verified = self.verify(candidate, || output.check())?;
+            if verified.read {
+                plan.record_read();
+            } else {
+                plan.record_no_read();
+            }
+            emit_match(path, self.save(content, verified), output)?;
         }
         batch.flush(pool, output)
     }
 
-    fn file<'env, 'file>(
-        &'env self,
+    fn followed_by_decisions<'file>(
+        &self,
+        files: impl Iterator<Item = (&'file str, &'file Blob)>,
+    ) -> bool {
+        let required = usize::from(SPARSE_DECISIONS);
+        files
+            .take(required)
+            .take_while(|(_, blob)| {
+                self.cache
+                    .can_skip_read(blob, &self.query, self.slice_query(), self.probes())
+            })
+            .count()
+            == required
+    }
+
+    fn prepare<'file>(
+        &self,
         path: &'file str,
         blob: &Blob,
         batch: &mut Batch<'file>,
-        pool: &mut Pool<'_, 'env>,
-        output: &mut dyn Output,
-    ) -> Result<(), Fault> {
+    ) -> Result<Prepared, Fault> {
         let read = ReadView::new(blob)?;
         let content = Content::new(blob)?;
         if let Some(found) = self.cache.get(&self.query, &content) {
             validate_local(blob)?;
-            return batch.decided(path, found, output);
+            return Ok(Prepared::Decided(found));
         }
         if batch.reuse(path, blob, content)? {
-            return Ok(());
+            return Ok(Prepared::Reused);
         }
-        let build = match self.cache.check_summary(&content, &self.probes) {
+        let summary = if self.cache.slices.excludes(self.slice_query(), content) {
+            SummaryCheck::Decided(false)
+        } else {
+            self.cache.check_summary(&content, self.probes())
+        };
+        let build = match summary {
             SummaryCheck::Decided(found) => {
                 validate_local(blob)?;
                 self.cache.insert(&self.query, content, found);
-                return batch.decided(path, found, output);
+                return Ok(Prepared::Decided(found));
             }
             SummaryCheck::Read => false,
             SummaryCheck::Build => true,
         };
-        let candidate = Candidate {
+        Ok(Prepared::Verify(Candidate {
             blob: blob.clone(),
             read,
             content,
             build,
-        };
-        if let Some(span) = candidate.parallel_span()
-            && pool.available()
-        {
-            return batch.schedule(path, candidate, span, pool, output);
-        }
-        batch.flush(pool, output)?;
-        let found = self.save(content, self.verify(candidate, || output.check())?);
-        emit_match(path, found, output)
+            exact: false,
+        }))
     }
 
     fn verify(
@@ -275,37 +336,117 @@ impl Search<'_> {
         mut check: impl FnMut() -> Result<(), Fault>,
     ) -> Result<Verified, Fault> {
         let Candidate {
-            blob, read, build, ..
+            blob,
+            read,
+            content,
+            build,
+            exact,
         } = candidate;
-        let mut builder = build.then(|| Builder::new(blob.size()));
+        if matches!(blob, Blob::Chunks { .. }) {
+            check()?;
+            let mut validated_local = false;
+            if let Some(found) =
+                self.cache
+                    .leaves
+                    .verify(&blob, &self.matcher, self.probes(), |offset, count| {
+                        check()?;
+                        if !validated_local {
+                            validate_local(&blob)?;
+                            validated_local = true;
+                        }
+                        Ok(self.workspace.read_view_exact(&read, offset, count)?)
+                    })?
+            {
+                if !validated_local {
+                    validate_local(&blob)?;
+                }
+                check()?;
+                return Ok(Verified {
+                    found,
+                    read: validated_local,
+                    built: Built::default(),
+                });
+            }
+        }
+
+        let mut builders = Builders {
+            summary: build.then(|| Builder::new(blob.size())),
+            signature: self.cache.slices.builder(content),
+            leaves: self.cache.leaves.builder(&blob),
+        };
         let mut offset = 0;
         let mut matched = 0;
         let mut found = false;
         while offset < blob.size() {
             check()?;
             let count = read_size(&blob, blob.size() - offset, offset);
-            let bytes = self.workspace.read_view(&read, offset, count)?;
-            if let Some(builder) = &mut builder {
-                builder.extend(&bytes);
-            }
+            let bytes = if exact {
+                self.workspace.read_view_exact(&read, offset, count)?
+            } else {
+                self.workspace.read_view(&read, offset, count)?
+            };
+            builders.extend(&bytes);
             if !found {
                 found = self.matcher.contains(&bytes, &mut matched);
             }
             offset += count as u64;
         }
+        let built = builders.finish();
+        check()?;
         Ok(Verified {
             found,
-            summary: builder.map(Builder::finish),
+            read: offset != 0,
+            built,
         })
     }
 
     fn save(&self, content: Content, result: Verified) -> bool {
-        if let Some(summary) = result.summary {
+        if let Some(summary) = result.built.summary {
             self.cache.summarize(content, summary);
+        }
+        if let Some(signature) = result.built.signature {
+            self.cache.slices.insert(content, signature);
+        }
+        if let Some(leaves) = result.built.leaves {
+            self.cache.leaves.insert(leaves);
         }
         self.cache.insert(&self.query, content, result.found);
         result.found
     }
+}
+
+const SPARSE_DECISIONS: u8 = 8;
+
+struct ReadPlan {
+    isolated: bool,
+    decided: u8,
+}
+
+impl ReadPlan {
+    fn new(isolated: bool) -> Self {
+        Self {
+            isolated,
+            decided: 0,
+        }
+    }
+
+    fn record_no_read(&mut self) {
+        self.decided = self.decided.saturating_add(1);
+    }
+
+    fn record_read(&mut self) {
+        self.decided = 0;
+    }
+
+    fn candidate(&self, followed_by_decisions: impl FnOnce() -> bool) -> bool {
+        self.isolated || self.decided >= SPARSE_DECISIONS || followed_by_decisions()
+    }
+}
+
+enum Prepared {
+    Decided(bool),
+    Reused,
+    Verify(Candidate),
 }
 
 struct Candidate {
@@ -313,6 +454,7 @@ struct Candidate {
     read: ReadView,
     content: Content,
     build: bool,
+    exact: bool,
 }
 
 impl Candidate {
@@ -326,7 +468,43 @@ impl Candidate {
 
 struct Verified {
     found: bool,
+    read: bool,
+    built: Built,
+}
+
+struct Builders {
+    summary: Option<Builder>,
+    signature: Option<slices::Builder>,
+    leaves: Option<leaves::Builder>,
+}
+
+impl Builders {
+    fn extend(&mut self, bytes: &[u8]) {
+        if let Some(summary) = &mut self.summary {
+            summary.extend(bytes);
+        }
+        if let Some(signature) = &mut self.signature {
+            signature.extend(bytes);
+        }
+        if let Some(leaves) = &mut self.leaves {
+            leaves.extend(bytes);
+        }
+    }
+
+    fn finish(self) -> Built {
+        Built {
+            summary: self.summary.map(Builder::finish),
+            signature: self.signature.map(slices::Builder::finish),
+            leaves: self.leaves.map(leaves::Builder::finish),
+        }
+    }
+}
+
+#[derive(Default)]
+struct Built {
     summary: Option<Summary>,
+    signature: Option<slices::Signature>,
+    leaves: Option<leaves::Built>,
 }
 
 fn emit_match(path: &str, found: bool, output: &mut dyn Output) -> Result<(), Fault> {

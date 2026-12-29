@@ -12,6 +12,15 @@ pub use content::{ReadView, chunks_blob, digest, local_blob, read_range, verify_
 pub use view::{IndexPin, IndexPublish, ProjectIndex, ProjectRoot, ProjectView};
 pub use workspace::{PublishedView, Workspace};
 
+/// Controls prefetch for a verified batch of spans.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ReadMode {
+    /// Allow the store to fetch nearby payload for subsequent reads.
+    Adaptive,
+    /// Fetch only demanded payload spans.
+    Exact,
+}
+
 pub trait Store: Send + Sync {
     fn claim(&self, _owner_id: Option<[u8; 32]>) -> io::Result<()> {
         Err(io::Error::new(
@@ -60,7 +69,7 @@ pub trait Store: Send + Sync {
     }
 
     /// Returns verified leaves in the same order as the requested spans.
-    fn read_verified_batch(&self, spans: &[Span]) -> io::Result<Vec<Arc<[u8]>>> {
+    fn read_verified_batch(&self, spans: &[Span], _mode: ReadMode) -> io::Result<Vec<Arc<[u8]>>> {
         spans.iter().map(|span| self.read_verified(*span)).collect()
     }
 }

@@ -10,8 +10,8 @@ use aws_sdk_s3::primitives::ByteStream;
 use lru::LruCache;
 use nessa_storage_core::ObjectLocation;
 use nessa_storage_project::{
-    Blob, CHUNK_BYTES, Entry, IndexPublish, MAX_PENDING_BYTES, ProjectRoot, Publish, Snapshot,
-    Span, Store, verify_span,
+    Blob, CHUNK_BYTES, Entry, IndexPublish, MAX_PENDING_BYTES, ProjectRoot, Publish, ReadMode,
+    Snapshot, Span, Store, verify_span,
 };
 use nessa_storage_records::{
     DecodedPage, MAX_PAGE_BYTES, MAX_RECORD_BYTES, PageDescriptor, PageRoot, RevisionIndex,
@@ -693,7 +693,7 @@ impl Store for S3Project {
     }
 
     fn read(&self, span: Span) -> io::Result<Arc<[u8]>> {
-        self.read_span(span)
+        self.read_span(span, ReadMode::Adaptive)
     }
 
     fn independent_reads(&self, left: Span, right: Span) -> bool {
@@ -708,12 +708,8 @@ impl Store for S3Project {
         self.read(span)
     }
 
-    fn read_verified_batch(&self, spans: &[Span]) -> io::Result<Vec<Arc<[u8]>>> {
-        match spans {
-            [] => Ok(Vec::new()),
-            [span] => self.read_verified(*span).map(|bytes| vec![bytes]),
-            _ => self.read_demanded(spans),
-        }
+    fn read_verified_batch(&self, spans: &[Span], mode: ReadMode) -> io::Result<Vec<Arc<[u8]>>> {
+        self.read_spans(spans, mode)
     }
 }
 

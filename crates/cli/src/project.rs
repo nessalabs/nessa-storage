@@ -1,7 +1,10 @@
 use std::{
+    error::Error,
+    fmt,
     io::{self, ErrorKind, Write},
     num::NonZeroU64,
     path::{Path, PathBuf},
+    process::ExitCode,
     sync::Arc,
     time::Duration,
 };
@@ -16,11 +19,12 @@ use nessa_storage_project::{
 use nessa_storage_s3::{Fork, validate_project_location};
 use serde_json::{Value, json};
 
-use super::commands::{invalid_location, write_json};
+use super::commands::{self, invalid_location, write_json};
 
 mod clock;
 pub(super) mod link;
 pub(super) mod native;
+mod scope;
 
 #[cfg(test)]
 mod tests;
@@ -105,6 +109,32 @@ pub(super) enum ProjectCommand {
         #[arg(long)]
         journal: PathBuf,
     },
+    /// Serve a provisioned tenant project over a private Unix socket.
+    #[command(
+        after_help = "nessa-storage project serve-tenant --root s3://bucket/base --tenant tenant-1 --project project-1 --state-dir /private/project-1 --agent builder --fork build --from 42"
+    )]
+    ServeTenant {
+        /// Trusted S3 root under which tenant projects are provisioned.
+        #[arg(long, value_name = "S3_URI")]
+        root: String,
+        /// Opaque tenant identifier.
+        #[arg(long, value_name = "ID")]
+        tenant: String,
+        /// Opaque project identifier.
+        #[arg(long, value_name = "ID")]
+        project: String,
+        /// Provisioned, owner-only absolute directory for this coordinator.
+        #[arg(long, value_name = "DIR")]
+        state_dir: PathBuf,
+        /// Agent name recorded on published revisions.
+        #[arg(long, value_name = "ID")]
+        agent: String,
+        /// Include successful routine mount requests in the audit log.
+        #[arg(long)]
+        trace_mount_reads: bool,
+        #[command(flatten)]
+        fork: ForkArgs,
+    },
     /// Mount a project served over a private Unix socket.
     #[cfg_attr(
         target_os = "linux",
@@ -178,6 +208,8 @@ pub(super) trait Effects {
 
     fn mount_snapshot(&self, published: PublishedView, mountpoint: &Path) -> io::Result<()>;
 
+    fn validate_scope_socket(&self, socket: &Path) -> io::Result<()>;
+
     fn bind(&self, socket: &Path) -> io::Result<Box<dyn Listener>>;
 
     fn server_clock(&self) -> Arc<dyn LeaseClock>;
@@ -192,8 +224,38 @@ pub(super) trait Effects {
     ) -> io::Result<()>;
 }
 
+#[derive(Debug)]
+struct ScopedServerFailure(io::Error);
+
+impl fmt::Display for ScopedServerFailure {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(formatter)
+    }
+}
+
+impl Error for ScopedServerFailure {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
+pub(super) fn exit(result: io::Result<()>, stderr: &mut dyn Write) -> ExitCode {
+    if result.as_ref().is_err_and(|error| {
+        error
+            .get_ref()
+            .is_some_and(|cause| cause.is::<ScopedServerFailure>())
+    }) {
+        return ExitCode::FAILURE;
+    }
+    commands::exit(result, stderr)
+}
+
 pub(super) trait Listener {
-    fn serve(self: Box<Self>, coordinator: Arc<Coordinator>) -> io::Result<()>;
+    fn serve(
+        self: Box<Self>,
+        coordinator: Arc<Coordinator>,
+        scope: Option<link::ServiceScope>,
+    ) -> io::Result<()>;
 }
 
 pub(super) fn execute(
@@ -210,7 +272,7 @@ pub(super) fn execute(
             journal,
             poll_ms,
         } => {
-            let location = project_location(&project, fork)?;
+            let location = project_location(&project, &fork)?;
             validate_author(&agent)
                 .map_err(|error| io::Error::new(ErrorKind::InvalidInput, error))?;
             let (journal, mountpoint) =
@@ -230,7 +292,7 @@ pub(super) fn execute(
             mountpoint,
             revision,
         } => {
-            let location = project_location(&project, fork)?;
+            let location = project_location(&project, &fork)?;
             let store = effects.open_store(&location)?;
             let published = PublishedView::open(store, revision)?;
             effects.mount_snapshot(published, &mountpoint)
@@ -242,20 +304,29 @@ pub(super) fn execute(
             agent,
             journal,
         } => {
-            let location = project_location(&project, fork)?;
-            validate_author(&agent)
-                .map_err(|error| io::Error::new(ErrorKind::InvalidInput, error))?;
-            let (journal, owner_id) =
-                effects.open_coordinator_journal(location.journal_location(), &journal, &socket)?;
-            let store = effects.open_store(&location)?;
-            let workspace = Workspace::open(Arc::clone(&store), journal, agent)?;
-            let coordinator =
-                Coordinator::new(workspace, effects.server_clock()).map_err(|fault| {
-                    io::Error::other(format!("coordinator startup failed: {fault:?}"))
-                })?;
-            let listener = effects.bind(&socket)?;
-            store.claim(Some(owner_id))?;
-            listener.serve(Arc::new(coordinator))
+            let location = project_location(&project, &fork)?;
+            serve(effects, location, &socket, &journal, agent, None)
+        }
+        ProjectCommand::ServeTenant {
+            root,
+            tenant,
+            project,
+            state_dir,
+            agent,
+            fork,
+            trace_mount_reads,
+        } => {
+            let (location, scope) =
+                scope::resolve(&root, tenant, project, fork, trace_mount_reads)?;
+            let state_dir = scope::state_directory(&state_dir)?;
+            serve(
+                effects,
+                location,
+                &state_dir.join("project.sock"),
+                &state_dir.join("project.pending"),
+                agent,
+                Some(scope),
+            )
         }
         ProjectCommand::Attach {
             socket,
@@ -276,7 +347,7 @@ pub(super) fn execute(
             fork,
             limit,
         } => {
-            let location = project_location(&project, fork)?;
+            let location = project_location(&project, &fork)?;
             let history = if limit == 0 {
                 Vec::new()
             } else {
@@ -291,7 +362,7 @@ pub(super) fn execute(
             path,
             revision,
         } => {
-            let location = project_location(&project, fork)?;
+            let location = project_location(&project, &fork)?;
             validate_path(&path).map_err(|error| io::Error::new(ErrorKind::InvalidInput, error))?;
             let store = effects.open_store(&location)?;
             let root = open_index(&store, revision)?;
@@ -327,14 +398,37 @@ pub(super) fn execute(
     }
 }
 
-fn project_location(value: &str, args: ForkArgs) -> io::Result<ProjectLocation> {
+fn serve(
+    effects: &dyn Effects,
+    location: ProjectLocation,
+    socket: &Path,
+    journal: &Path,
+    agent: String,
+    scope: Option<link::ServiceScope>,
+) -> io::Result<()> {
+    validate_author(&agent).map_err(|error| io::Error::new(ErrorKind::InvalidInput, error))?;
+    if scope.is_some() {
+        effects.validate_scope_socket(socket)?;
+    }
+    let (journal, owner_id) =
+        effects.open_coordinator_journal(location.journal_location(), journal, socket)?;
+    let store = effects.open_store(&location)?;
+    let workspace = Workspace::open(Arc::clone(&store), journal, agent)?;
+    let coordinator = Coordinator::new(workspace, effects.server_clock())
+        .map_err(|fault| io::Error::other(format!("coordinator startup failed: {fault:?}")))?;
+    let listener = effects.bind(socket)?;
+    store.claim(Some(owner_id))?;
+    listener.serve(Arc::new(coordinator), scope)
+}
+
+fn project_location(value: &str, args: &ForkArgs) -> io::Result<ProjectLocation> {
     let location = value.parse().map_err(invalid_location)?;
-    match (args.fork, args.from) {
+    match (args.fork.as_deref(), args.from) {
         (None, None) => {
             validate_project_location(&location)?;
             Ok(ProjectLocation::Main(location))
         }
-        (Some(name), Some(base)) => Fork::new(&location, &name, base).map(ProjectLocation::Fork),
+        (Some(name), Some(base)) => Fork::new(&location, name, base).map(ProjectLocation::Fork),
         _ => Err(io::Error::new(
             ErrorKind::InvalidInput,
             "--fork and --from must be supplied together",

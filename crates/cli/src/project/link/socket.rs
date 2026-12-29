@@ -32,6 +32,23 @@ pub(in crate::project) struct BoundSocket {
 }
 
 impl BoundSocket {
+    pub(in crate::project) fn validate_scoped_path(path: &Path) -> io::Result<()> {
+        UnixAddr::new(path)?;
+        let directory = path.parent().expect("scoped socket has a state directory");
+        let owner = Uid::effective().as_raw();
+        let ancestors: Vec<_> = directory.ancestors().skip(1).collect();
+        for ancestor in ancestors.into_iter().rev() {
+            check_directory_ancestor(&fs::symlink_metadata(ancestor)?, owner)?;
+        }
+        let state = fs::symlink_metadata(directory)?;
+        if !state.is_dir() || state.uid() != owner || state.mode() & 0o7777 != 0o700 {
+            return Err(permission_denied(
+                "state directory must be an owned directory with mode 0700",
+            ));
+        }
+        Ok(())
+    }
+
     pub fn bind(path: &Path) -> io::Result<Self> {
         let path = vacant_socket_path(path)?;
         let listener = UnixListener::bind(&path)?;
@@ -175,20 +192,24 @@ fn private_socket_path(path: &Path) -> io::Result<PathBuf> {
         ));
     }
     for ancestor in directory.ancestors().skip(1) {
-        let ancestor = fs::symlink_metadata(ancestor)?;
-        let mode = ancestor.mode();
-        if !ancestor.is_dir()
-            || (ancestor.uid() != owner && ancestor.uid() != 0)
-            || (mode & 0o022 != 0 && mode & 0o1000 == 0)
-        {
-            return Err(permission_denied(
-                "coordinator socket has an unprotected ancestor",
-            ));
-        }
+        check_directory_ancestor(&fs::symlink_metadata(ancestor)?, owner)?;
     }
     let path = directory.join(name);
     UnixAddr::new(path.as_path())?;
     Ok(path)
+}
+
+fn check_directory_ancestor(metadata: &Metadata, owner: u32) -> io::Result<()> {
+    let mode = metadata.mode();
+    if !metadata.is_dir()
+        || (metadata.uid() != owner && metadata.uid() != 0)
+        || (mode & 0o022 != 0 && mode & 0o1000 == 0)
+    {
+        return Err(permission_denied(
+            "coordinator socket has an unprotected ancestor",
+        ));
+    }
+    Ok(())
 }
 
 fn permission_denied(message: &'static str) -> io::Error {

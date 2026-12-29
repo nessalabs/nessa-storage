@@ -1,4 +1,5 @@
 mod index;
+mod selective;
 
 use std::collections::HashMap;
 use std::io;
@@ -6,7 +7,9 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::coordinated::Kind;
-use crate::{Journal, Pending, Publish, Snapshot, Span, Store, Tree, chunks_blob, local_blob};
+use crate::{
+    Journal, Pending, Publish, ReadMode, Snapshot, Span, Store, Tree, chunks_blob, local_blob,
+};
 
 use super::cache::{DECISIONS, RECENT_DECISIONS};
 use super::*;
@@ -15,6 +18,7 @@ use super::*;
 struct MemoryStore {
     data: Mutex<HashMap<u64, Arc<[u8]>>>,
     reads: AtomicUsize,
+    exact: Mutex<Vec<Span>>,
 }
 
 impl MemoryStore {
@@ -44,6 +48,13 @@ impl Store for MemoryStore {
 
     fn publish(&self, _: &Snapshot) -> io::Result<Publish> {
         panic!("unexpected publish");
+    }
+
+    fn read_verified_batch(&self, spans: &[Span], mode: ReadMode) -> io::Result<Vec<Arc<[u8]>>> {
+        if mode == ReadMode::Exact {
+            self.exact.lock().unwrap().extend_from_slice(spans);
+        }
+        spans.iter().map(|span| self.read_verified(*span)).collect()
     }
 
     fn read(&self, span: Span) -> io::Result<Arc<[u8]>> {
@@ -355,7 +366,7 @@ fn spec_direct_001_mutation() {
 #[test]
 fn spec_direct_002_reuse() {
     let fixture = Fixture::new();
-    let blob = fixture.store.blob(1, b"hit mi is ss");
+    let blob = fixture.store.blob(1, b"hit mis iss");
     let original = view([("original", file(blob.clone()))]);
     assert_eq!(
         fixture.search(&original, b"hit", &[]).unwrap(),

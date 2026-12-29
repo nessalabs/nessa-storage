@@ -247,6 +247,9 @@ endpoint=$(floci_endpoint "$(< "$cidfile")")
 floci_wait "$endpoint"
 floci_test_env "$endpoint"
 timeout 30s python3 -E "$scripts/coordinated.py" init "$bucket"
+if [[ $mode = test ]]; then
+    timeout --kill-after=5s 150s python3 -EB "$scripts/coordinated-scope.py" "$NESSA_BIN" "s3://$bucket/scoped-smoke" "$work"
+fi
 
 start_coordinator
 start_mount alice

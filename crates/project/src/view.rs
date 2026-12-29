@@ -88,28 +88,41 @@ pub struct ProjectView {
     local: Arc<Tree>,
 }
 
+pub(crate) struct VisibleDirectory {
+    view: WeakProjectView,
+    path: Arc<str>,
+}
+
 pub(crate) struct WeakProjectView {
     index: Option<Weak<dyn ProjectIndex>>,
     base: Weak<Tree>,
     local: Weak<Tree>,
 }
 
+#[derive(PartialEq, Eq)]
+struct ViewIdentity {
+    index: Option<*const ()>,
+    base: *const Tree,
+    local: *const Tree,
+}
+
+impl ViewIdentity {
+    fn new(index: Option<*const dyn ProjectIndex>, base: *const Tree, local: *const Tree) -> Self {
+        Self {
+            index: index.map(|index| index.cast()),
+            base,
+            local,
+        }
+    }
+}
+
 impl WeakProjectView {
     pub(crate) fn matches(&self, view: &ProjectView) -> bool {
-        self.upgrade()
-            .is_some_and(|cached| cached.same_snapshot(view))
-    }
-
-    fn upgrade(&self) -> Option<ProjectView> {
-        let index = match &self.index {
-            Some(index) => Some(index.upgrade()?),
-            None => None,
-        };
-        Some(ProjectView {
-            index,
-            base: self.base.upgrade()?,
-            local: self.local.upgrade()?,
-        })
+        ViewIdentity::new(
+            self.index.as_ref().map(Weak::as_ptr),
+            self.base.as_ptr(),
+            self.local.as_ptr(),
+        ) == view.identity()
     }
 }
 
@@ -131,6 +144,29 @@ impl ProjectView {
 
     pub fn get(&self, path: &str) -> io::Result<Option<Entry>> {
         lookup(path, |key| self.entry(key))
+    }
+
+    pub(crate) fn resolve_metadata(
+        &self,
+        path: &Arc<str>,
+        parent: Option<&VisibleDirectory>,
+    ) -> io::Result<Option<(Entry, Option<VisibleDirectory>)>> {
+        let entry = if parent.is_some_and(|parent| {
+            !path.is_empty()
+                && parent.view.matches(self)
+                && &*parent.path == path.rsplit_once('/').map_or("", |(parent, _)| parent)
+        }) {
+            self.entry(path)?
+        } else {
+            self.get(path)?
+        };
+        Ok(entry.map(|entry| {
+            let directory = matches!(entry, Entry::Directory).then(|| VisibleDirectory {
+                view: self.downgrade(),
+                path: path.clone(),
+            });
+            (entry, directory)
+        }))
     }
 
     /// Retains metadata for an untouched path in the paged root.
@@ -157,12 +193,15 @@ impl ProjectView {
     }
 
     pub fn same_snapshot(&self, other: &Self) -> bool {
-        let same_index = match (&self.index, &other.index) {
-            (Some(left), Some(right)) => Arc::ptr_eq(left, right),
-            (None, None) => true,
-            _ => false,
-        };
-        same_index && Arc::ptr_eq(&self.base, &other.base) && Arc::ptr_eq(&self.local, &other.local)
+        self.identity() == other.identity()
+    }
+
+    fn identity(&self) -> ViewIdentity {
+        ViewIdentity::new(
+            self.index.as_ref().map(Arc::as_ptr),
+            Arc::as_ptr(&self.base),
+            Arc::as_ptr(&self.local),
+        )
     }
 
     pub fn is_empty(&self) -> bool {
@@ -472,6 +511,40 @@ mod tests {
         assert_eq!(Arc::strong_count(&index), 1);
         assert_eq!(Arc::strong_count(&base), 1);
         assert_eq!(Arc::strong_count(&local), 1);
+    }
+
+    #[test]
+    fn directory_proof_rejects_different_parents_and_views() {
+        let index = Arc::new(Pages::new(directories(&[
+            "dir",
+            "dir/child",
+            "dir/missing/child",
+        ])));
+        let view = ProjectView::new(Some(index.clone()), Arc::default(), Arc::default());
+        let (_, proof) = view
+            .resolve_metadata(&Arc::from("dir"), None)
+            .unwrap()
+            .unwrap();
+        let proof = proof.unwrap();
+
+        assert!(
+            view.resolve_metadata(&Arc::from("dir/child"), Some(&proof))
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            view.resolve_metadata(&Arc::from("dir/missing/child"), Some(&proof))
+                .unwrap()
+                .is_none()
+        );
+        let replaced =
+            ProjectView::new(Some(index), Arc::new(directories(&["dir"])), Arc::default());
+        assert!(
+            replaced
+                .resolve_metadata(&Arc::from("dir/child"), Some(&proof))
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]

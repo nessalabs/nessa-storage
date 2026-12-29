@@ -18,11 +18,19 @@ use signal_hook::{
     low_level::emulate_default_handler,
 };
 
+use crate::project::ScopedServerFailure;
+
 use super::{
-    FRAME_TIMEOUT, IDLE_TIMEOUT, PROTOCOL_VERSION, RECALL, codec, direct, frame, require_protocol,
+    FRAME_TIMEOUT, IDLE_TIMEOUT, PROTOCOL_VERSION, RECALL,
+    audit::{self, Audit, PublicationPhase, ServiceScope},
+    codec, direct, frame, require_protocol,
     socket::{BoundSocket, check_peer},
 };
 
+#[cfg(test)]
+mod tests;
+
+const AUDIT_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
 const MAX_CONNECTIONS: usize = 32;
 const ACCEPT_INTERVAL: Duration = Duration::from_millis(20);
 const PUBLISH_INTERVAL: Duration = Duration::from_millis(500);
@@ -31,6 +39,26 @@ const RECALL_INTERVAL: Duration = Duration::from_millis(2);
 pub(in crate::project) fn serve(
     socket: BoundSocket,
     coordinator: Arc<Coordinator>,
+) -> io::Result<()> {
+    serve_with_audit(socket, coordinator, None)
+}
+
+pub(in crate::project) fn serve_scoped(
+    socket: BoundSocket,
+    coordinator: Arc<Coordinator>,
+    scope: ServiceScope,
+) -> io::Result<()> {
+    let (audit, drained) = Audit::new(scope, audit::SystemSource::new(), Box::new(audit::stderr))?;
+    let result = serve_with_audit(socket, coordinator, Some(&audit));
+    drop(audit);
+    let _ = drained.recv_timeout(AUDIT_DRAIN_TIMEOUT);
+    result
+}
+
+fn serve_with_audit(
+    socket: BoundSocket,
+    coordinator: Arc<Coordinator>,
+    audit: Option<&Audit>,
 ) -> io::Result<()> {
     let mut signals = Signals::new([SIGINT, SIGTERM])?;
     let close_signals = signals.handle();
@@ -47,16 +75,26 @@ pub(in crate::project) fn serve(
                     }
                 }
             })?;
-        let result = serve_bound(&socket.listener, &coordinator, &stopped);
+        let result = serve_listener(&socket.listener, &coordinator, &stopped, audit);
         close_signals.close();
         result
     })
 }
 
+#[cfg(test)]
 pub(super) fn serve_bound(
     listener: &UnixListener,
     coordinator: &Arc<Coordinator>,
     stopped: &AtomicBool,
+) -> io::Result<()> {
+    serve_listener(listener, coordinator, stopped, None)
+}
+
+fn serve_listener(
+    listener: &UnixListener,
+    coordinator: &Arc<Coordinator>,
+    stopped: &AtomicBool,
+    audit: Option<&Audit>,
 ) -> io::Result<()> {
     thread::scope(|scope| {
         let mut workers: Vec<Worker<'_>> = Vec::new();
@@ -64,7 +102,7 @@ pub(super) fn serve_bound(
         let publisher = thread::Builder::new()
             .name("nessa-coordinator-publish".into())
             .spawn_scoped(scope, move || {
-                publish(coordinator, stopped, publication_stopped)
+                publish(coordinator, stopped, publication_stopped, audit)
             })?;
 
         let result = (|| {
@@ -83,7 +121,16 @@ pub(super) fn serve_bound(
                             .name("nessa-coordinator-session".into())
                             .spawn_scoped(scope, move || {
                                 if let Ok(session) = coordinator.connect() {
-                                    let _ = serve_peer(&stream, &session, stopped, IDLE_TIMEOUT);
+                                    let _ = (|| {
+                                        let audit = audit.map(Audit::session).transpose()?;
+                                        serve_session(
+                                            &stream,
+                                            &session,
+                                            stopped,
+                                            IDLE_TIMEOUT,
+                                            audit,
+                                        )
+                                    })();
                                     let _ = stream.shutdown(Shutdown::Both);
                                 }
                             })?;
@@ -113,11 +160,24 @@ pub(super) fn serve_bound(
             .join()
             .map_err(|_| io::Error::other("coordinator publication thread panicked"))
             .and_then(|result| result);
-        let final_publication = coordinator.publish().map_err(publication_error);
+        let final_publication = coordinator.publish().map_err(|fault| {
+            if let Some(audit) = audit {
+                audit.publication_failed(fault, PublicationPhase::Shutdown);
+            }
+            publication_error(fault)
+        });
         result
             .and(workers_result)
             .and(publisher_result)
             .and(final_publication)
+            .map_err(|error| {
+                if let Some(audit) = audit {
+                    audit.server_failed(error.kind());
+                    io::Error::new(error.kind(), ScopedServerFailure(error))
+                } else {
+                    error
+                }
+            })
     })
 }
 
@@ -125,6 +185,7 @@ fn publish(
     coordinator: &Coordinator,
     stopped: &AtomicBool,
     publication_stopped: mpsc::Receiver<()>,
+    audit: Option<&Audit>,
 ) -> io::Result<()> {
     let mut previous_fault = None;
     while let Err(mpsc::RecvTimeoutError::Timeout) =
@@ -134,14 +195,18 @@ fn publish(
             return Ok(());
         }
         let fault = coordinator.publish_pending().err();
-        if fault == Some(Fault::Disconnected) {
-            stopped.store(true, Ordering::Release);
-            return Err(publication_error(Fault::Disconnected));
-        }
         if let Some(fault) = fault
             && previous_fault != Some(fault)
         {
-            eprintln!("{}", publication_error(fault));
+            match audit {
+                Some(audit) => audit.publication_failed(fault, PublicationPhase::Background),
+                None if fault != Fault::Disconnected => eprintln!("{}", publication_error(fault)),
+                None => {}
+            }
+        }
+        if fault == Some(Fault::Disconnected) {
+            stopped.store(true, Ordering::Release);
+            return Err(publication_error(Fault::Disconnected));
         }
         previous_fault = fault;
     }
@@ -165,11 +230,22 @@ impl Worker<'_> {
     }
 }
 
+#[cfg(test)]
 pub(super) fn serve_peer(
     stream: &UnixStream,
     session: &impl Client,
     stopped: &AtomicBool,
     idle_timeout: Duration,
+) -> io::Result<()> {
+    serve_session(stream, session, stopped, idle_timeout, None)
+}
+
+pub(super) fn serve_session(
+    stream: &UnixStream,
+    session: &impl Client,
+    stopped: &AtomicBool,
+    idle_timeout: Duration,
+    audit: Option<audit::Session<'_>>,
 ) -> io::Result<()> {
     let hello = frame::read_incoming_bounded(
         stream,
@@ -184,7 +260,7 @@ pub(super) fn serve_peer(
         return Ok(());
     }
     if hello == direct::HELLO {
-        return direct::serve(stream, session, stopped);
+        return direct::serve(stream, session, stopped, audit);
     }
     if hello == direct::SESSION_HELLO {
         return direct::serve_session(
@@ -192,6 +268,7 @@ pub(super) fn serve_peer(
             session,
             stopped,
             direct::DirectSession::IDLE_TIMEOUT,
+            audit,
         );
     }
     require_protocol(&hello)?;
@@ -215,15 +292,27 @@ pub(super) fn serve_peer(
             continue;
         }
         let (sequence, request) = codec::decode_request(&body)?;
+        let span = audit.map(|audit| audit.start_mount(&request)).transpose()?;
         if sequence != expected {
-            return Err(io::Error::new(
+            let error = io::Error::new(
                 ErrorKind::InvalidData,
                 "unexpected coordinator request sequence",
-            ));
+            );
+            if let Some(span) = span {
+                span.finish(None, Err(&error));
+            }
+            return Err(error);
         }
         let response = session.call(&request);
-        let body = codec::encode_response(sequence, &response)?;
-        frame::write_frame(stream, &body, Instant::now() + FRAME_TIMEOUT)?;
+        let delivery = codec::encode_response(sequence, &response)
+            .and_then(|body| frame::write_frame(stream, &body, Instant::now() + FRAME_TIMEOUT));
+        if let Some(span) = span {
+            span.finish(
+                Some(response.as_ref().map(|_| ()).map_err(|fault| *fault)),
+                delivery.as_ref().map(|_| ()),
+            );
+        }
+        delivery?;
         let Some(next) = expected.checked_add(1) else {
             break;
         };

@@ -80,12 +80,13 @@ def cli(binary, uri, command, *args):
     ).stdout
 
 
-def direct(binary, socket, command, *args, data=None, status=0, explicit_socket=False):
+def direct(binary, socket, command, *args, data=None, status=0, explicit_socket=False, environment=None):
     invocation = [binary, command, *args]
     if explicit_socket:
         invocation.extend(("--socket", socket))
+    environment = os.environ if environment is None else environment
     result = subprocess.run(
-        invocation, env={**os.environ, "NESSA_SOCKET": socket}, input=data,
+        invocation, env={**environment, "NESSA_SOCKET": socket}, input=data,
         capture_output=True, timeout=20,
     )
     assert result.returncode == status, (invocation, result.returncode, result.stderr)

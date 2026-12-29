@@ -14,6 +14,7 @@ use nessa_storage_project::coordinated::{
 
 use super::{
     FRAME_TIMEOUT, HEARTBEAT, REQUEST_TIMEOUT,
+    audit::{self, Protocol},
     codec::{Writer, fault_tag, invalid_frame},
     frame, socket,
 };
@@ -171,9 +172,10 @@ pub(super) fn serve(
     stream: &UnixStream,
     session: &impl Client,
     stopped: &AtomicBool,
+    audit: Option<audit::Session<'_>>,
 ) -> io::Result<()> {
     frame::write_frame(stream, HELLO, Instant::now() + FRAME_TIMEOUT)?;
-    serve_command(stream, session, stopped, None).map(|_| ())
+    serve_command(stream, session, stopped, None, audit).map(|_| ())
 }
 
 pub(super) fn serve_session(
@@ -181,6 +183,7 @@ pub(super) fn serve_session(
     session: &impl Client,
     stopped: &AtomicBool,
     idle_timeout: Duration,
+    audit: Option<audit::Session<'_>>,
 ) -> io::Result<()> {
     frame::write_frame(stream, SESSION_HELLO, Instant::now() + FRAME_TIMEOUT)?;
     for sequence in 1..=u64::MAX {
@@ -188,7 +191,7 @@ pub(super) fn serve_session(
             return Err(ErrorKind::TimedOut.into());
         }
         if stopped.load(Ordering::Acquire)
-            || serve_command(stream, session, stopped, Some(sequence))?.is_err()
+            || serve_command(stream, session, stopped, Some(sequence), audit)?.is_err()
         {
             return Ok(());
         }
@@ -201,8 +204,37 @@ fn serve_command(
     session: &impl Client,
     stopped: &AtomicBool,
     sequence: Option<u64>,
+    audit: Option<audit::Session<'_>>,
 ) -> io::Result<Result<(), Fault>> {
-    let request = protocol::read_request(stream, Instant::now() + FRAME_TIMEOUT)?;
+    let deadline = Instant::now() + FRAME_TIMEOUT;
+    let mut request = protocol::read_header(stream, deadline)?;
+    let kind = if sequence.is_some() {
+        Protocol::Agent
+    } else {
+        Protocol::Direct
+    };
+    let span = audit
+        .map(|audit| audit.start(kind, audit::direct_operation(&request)))
+        .transpose()?;
+    let mut execution = None;
+    let delivery = (|| {
+        protocol::complete_request(stream, deadline, &mut request)?;
+        dispatch_command(stream, session, stopped, sequence, &request, &mut execution)
+    })();
+    if let Some(span) = span {
+        span.finish(execution, delivery.as_ref().map(|_| ()));
+    }
+    delivery
+}
+
+fn dispatch_command(
+    stream: &UnixStream,
+    session: &impl Client,
+    stopped: &AtomicBool,
+    sequence: Option<u64>,
+    request: &DirectRequest,
+    execution: &mut Option<Result<(), Fault>>,
+) -> io::Result<Result<(), Fault>> {
     if let Some(sequence) = sequence {
         frame::write_frame(
             stream,
@@ -225,9 +257,11 @@ fn serve_command(
         last_write: Instant::now(),
         next_check: Instant::now(),
     };
-    let result = output
-        .check()
-        .and_then(|()| session.direct(&request, &mut output));
+    let result = output.check().and_then(|()| {
+        let result = session.direct(request, &mut output);
+        *execution = Some(result);
+        result
+    });
     if let Some(error) = output.failure {
         return Err(error);
     }

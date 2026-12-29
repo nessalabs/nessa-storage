@@ -7,11 +7,12 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
+use crate::Blob;
+use crate::content::chunk_digest;
 use crate::coordinated::cache::ByteAdmission;
-use crate::{Blob, chunks_blob};
 
-use super::Fault;
 use super::summary::{Builder, Probes, Summary};
+use super::{Fault, leaves, slices};
 use hot::Queries;
 use persistence::Dirty;
 
@@ -24,6 +25,8 @@ const SUMMARIES: usize = 16_384;
 pub(crate) struct SearchCache {
     queries: Mutex<Queries>,
     summaries: Mutex<Summaries>,
+    pub(super) slices: slices::Index,
+    pub(super) leaves: leaves::Index,
     pub(super) parallel_scan: AtomicBool,
     flushing: AtomicBool,
 }
@@ -58,23 +61,52 @@ pub(super) struct Content {
 
 impl Content {
     pub(super) fn new(blob: &Blob) -> Result<Self, Fault> {
-        let chunked = if let Blob::Chunks { parts, digest, .. } = blob {
-            if chunks_blob(parts.to_vec())?.digest() != *digest {
-                return Err(Fault::Io);
-            }
-            true
-        } else {
-            false
-        };
-        Ok(Self {
+        if let Blob::Chunks {
+            parts,
+            digest,
+            size,
+        } = blob
+            && chunk_digest(*size, parts) != *digest
+        {
+            return Err(Fault::Io);
+        }
+        Ok(Self::described(blob))
+    }
+
+    pub(super) fn size(&self) -> u64 {
+        self.size
+    }
+
+    fn described(blob: &Blob) -> Self {
+        Self {
             digest: blob.digest(),
             size: blob.size(),
-            chunked,
-        })
+            chunked: matches!(blob, Blob::Chunks { .. }),
+        }
     }
 }
 
 impl SearchCache {
+    pub(super) fn can_skip_read(
+        &self,
+        blob: &Blob,
+        query: &Arc<()>,
+        slice_query: &slices::Query,
+        probes: &Probes,
+    ) -> bool {
+        let content = Content::described(blob);
+        self.get(query, &content).is_some()
+            || self.slices.excludes(slice_query, content)
+            || self
+                .summaries
+                .lock()
+                .expect("search summaries lock")
+                .filters
+                .get(&content)
+                .and_then(|retained| retained.summary.decision(probes))
+                .is_some()
+    }
+
     pub(super) fn check_summary(&self, content: &Content, probes: &Probes) -> SummaryCheck {
         self.summaries
             .lock()

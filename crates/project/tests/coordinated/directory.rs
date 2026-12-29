@@ -521,7 +521,7 @@ fn spec_pack_001_bounds() {
         attr(&client, &lookup(listing.ino, &tail[0].name)).kind,
         Kind::Directory
     );
-    assert_eq!(index.gets.load(Ordering::SeqCst), before_suffix + 3);
+    assert_eq!(index.gets.load(Ordering::SeqCst), before_suffix + 1);
     other.close(&client);
     directory.close(&client);
 }

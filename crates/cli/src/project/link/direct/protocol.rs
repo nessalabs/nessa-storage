@@ -76,7 +76,14 @@ pub(super) fn encode_request(request: &DirectRequest) -> io::Result<Vec<u8>> {
     Ok(body.0)
 }
 
+#[cfg(test)]
 pub(super) fn read_request(stream: &UnixStream, deadline: Instant) -> io::Result<DirectRequest> {
+    let mut request = read_header(stream, deadline)?;
+    complete_request(stream, deadline, &mut request)?;
+    Ok(request)
+}
+
+pub(super) fn read_header(stream: &UnixStream, deadline: Instant) -> io::Result<DirectRequest> {
     let body = frame::read_frame_bounded(stream, deadline, MAX_REQUEST)?;
     let mut reader = Reader(&body);
     let request = match reader.byte()? {
@@ -94,27 +101,26 @@ pub(super) fn read_request(stream: &UnixStream, deadline: Instant) -> io::Result
                 .map(|_| read_path(&mut reader).map(str::to_owned))
                 .collect::<io::Result<_>>()?,
         },
-        PUT => {
-            let path = read_path(&mut reader)?.to_owned();
-            let create_only = reader.flag()?;
-            reader.finish()?;
-            let data = frame::read_frame_bounded(stream, deadline, MAX_IO)?;
-            let request = DirectRequest::Put {
-                path,
-                data,
-                create_only,
-            };
-            return validate_request(request);
-        }
+        PUT => DirectRequest::Put {
+            path: read_path(&mut reader)?.to_owned(),
+            create_only: reader.flag()?,
+            data: Vec::new(),
+        },
         _ => return Err(invalid_frame()),
     };
     reader.finish()?;
-    validate_request(request)
+    Ok(request)
 }
 
-fn validate_request(request: DirectRequest) -> io::Result<DirectRequest> {
-    request.validate().map_err(|_| invalid_frame())?;
-    Ok(request)
+pub(super) fn complete_request(
+    stream: &UnixStream,
+    deadline: Instant,
+    request: &mut DirectRequest,
+) -> io::Result<()> {
+    if let DirectRequest::Put { data, .. } = request {
+        *data = frame::read_frame_bounded(stream, deadline, MAX_IO)?;
+    }
+    request.validate().map_err(|_| invalid_frame())
 }
 
 fn read_path<'a>(reader: &mut Reader<'a>) -> io::Result<&'a str> {

@@ -12,6 +12,7 @@ use nessa_storage_project::coordinated::{
     Client, Fault, LeaseClock, Request, Response, SERVER_WINDOW, cache::ReadCache,
 };
 
+mod audit;
 mod codec;
 mod direct;
 mod frame;
@@ -22,11 +23,12 @@ mod socket;
 #[cfg(test)]
 mod tests;
 
+pub(super) use audit::ServiceScope;
 pub(crate) use direct::{DirectSession, run_direct};
 #[cfg(target_os = "linux")]
 pub(super) use pages::MAX_PAGE_CACHE_MIB;
 pub(crate) use pages::page_cache;
-pub(super) use server::serve;
+pub(super) use server::{serve, serve_scoped};
 pub(super) use socket::BoundSocket;
 
 const PROTOCOL_VERSION: &[u8] = b"nessa-storage-coordinator/4";

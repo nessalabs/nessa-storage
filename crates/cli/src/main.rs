@@ -265,7 +265,7 @@ fn main() -> ExitCode {
         Command::Project { command } => {
             let result =
                 project::execute(command, &project::native::Native(&opener()), &mut stdout);
-            commands::exit(result, &mut stderr)
+            project::exit(result, &mut stderr)
         }
     }
 }

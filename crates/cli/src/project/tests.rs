@@ -11,6 +11,7 @@ use super::*;
 use crate::{Cli, Command, Parser};
 
 mod forks;
+mod scope;
 
 const URI: &str = "s3://bucket/my-project";
 const PATH: &str = "src/data.bin";
@@ -42,12 +43,14 @@ const SERVE_ARGS: &[&str] = &[
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Request {
+    ValidateScopeSocket(PathBuf),
     Bind(PathBuf),
     DropListener(PathBuf),
     OpenCoordinatorJournal(ObjectLocation, PathBuf, PathBuf),
     OpenFork(Fork),
     Claim(Option<[u8; 32]>),
     Serve(PathBuf),
+    ServeScoped(PathBuf, String, String, Option<String>, Option<u64>, bool),
     Attach(PathBuf, PathBuf, bool, u32),
     MountSnapshot(PathBuf, u64),
     Wait(Duration),
@@ -376,6 +379,15 @@ impl Effects for Fixture {
         Ok(())
     }
 
+    fn validate_scope_socket(&self, socket: &Path) -> io::Result<()> {
+        self.store
+            .requests
+            .lock()
+            .unwrap()
+            .push(Request::ValidateScopeSocket(socket.into()));
+        Ok(())
+    }
+
     fn bind(&self, socket: &Path) -> io::Result<Box<dyn Listener>> {
         self.store
             .requests
@@ -427,12 +439,23 @@ struct TestListener {
 }
 
 impl Listener for TestListener {
-    fn serve(self: Box<Self>, _: Arc<Coordinator>) -> io::Result<()> {
-        self.store
-            .requests
-            .lock()
-            .unwrap()
-            .push(Request::Serve(self.socket.clone()));
+    fn serve(
+        self: Box<Self>,
+        _: Arc<Coordinator>,
+        scope: Option<link::ServiceScope>,
+    ) -> io::Result<()> {
+        let request = match scope {
+            None => Request::Serve(self.socket.clone()),
+            Some(scope) => Request::ServeScoped(
+                self.socket.clone(),
+                scope.tenant,
+                scope.project,
+                scope.fork,
+                scope.base,
+                scope.trace_mount_reads,
+            ),
+        };
+        self.store.requests.lock().unwrap().push(request);
         Ok(())
     }
 }

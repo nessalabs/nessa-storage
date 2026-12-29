@@ -70,6 +70,10 @@ impl Effects for Native<'_> {
         mount_snapshot(published, mountpoint)
     }
 
+    fn validate_scope_socket(&self, socket: &Path) -> io::Result<()> {
+        link::BoundSocket::validate_scoped_path(socket)
+    }
+
     fn bind(&self, socket: &Path) -> io::Result<Box<dyn Listener>> {
         Ok(Box::new(link::BoundSocket::bind(socket)?))
     }
@@ -99,8 +103,15 @@ impl Effects for Native<'_> {
 }
 
 impl Listener for link::BoundSocket {
-    fn serve(self: Box<Self>, coordinator: Arc<Coordinator>) -> io::Result<()> {
-        link::serve(*self, coordinator)
+    fn serve(
+        self: Box<Self>,
+        coordinator: Arc<Coordinator>,
+        scope: Option<link::ServiceScope>,
+    ) -> io::Result<()> {
+        match scope {
+            Some(scope) => link::serve_scoped(*self, coordinator, scope),
+            None => link::serve(*self, coordinator),
+        }
     }
 }
 
@@ -129,23 +140,24 @@ mod tests {
     use std::{
         fs::{self, DirBuilder},
         num::NonZeroU64,
-        os::unix::fs::DirBuilderExt,
+        os::unix::fs::{DirBuilderExt, PermissionsExt, symlink},
         sync::atomic::{AtomicU64, Ordering},
     };
 
     use nessa_storage_s3::Fork;
 
     use super::*;
+    use crate::project::{ForkArgs, scope};
 
     struct TestDir(PathBuf);
 
     impl TestDir {
         fn create() -> Self {
             static NEXT: AtomicU64 = AtomicU64::new(0);
-            let parent = std::env::temp_dir();
+            let parent = std::env::temp_dir().canonicalize().unwrap();
             loop {
                 let path = parent.join(format!(
-                    "nessa-project-cli-{}-{}",
+                    "ns-p-{}-{}",
                     std::process::id(),
                     NEXT.fetch_add(1, Ordering::Relaxed),
                 ));
@@ -172,6 +184,91 @@ mod tests {
             None,
             None,
         ))
+    }
+
+    #[test]
+    fn spec_scope_001_private() {
+        let fixture = TestDir::create();
+        let opener = fixture_opener();
+        let native = Native(&opener);
+        let check = |state: &Path| native.validate_scope_socket(&state.join("project.sock"));
+        check(&fixture.0).unwrap();
+
+        let missing = fixture.0.join("missing");
+        assert_eq!(check(&missing).unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert!(!missing.exists());
+
+        let state = fixture.0.join("state");
+        fs::create_dir(&state).unwrap();
+        for mode in [0o500, 0o750, 0o777] {
+            fs::set_permissions(&state, fs::Permissions::from_mode(mode)).unwrap();
+            assert_eq!(
+                check(&state).unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied
+            );
+        }
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+        check(&state).unwrap();
+
+        let alias = fixture.0.join("alias");
+        symlink(&state, &alias).unwrap();
+        assert_eq!(
+            check(&alias).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        let ancestor_alias = fixture.0.join("parent-alias");
+        symlink(&fixture.0, &ancestor_alias).unwrap();
+        assert_eq!(
+            check(&ancestor_alias.join("state")).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied,
+        );
+
+        let ancestor = fixture.0.join("parent");
+        let nested = ancestor.join("state");
+        fs::create_dir(&ancestor).unwrap();
+        DirBuilder::new().mode(0o700).create(&nested).unwrap();
+        fs::set_permissions(&ancestor, fs::Permissions::from_mode(0o777)).unwrap();
+        assert_eq!(
+            check(&nested).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        fs::set_permissions(&ancestor, fs::Permissions::from_mode(0o1777)).unwrap();
+        check(&nested).unwrap();
+    }
+
+    #[test]
+    fn spec_scope_001_reuse() {
+        let fixture = TestDir::create();
+        let opener = fixture_opener();
+        let native = Native(&opener);
+        let socket = fixture.0.join("project.sock");
+        let journal = fixture.0.join("project.pending");
+        let open = |tenant: &str, project: &str, base: Option<NonZeroU64>| {
+            let (location, _) = scope::resolve(
+                "s3://bucket/base",
+                tenant.into(),
+                project.into(),
+                ForkArgs {
+                    fork: base.map(|_| "build".into()),
+                    from: base,
+                },
+                false,
+            )?;
+            native.validate_scope_socket(&socket)?;
+            native.open_coordinator_journal(location.journal_location(), &journal, &socket)
+        };
+        let (_, owner) = open("tenant", "work", None).unwrap();
+        for (tenant, project, base) in [
+            ("other", "work", None),
+            ("tenant", "other", None),
+            ("tenant", "work", NonZeroU64::new(2)),
+        ] {
+            assert_eq!(
+                open(tenant, project, base).err().unwrap().kind(),
+                io::ErrorKind::InvalidData,
+            );
+        }
+        assert_eq!(open("tenant", "work", None).unwrap().1, owner);
     }
 
     #[test]

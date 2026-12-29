@@ -801,6 +801,7 @@ fn spec_agent_001_idle() {
                 &peer,
                 &AtomicBool::new(false),
                 Duration::from_millis(20),
+                None,
             )
         });
         handshake(&client, deadline(), SESSION_HELLO).unwrap();
