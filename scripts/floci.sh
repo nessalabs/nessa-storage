@@ -99,6 +99,10 @@ test_floci() {
     test_pid=$!
     wait "$test_pid" || status=$?
     test_pid=
+    "${CARGO:-cargo}" test --locked -p nessa-storage-s3 --test providers floci_scratch_bucket -- --ignored --exact --nocapture &
+    test_pid=$!
+    wait "$test_pid" || status=$?
+    test_pid=
     return "$status"
 }
 

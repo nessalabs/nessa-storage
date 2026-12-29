@@ -1,3 +1,5 @@
+mod index;
+
 use std::collections::HashMap;
 use std::io;
 use std::sync::Mutex;
@@ -141,6 +143,21 @@ impl Output for Report {
     }
 }
 
+struct Disconnected(usize);
+impl Output for Disconnected {
+    fn emit(&mut self, _: Item<'_>) -> Result<(), Fault> {
+        panic!("unexpected result");
+    }
+
+    fn check(&mut self) -> Result<(), Fault> {
+        if self.0 == 0 {
+            return Err(Fault::Disconnected);
+        }
+        self.0 -= 1;
+        Ok(())
+    }
+}
+
 fn view(entries: impl IntoIterator<Item = (impl Into<String>, Entry)>) -> ProjectView {
     let tree = entries
         .into_iter()
@@ -271,27 +288,12 @@ fn spec_direct_001_failure() {
     assert_eq!(fixture.search(&view, b"aaa", &[]).unwrap(), ["corrupt"]);
     assert_eq!(fixture.store.reads(), 2);
 
-    struct Disconnected(usize);
-    impl Output for Disconnected {
-        fn emit(&mut self, _: Item<'_>) -> Result<(), Fault> {
-            panic!("unexpected result");
-        }
-
-        fn check(&mut self) -> Result<(), Fault> {
-            if self.0 == 0 {
-                return Err(Fault::Disconnected);
-            }
-            self.0 -= 1;
-            Ok(())
-        }
-    }
-
     assert_eq!(
         run(
             &view,
             &fixture.workspace,
             &fixture.cache,
-            &search(b"absent", &[]),
+            &search(b"no", &[]),
             &mut Disconnected(3)
         ),
         Err(Fault::Disconnected)

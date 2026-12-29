@@ -1229,6 +1229,7 @@ dependencies = [
  "nessa-storage-reader",
  "nessa-storage-s3",
  "nix",
+ "serde",
  "serde_json",
  "signal-hook",
 ]

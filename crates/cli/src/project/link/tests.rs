@@ -18,10 +18,10 @@ mod recall;
 const TEST_TIMEOUT: Duration = Duration::from_secs(3);
 const NO_HEARTBEAT: Duration = Duration::from_secs(300);
 
-struct Fixture(PathBuf);
+pub(super) struct Fixture(pub(super) PathBuf);
 
 impl Fixture {
-    fn private() -> Self {
+    pub(super) fn private() -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         loop {
             let path = std::env::temp_dir().join(format!(
@@ -350,7 +350,7 @@ fn malformed_stat_releases_a_remote_lock_before_mount_teardown() {
     });
 }
 
-struct EmptyStorage;
+pub(super) struct EmptyStorage;
 
 impl Store for EmptyStorage {
     fn latest(&self) -> io::Result<Snapshot> {
@@ -517,7 +517,7 @@ fn assert_closed(mut stream: &UnixStream) {
     assert_eq!(stream.read(&mut [0]).unwrap(), 0);
 }
 
-struct FakeClock(Mutex<Option<Duration>>);
+pub(super) struct FakeClock(Mutex<Option<Duration>>);
 
 impl Default for FakeClock {
     fn default() -> Self {

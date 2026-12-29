@@ -1,13 +1,23 @@
 use std::{
     io::Write,
     net::Shutdown,
-    sync::{Mutex, mpsc},
+    sync::{Arc, Mutex, mpsc},
     thread,
 };
 
-use nessa_storage_project::coordinated::{Kind, Request, Response};
+use nessa_storage_project::{
+    Journal, Pending, Publish, Snapshot, Span, Store, Workspace,
+    coordinated::{Coordinator, Kind, ROOT, Request, Response},
+};
 
-use super::{super::server::serve_peer, *};
+use super::{
+    super::{
+        server::{serve_bound, serve_peer},
+        socket::BoundSocket,
+        tests::{EmptyStorage, FakeClock, Fixture},
+    },
+    *,
+};
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -58,12 +68,13 @@ fn process(
     request: &DirectRequest,
     output: &mut dyn Output,
 ) -> io::Result<()> {
+    handshake(client, deadline(), HELLO)?;
     exchange(
         client,
-        deadline(),
         &protocol::encode_request(request).unwrap(),
         request,
         output,
+        None,
     )
 }
 
@@ -357,7 +368,7 @@ fn progress_frames_keep_a_read_alive_and_never_complete_it() {
             });
             assert_eq!(frame::read_frame(&client, deadline()).unwrap(), [PROGRESS]);
             let mut output = Collected::default();
-            let result = receive(&client, &request, &mut output);
+            let result = receive(&client, &request, &mut output, None);
             if finish {
                 assert_eq!(result.unwrap(), None);
             } else {
@@ -505,5 +516,374 @@ fn receive_fixture(
         frame::write_frame(&server, reply, deadline())?;
     }
     drop(server);
-    receive(&client, request, output)
+    receive(&client, request, output, None)
+}
+
+#[test]
+fn spec_agent_001_reuse() {
+    let (client, server) = UnixStream::pair().unwrap();
+    thread::scope(|scope| {
+        let worker = scope.spawn(move || {
+            serve_request(&server, |request, output| match request {
+                DirectRequest::Search { needle, .. } => {
+                    assert_eq!(needle, &[1]);
+                    output.emit(Item::Match("file"))
+                }
+                DirectRequest::Cat { path, .. } => {
+                    assert_eq!(path, "file");
+                    output.emit(Item::Bytes(&[1, 2]))
+                }
+                _ => panic!("unexpected direct request {request:?}"),
+            })
+        });
+        let mut session = DirectSession::negotiate(client, deadline()).unwrap();
+        let search = DirectRequest::Search {
+            needle: vec![1],
+            paths: Vec::new(),
+        };
+        let cat = DirectRequest::Cat {
+            path: "file".into(),
+            offset: 0,
+            length: Some(2),
+        };
+        let mut output = Collected::default();
+        session.request(&search, &mut output).unwrap();
+        session.request(&cat, &mut output).unwrap();
+        session.request(&search, &mut output).unwrap();
+        assert_eq!(output.matches, ["file", "file"]);
+        assert_eq!(output.bytes, [1, 2]);
+        drop(session);
+        assert_eq!(
+            worker.join().unwrap().unwrap_err().kind(),
+            ErrorKind::UnexpectedEof
+        );
+    });
+}
+
+#[test]
+fn spec_agent_001_changed() {
+    let fixture = Fixture::private();
+    let path = fixture.0.join("rpc");
+    let bound = BoundSocket::bind(&path).unwrap();
+    let storage = Arc::new(PublishedStorage(Mutex::new(Snapshot::empty())));
+    let workspace = Workspace::open(storage.clone(), storage.clone(), "test".into()).unwrap();
+    let coordinator =
+        Arc::new(Coordinator::new(workspace, Arc::new(FakeClock::default())).unwrap());
+    let writer = coordinator.connect().unwrap();
+    thread::scope(|scope| {
+        let worker = scope.spawn(|| {
+            assert!(frame::readable(&bound.listener, TEST_TIMEOUT).unwrap());
+            let (stream, _) = bound.listener.accept().unwrap();
+            let session = coordinator.connect().unwrap();
+            serve_peer(&stream, &session, &AtomicBool::new(false), TEST_TIMEOUT)
+        });
+        let mut session = DirectSession::connect(&path).unwrap();
+        let list = DirectRequest::List {
+            path: String::new(),
+        };
+        let mut output = Collected::default();
+        session.request(&list, &mut output).unwrap();
+        assert!(output.rows.is_empty());
+        assert!(matches!(
+            writer.call(&Request::Mkdir {
+                parent: ROOT,
+                name: "new".into(),
+            }),
+            Ok(Response::Attr(_))
+        ));
+        coordinator.publish().unwrap();
+        assert_eq!(storage.latest().unwrap().revision, 1);
+        session.request(&list, &mut output).unwrap();
+        assert_eq!(output.rows, [("new".into(), Kind::Directory, 0, true)]);
+        drop(session);
+        assert_eq!(
+            worker.join().unwrap().unwrap_err().kind(),
+            ErrorKind::UnexpectedEof
+        );
+    });
+}
+
+#[test]
+fn spec_agent_001_malformed() {
+    let (mut client, server) = UnixStream::pair().unwrap();
+    thread::scope(|scope| {
+        let worker = scope.spawn(move || {
+            serve_request(&server, |_, _| panic!("malformed hello reached admission"))
+        });
+        client.write_all(&u32::MAX.to_be_bytes()).unwrap();
+        assert_eq!(
+            worker.join().unwrap().unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
+    });
+
+    let (client, server) = UnixStream::pair().unwrap();
+    thread::scope(|scope| {
+        let worker = scope.spawn(move || {
+            serve_request(&server, |_, _| {
+                panic!("malformed request reached admission")
+            })
+        });
+        handshake(&client, deadline(), SESSION_HELLO).unwrap();
+        frame::write_frame(&client, &[0], deadline()).unwrap();
+        assert_eq!(
+            worker.join().unwrap().unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
+        assert_eq!(
+            frame::read_frame(&client, deadline()).unwrap_err().kind(),
+            ErrorKind::UnexpectedEof
+        );
+    });
+
+    for reply in [vec![DONE, 0], vec![FAULT, fault_tag(Fault::Missing)]] {
+        let expected = if reply[0] == DONE {
+            ErrorKind::InvalidData
+        } else {
+            ErrorKind::NotFound
+        };
+        let (client, server) = UnixStream::pair().unwrap();
+        thread::scope(|scope| {
+            let request = DirectRequest::List {
+                path: String::new(),
+            };
+            let worker = scope.spawn(move || {
+                reply_to_session_hello(&server);
+                protocol::read_request(&server, deadline()).unwrap();
+                frame::write_frame(&server, &protocol::acknowledgment(1), deadline()).unwrap();
+                frame::write_frame(&server, &reply, deadline()).unwrap();
+                assert_eq!(
+                    frame::read_frame(&server, deadline()).unwrap_err().kind(),
+                    ErrorKind::UnexpectedEof
+                );
+            });
+            let mut session = DirectSession::negotiate(client, deadline()).unwrap();
+            let mut output = Collected::default();
+            assert_eq!(
+                session.request(&request, &mut output).unwrap_err().kind(),
+                expected
+            );
+            assert_eq!(
+                session.request(&request, &mut output).unwrap_err().kind(),
+                ErrorKind::ConnectionAborted
+            );
+            worker.join().unwrap();
+        });
+    }
+}
+
+#[test]
+fn pipelined_session_requests_abort_the_active_exchange() {
+    let (client, server) = UnixStream::pair().unwrap();
+    let (admitted, wait_for_admission) = mpsc::channel();
+    let (queued, wait_for_queue) = mpsc::channel();
+    thread::scope(|scope| {
+        let worker = scope.spawn(move || {
+            let queued = Mutex::new(wait_for_queue);
+            serve_request(&server, |_, _| {
+                admitted.send(()).unwrap();
+                queued.lock().unwrap().recv_timeout(TEST_TIMEOUT).unwrap();
+                Ok(())
+            })
+        });
+        handshake(&client, deadline(), SESSION_HELLO).unwrap();
+        let request = DirectRequest::List {
+            path: String::new(),
+        };
+        let body = protocol::encode_request(&request).unwrap();
+        frame::write_frame(&client, &body, deadline()).unwrap();
+        wait_for_admission.recv_timeout(TEST_TIMEOUT).unwrap();
+        assert_eq!(
+            frame::read_frame(&client, deadline()).unwrap(),
+            protocol::acknowledgment(1)
+        );
+        frame::write_frame(&client, &body, deadline()).unwrap();
+        queued.send(()).unwrap();
+        assert_eq!(
+            worker.join().unwrap().unwrap_err().kind(),
+            ErrorKind::ConnectionAborted
+        );
+        assert!(matches!(
+            frame::read_frame(&client, deadline()).unwrap_err().kind(),
+            ErrorKind::ConnectionReset | ErrorKind::UnexpectedEof
+        ));
+    });
+}
+
+#[test]
+fn spec_agent_001_interrupted() {
+    let (client, server) = UnixStream::pair().unwrap();
+    let put = DirectRequest::Put {
+        path: "file".into(),
+        data: vec![1],
+        create_only: false,
+    };
+    thread::scope(|scope| {
+        let worker = scope.spawn(|| {
+            reply_to_session_hello(&server);
+            assert_eq!(protocol::read_request(&server, deadline()).unwrap(), put);
+            frame::write_frame(&server, &protocol::acknowledgment(1), deadline()).unwrap();
+            server.shutdown(Shutdown::Write).unwrap();
+            assert_eq!(
+                frame::read_frame(&server, deadline()).unwrap_err().kind(),
+                ErrorKind::UnexpectedEof
+            );
+        });
+        let mut session = DirectSession::negotiate(client, deadline()).unwrap();
+        let mut output = Collected::default();
+        let error = session.request(&put, &mut output).unwrap_err();
+        assert!(error.to_string().contains("publication is uncertain"));
+        assert_eq!(
+            session.request(&put, &mut output).unwrap_err().kind(),
+            ErrorKind::ConnectionAborted
+        );
+        worker.join().unwrap();
+    });
+}
+
+#[test]
+fn stale_completion_cannot_acknowledge_a_later_put() {
+    assert_uncertain_put_with_stale_frame(&[DONE]);
+}
+
+#[test]
+fn put_rejects_acknowledgment_for_previous_command() {
+    assert_uncertain_put_with_stale_frame(&protocol::acknowledgment(1));
+}
+
+fn assert_uncertain_put_with_stale_frame(stale: &[u8]) {
+    let (client, server) = UnixStream::pair().unwrap();
+    let list = DirectRequest::List {
+        path: String::new(),
+    };
+    let put = DirectRequest::Put {
+        path: "file".into(),
+        data: vec![1],
+        create_only: false,
+    };
+    thread::scope(|scope| {
+        let worker = scope.spawn(|| {
+            reply_to_session_hello(&server);
+            assert_eq!(protocol::read_request(&server, deadline()).unwrap(), list);
+            frame::write_frame(&server, &protocol::acknowledgment(1), deadline()).unwrap();
+            frame::write_frame(&server, &[DONE], deadline()).unwrap();
+            assert_eq!(protocol::read_request(&server, deadline()).unwrap(), put);
+            frame::write_frame(&server, stale, deadline()).unwrap();
+            assert_eq!(
+                frame::read_frame(&server, deadline()).unwrap_err().kind(),
+                ErrorKind::UnexpectedEof
+            );
+        });
+        let mut session = DirectSession::negotiate(client, deadline()).unwrap();
+        let mut output = Collected::default();
+        session.request(&list, &mut output).unwrap();
+        let error = session.request(&put, &mut output).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
+        assert!(error.to_string().contains("publication is uncertain"));
+        worker.join().unwrap();
+    });
+}
+
+#[test]
+fn spec_agent_001_idle() {
+    let (client, server) = UnixStream::pair().unwrap();
+    thread::scope(|scope| {
+        let worker = scope.spawn(move || {
+            let peer = Peer(|_: &DirectRequest, _: &mut dyn Output| {
+                panic!("idle connection reached admission")
+            });
+            assert_eq!(
+                frame::read_frame(&server, deadline()).unwrap(),
+                SESSION_HELLO
+            );
+            serve_session(
+                &server,
+                &peer,
+                &AtomicBool::new(false),
+                Duration::from_millis(20),
+            )
+        });
+        handshake(&client, deadline(), SESSION_HELLO).unwrap();
+        assert_eq!(
+            worker.join().unwrap().unwrap_err().kind(),
+            ErrorKind::TimedOut
+        );
+        assert_eq!(
+            frame::read_frame(&client, deadline()).unwrap_err().kind(),
+            ErrorKind::UnexpectedEof
+        );
+    });
+
+    let fixture = Fixture::private();
+    let path = fixture.0.join("rpc");
+    let bound = BoundSocket::bind(&path).unwrap();
+    let coordinator = empty_coordinator();
+    let stopped = AtomicBool::new(false);
+    thread::scope(|scope| {
+        let worker = scope.spawn(|| serve_bound(&bound.listener, &coordinator, &stopped));
+        let session = DirectSession::connect(&path);
+        stopped.store(true, Ordering::Release);
+        let session = session.unwrap();
+        assert_eq!(
+            frame::read_frame(&session.pending.as_ref().unwrap().0, deadline())
+                .unwrap_err()
+                .kind(),
+            ErrorKind::UnexpectedEof
+        );
+        worker.join().unwrap().unwrap();
+    });
+}
+
+fn empty_coordinator() -> Arc<Coordinator> {
+    let workspace = Workspace::open(
+        Arc::new(EmptyStorage),
+        Arc::new(EmptyStorage),
+        "test".into(),
+    )
+    .unwrap();
+    Arc::new(Coordinator::new(workspace, Arc::new(FakeClock::default())).unwrap())
+}
+
+fn reply_to_session_hello(server: &UnixStream) {
+    assert_eq!(
+        frame::read_frame(server, deadline()).unwrap(),
+        SESSION_HELLO
+    );
+    frame::write_frame(server, SESSION_HELLO, deadline()).unwrap();
+}
+
+struct PublishedStorage(Mutex<Snapshot>);
+
+impl Store for PublishedStorage {
+    fn latest(&self) -> io::Result<Snapshot> {
+        Ok(self.0.lock().unwrap().clone())
+    }
+
+    fn revision(&self, revision: u64) -> io::Result<Option<Snapshot>> {
+        let latest = self.latest()?;
+        Ok((latest.revision == revision).then_some(latest))
+    }
+
+    fn publish(&self, candidate: &Snapshot) -> io::Result<Publish> {
+        *self.0.lock().unwrap() = candidate.clone();
+        Ok(Publish::Created(candidate.clone()))
+    }
+
+    fn read(&self, _: Span) -> io::Result<Arc<[u8]>> {
+        panic!("unexpected payload read")
+    }
+}
+
+impl Journal for PublishedStorage {
+    fn load(&self) -> io::Result<Option<Pending>> {
+        Ok(None)
+    }
+
+    fn save(&self, _: &Pending) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn clear(&self) -> io::Result<()> {
+        Ok(())
+    }
 }

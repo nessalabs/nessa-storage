@@ -22,7 +22,7 @@ mod socket;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use direct::run_direct;
+pub(crate) use direct::{DirectSession, run_direct};
 #[cfg(target_os = "linux")]
 pub(super) use pages::MAX_PAGE_CACHE_MIB;
 pub(crate) use pages::page_cache;

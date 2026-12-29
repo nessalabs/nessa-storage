@@ -5,8 +5,8 @@ test suite="unit":
     case "$1" in
         plan) spec-test list-specs ;;
         unit) cargo test --workspace --locked ;;
-        spec|ci|swift|integration|projects|coordinated|all) {{ quote(just_executable()) }} "_$1" ;;
-        *) printf '%s\n' 'Usage: just test [plan|unit|spec|ci|swift|integration|projects|coordinated|all]' >&2; exit 2 ;;
+        spec|ci|swift|integration|projects|coordinated|providers|all) {{ quote(just_executable()) }} "_$1" ;;
+        *) printf '%s\n' 'Usage: just test [plan|unit|spec|ci|swift|integration|projects|coordinated|providers|all]' >&2; exit 2 ;;
     esac
 
 [script]
@@ -43,6 +43,9 @@ _swift:
 
 _projects:
     ./scripts/project-smoke.sh
+
+_providers:
+    cargo test --locked -p nessa-storage-s3 --test providers live_scratch_bucket -- --ignored --exact --nocapture
 
 _coordinated:
     ./scripts/coordinated.sh test

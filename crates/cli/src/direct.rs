@@ -12,8 +12,13 @@ use nessa_storage_project::coordinated::{
 };
 use serde_json::json;
 
+mod session;
 #[cfg(test)]
 mod tests;
+
+use super::project::link::{DirectSession, run_direct};
+pub(super) use session::SessionCommand;
+use session::{Session, SessionEffects};
 
 #[derive(Subcommand)]
 pub(super) enum DirectCommand {
@@ -82,9 +87,22 @@ pub(super) struct Connection {
     socket: Option<PathBuf>,
 }
 
-pub(super) trait Effects {
-    fn default_socket(&self) -> Option<PathBuf>;
+impl Connection {
+    fn resolve(self, effects: &dyn SocketSelection) -> io::Result<PathBuf> {
+        self.socket
+            .or_else(|| effects.default_socket())
+            .filter(|path| !path.as_os_str().is_empty())
+            .ok_or_else(|| {
+                invalid("set --socket PATH or NESSA_SOCKET to a private coordinator socket")
+            })
+    }
+}
 
+pub(super) trait SocketSelection {
+    fn default_socket(&self) -> Option<PathBuf>;
+}
+
+pub(super) trait Effects: SocketSelection {
     fn request(
         &self,
         socket: &Path,
@@ -95,18 +113,32 @@ pub(super) trait Effects {
 
 pub(super) struct SocketEffects;
 
-impl Effects for SocketEffects {
+impl Session for DirectSession {
+    fn request(&mut self, request: &DirectRequest, output: &mut dyn Output) -> io::Result<()> {
+        DirectSession::request(self, request, output)
+    }
+}
+
+impl SocketSelection for SocketEffects {
     fn default_socket(&self) -> Option<PathBuf> {
         env::var_os("NESSA_SOCKET").map(PathBuf::from)
     }
+}
 
+impl SessionEffects for SocketEffects {
+    fn open_session(&self, socket: &Path) -> io::Result<Box<dyn Session + '_>> {
+        Ok(Box::new(DirectSession::connect(socket)?))
+    }
+}
+
+impl Effects for SocketEffects {
     fn request(
         &self,
         socket: &Path,
         request: &DirectRequest,
         output: &mut dyn Output,
     ) -> io::Result<()> {
-        super::project::link::run_direct(socket, request, output)
+        run_direct(socket, request, output)
     }
 }
 
@@ -118,7 +150,11 @@ pub(super) fn run(
     stderr: &mut dyn Write,
 ) -> ExitCode {
     let name = command.name();
-    match command.execute(effects, stdin, stdout) {
+    command_exit(name, command.execute(effects, stdin, stdout), stderr)
+}
+
+fn command_exit(name: &str, result: io::Result<ExitCode>, stderr: &mut dyn Write) -> ExitCode {
+    match result {
         Ok(code) => code,
         Err(error) => {
             let _ = writeln!(stderr, "nessa-storage {name}: {error}");
@@ -144,13 +180,7 @@ impl DirectCommand {
         stdout: &mut dyn Write,
     ) -> io::Result<ExitCode> {
         let (connection, mut request, format) = self.prepare()?;
-        let socket = connection
-            .socket
-            .or_else(|| effects.default_socket())
-            .filter(|path| !path.as_os_str().is_empty())
-            .ok_or_else(|| {
-                invalid("set --socket PATH or NESSA_SOCKET to a private coordinator socket")
-            })?;
+        let socket = connection.resolve(effects)?;
 
         if let DirectRequest::Put { data, .. } = &mut request {
             stdin
@@ -171,18 +201,10 @@ impl DirectCommand {
             failure: None,
         };
         let result = effects.request(&socket, &request, &mut output);
-        if let Some(error) = output.failure {
-            return Err(io::Error::new(
-                error.kind(),
-                format!("writing stdout: {error}"),
-            ));
-        }
-        result
-            .map_err(|error| io::Error::new(error.kind(), format!("socket {socket:?}: {error}")))?;
+        output.check_write()?;
+        result.map_err(|error| socket_error(&socket, error))?;
         if !matches!(format, Format::Silent) {
-            output.writer.flush().map_err(|error| {
-                io::Error::new(error.kind(), format!("flushing stdout: {error}"))
-            })?;
+            flush_stdout(output.writer)?;
         }
         if matches!(request, DirectRequest::Search { .. }) && !output.matched {
             Ok(ExitCode::from(1))
@@ -192,30 +214,25 @@ impl DirectCommand {
     }
 
     fn prepare(self) -> io::Result<(Connection, DirectRequest, Format)> {
-        let (connection, request, format) = match self {
+        let (connection, mut request, format) = match self {
             Self::Search {
                 connection,
                 text,
-                mut paths,
+                paths,
                 json,
                 null,
-            } => {
-                if paths == ["."] {
-                    paths.clear();
-                }
-                (
-                    connection,
-                    DirectRequest::Search {
-                        needle: text.into_bytes(),
-                        paths,
-                    },
-                    match (json, null) {
-                        (true, _) => Format::MatchJson,
-                        (_, true) => Format::MatchNul,
-                        _ => Format::MatchLine,
-                    },
-                )
-            }
+            } => (
+                connection,
+                DirectRequest::Search {
+                    needle: text.into_bytes(),
+                    paths,
+                },
+                match (json, null) {
+                    (true, _) => Format::MatchJson,
+                    (_, true) => Format::MatchNul,
+                    _ => Format::MatchLine,
+                },
+            ),
             Self::Ls {
                 connection,
                 path,
@@ -223,7 +240,7 @@ impl DirectCommand {
             } => (
                 connection,
                 DirectRequest::List {
-                    path: path.filter(|path| path != ".").unwrap_or_default(),
+                    path: path.unwrap_or_default(),
                 },
                 Format::Listing { json },
             ),
@@ -255,33 +272,51 @@ impl DirectCommand {
                 Format::Silent,
             ),
         };
-        request
-            .validate()
-            .map_err(|fault| match (&request, fault) {
-                (DirectRequest::Search { needle, .. }, Fault::TooLarge)
-                    if needle.len() > MAX_NEEDLE_BYTES =>
-                {
-                    invalid(format!("search text exceeds {MAX_NEEDLE_BYTES} bytes"))
-                }
-                (DirectRequest::Search { .. }, Fault::TooLarge) => {
-                    invalid(format!("search takes at most {MAX_SEARCH_PATHS} paths"))
-                }
-                (DirectRequest::Search { paths, .. }, _)
-                    if paths.iter().any(|path| path == ".") =>
-                {
-                    invalid("use . by itself to search the whole project")
-                }
-                (DirectRequest::Search { .. }, _) => {
-                    invalid("search requires nonempty text and valid project-relative paths")
-                }
-                (DirectRequest::Cat { .. }, _) => invalid("invalid file path or byte range"),
-                (DirectRequest::List { .. }, _) => {
-                    invalid("invalid project-relative directory path")
-                }
-                (DirectRequest::Put { .. }, _) => invalid("invalid project-relative file path"),
-            })?;
+        validate(&mut request)?;
         Ok((connection, request, format))
     }
+}
+
+fn validate(request: &mut DirectRequest) -> io::Result<()> {
+    match request {
+        DirectRequest::Search { paths, .. } if paths == &["."] => paths.clear(),
+        DirectRequest::List { path } if path == "." => path.clear(),
+        _ => {}
+    }
+    request
+        .validate()
+        .map_err(|fault| match (&*request, fault) {
+            (DirectRequest::Search { needle, .. }, Fault::TooLarge)
+                if needle.len() > MAX_NEEDLE_BYTES =>
+            {
+                invalid(format!("search text exceeds {MAX_NEEDLE_BYTES} bytes"))
+            }
+            (DirectRequest::Search { .. }, Fault::TooLarge) => {
+                invalid(format!("search takes at most {MAX_SEARCH_PATHS} paths"))
+            }
+            (DirectRequest::Search { paths, .. }, _) if paths.iter().any(|path| path == ".") => {
+                invalid("use . by itself to search the whole project")
+            }
+            (DirectRequest::Search { .. }, _) => {
+                invalid("search requires nonempty text and valid project-relative paths")
+            }
+            (DirectRequest::Cat { .. }, _) => invalid("invalid file path or byte range"),
+            (DirectRequest::List { .. }, _) => invalid("invalid project-relative directory path"),
+            (DirectRequest::Put { .. }, Fault::TooLarge) => {
+                invalid(format!("put takes at most {MAX_IO} bytes"))
+            }
+            (DirectRequest::Put { .. }, _) => invalid("invalid project-relative file path"),
+        })
+}
+
+fn socket_error(socket: &Path, error: io::Error) -> io::Error {
+    io::Error::new(error.kind(), format!("socket {socket:?}: {error}"))
+}
+
+fn flush_stdout(writer: &mut dyn Write) -> io::Result<()> {
+    writer
+        .flush()
+        .map_err(|error| io::Error::new(error.kind(), format!("flushing stdout: {error}")))
 }
 
 fn invalid(message: impl Into<String>) -> io::Error {
@@ -295,6 +330,7 @@ enum Format {
     MatchLine,
     MatchNul,
     Bytes,
+    Hex,
     Silent,
 }
 
@@ -344,6 +380,9 @@ impl Output for CommandOutput<'_> {
                 write!(self.writer, "{path}\0")
             }
             (Format::Bytes, Item::Bytes(bytes)) => self.writer.write_all(bytes),
+            (Format::Hex, Item::Bytes(bytes)) => {
+                self.json_line(json!({ "hex": session::encode_hex(bytes) }))
+            }
             _ => return Err(Fault::Invalid),
         };
         result.map_err(|error| {
@@ -354,6 +393,16 @@ impl Output for CommandOutput<'_> {
 }
 
 impl CommandOutput<'_> {
+    fn check_write(&mut self) -> io::Result<()> {
+        match self.failure.take() {
+            Some(error) => Err(io::Error::new(
+                error.kind(),
+                format!("writing stdout: {error}"),
+            )),
+            None => Ok(()),
+        }
+    }
+
     fn json_line(&mut self, value: serde_json::Value) -> io::Result<()> {
         serde_json::to_writer(&mut self.writer, &value)?;
         self.writer.write_all(b"\n")

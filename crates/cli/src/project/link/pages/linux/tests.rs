@@ -112,6 +112,138 @@ fn spec_pages_002_replacement() {
 }
 
 #[test]
+fn spec_admit_001_scan() {
+    let size = MIB as u32;
+    let mut contents = page(1, MIB, &vec![0; MIB as usize]);
+    for capacity in [8, 32] {
+        let mut cache = MemfdPages::new(FakeFile::new((capacity * MIB) as usize), capacity * MIB);
+        for ino in 0..capacity {
+            contents.bytes[0] = ino as u8;
+            cache.insert(ino, 0, size, &contents);
+        }
+        for ino in 0..capacity {
+            let hit = cache.get(ino, 0, size).unwrap();
+            assert_eq!(hit.bytes[0], ino as u8);
+        }
+        cache.clear();
+
+        for sweep in 0..4 {
+            let mut hits = 0;
+            for ino in 0..180 {
+                if let Some(hit) = cache.get(ino, 0, size) {
+                    assert_eq!(hit.bytes[0], ino as u8);
+                    hits += 1;
+                } else {
+                    contents.bytes[0] = ino as u8;
+                    cache.insert(ino, 0, size, &contents);
+                }
+            }
+            if sweep > 0 {
+                assert!(
+                    hits >= capacity - 4,
+                    "{capacity} MiB cache retained only {hits} MiB on sweep {sweep}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn spec_admit_001_turnover() {
+    let mut cache = MemfdPages::new(FakeFile::new((2 * MIB) as usize), 2 * MIB);
+    let large = page(1, MIB, &vec![42; MIB as usize]);
+    for ino in 0..3 {
+        cache.insert(ino, 0, MIB as u32, &large);
+    }
+    assert!(cache.get(0, 0, MIB as u32).is_none());
+
+    let small_size = 4096;
+    let small = page(1, small_size as u64, &[43; 4096]);
+    cache.insert(3, 0, small_size, &small);
+    assert_eq!(cache.get(3, 0, small_size).unwrap().bytes, [43; 4096]);
+
+    let first = 4;
+    let end = first + 3;
+    for _ in 0..256 {
+        for ino in first..end {
+            if cache.get(ino, 0, small_size).is_none() {
+                cache.insert(ino, 0, small_size, &small);
+            }
+        }
+    }
+    for ino in first..end {
+        assert_eq!(cache.get(ino, 0, small_size).unwrap().bytes, [43; 4096]);
+    }
+
+    for _ in 0..256 {
+        for ino in end..end + 2 {
+            if cache.get(ino, 0, MIB as u32).is_none() {
+                cache.insert(ino, 0, MIB as u32, &large);
+            }
+        }
+    }
+    for ino in 0..end {
+        assert!(cache.get(ino, 0, 1).is_none());
+    }
+    for ino in end..end + 2 {
+        assert_eq!(cache.get(ino, 0, MIB as u32).unwrap().bytes, large.bytes);
+    }
+}
+
+#[test]
+fn spec_admit_001_bounds() {
+    let capacity = 11;
+    let mut cache = MemfdPages::new(FakeFile::new(capacity), capacity as u64);
+    for turn in 0..2048 {
+        let ino = turn % 13;
+        let len = (turn % 7 + 1) as usize;
+        cache.insert(ino, 0, len as u32, &page(turn, len as u64, &[42; 7][..len]));
+        assert!(cache.fifo.len() <= capacity);
+        assert!(cache.entries.values().map(|entry| entry.len).sum::<usize>() <= capacity);
+    }
+
+    cache.clear();
+    for ino in 0..capacity as u64 {
+        cache.insert(ino, 0, 1, &page(1, 1, &[42]));
+    }
+    assert_eq!(cache.entries.len(), capacity);
+    assert_eq!(cache.fifo.len(), capacity);
+
+    let mut cache = MemfdPages::new(FakeFile::new(MIB as usize), MIB);
+    let contents = page(1, 1, &[42]);
+    for ino in 0..MAX_ENTRIES as u64 + 64 {
+        cache.insert(ino, 0, 1, &contents);
+    }
+    assert_eq!(cache.entries.len(), MAX_ENTRIES);
+    assert_eq!(cache.fifo.len(), MAX_ENTRIES);
+    assert!(cache.get(0, 0, 1).is_none());
+    assert_eq!(cache.get(1, 0, 1).unwrap().bytes, [42]);
+}
+
+#[test]
+fn spec_admit_001_replacement() {
+    let mut cache = MemfdPages::new(FakeFile::new(16), 16);
+    let contents = page(1, 4, b"ABCD");
+    for ino in 0..5 {
+        cache.insert(ino, 0, 4, &contents);
+    }
+    cache.insert(5, 0, 4, &contents);
+    assert!(cache.get(5, 0, 4).is_none());
+
+    cache.insert(2, 0, 4, &page(2, 3, b"XYZ"));
+    let hit = cache.get(2, 1, 3).unwrap();
+    assert_eq!(hit.generation, 2);
+    assert_eq!(hit.file_size, 3);
+    assert_eq!(hit.bytes, b"YZ");
+
+    cache.file.fail_writes = true;
+    cache.insert(2, 0, 4, &page(3, 4, b"JKLM"));
+    assert!(cache.get(2, 0, 4).is_none());
+    assert!(cache.get(2, 1, 3).is_none());
+    assert_eq!(cache.get(4, 0, 4).unwrap().bytes, b"ABCD");
+}
+
+#[test]
 fn contained_range_preserves_the_source_generation_and_eof() {
     let mut cache = MemfdPages::new(FakeFile::new(32), 32);
     cache.insert(3, 0, 5, &page(1, 16, b"ABCDE"));

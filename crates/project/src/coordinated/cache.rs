@@ -1,3 +1,4 @@
+mod admission;
 mod browse;
 mod listing;
 mod stream;
@@ -6,6 +7,8 @@ mod stream;
 mod tests;
 
 use std::{ops::Range, sync::Arc, time::Duration};
+
+pub use self::admission::ByteAdmission;
 
 use self::stream::{Stream, Window};
 use super::{CLIENT_WINDOW, Fault, LeaseClock, Request, Response};

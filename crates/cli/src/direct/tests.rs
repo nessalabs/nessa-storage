@@ -12,11 +12,13 @@ struct FakeEffects {
     answer: Option<Answer>,
 }
 
-impl Effects for FakeEffects {
+impl SocketSelection for FakeEffects {
     fn default_socket(&self) -> Option<PathBuf> {
         self.default_socket.clone()
     }
+}
 
+impl Effects for FakeEffects {
     fn request(
         &self,
         socket: &Path,

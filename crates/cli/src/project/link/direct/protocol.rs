@@ -21,6 +21,7 @@ pub(super) const ROWS: u8 = 130;
 pub(super) const MATCHES: u8 = 131;
 pub(super) const BYTES: u8 = 132;
 pub(super) const PROGRESS: u8 = 133;
+const ACKNOWLEDGED: u8 = 134;
 pub(super) const PATH_BATCH: usize = 32 * 1024;
 pub(super) const MAX_REPLY: usize = 1 + MAX_IO;
 
@@ -28,6 +29,12 @@ const PATH_FRAME: usize = 4 + MAX_PATH_BYTES;
 const MAX_REQUEST: usize = 1 + 4 + MAX_NEEDLE_BYTES + 4 + MAX_SEARCH_PATHS * PATH_FRAME;
 const _: () = assert!(PATH_BATCH > 1 + PATH_FRAME + 10);
 const _: () = assert!(MAX_REPLY <= MAX_FRAME && MAX_REQUEST <= MAX_FRAME);
+
+pub(super) fn acknowledgment(sequence: u64) -> [u8; 9] {
+    let mut body = [ACKNOWLEDGED; 9];
+    body[1..].copy_from_slice(&sequence.to_be_bytes());
+    body
+}
 
 pub(super) fn encode_request(request: &DirectRequest) -> io::Result<Vec<u8>> {
     request.validate().map_err(super::fault_error)?;

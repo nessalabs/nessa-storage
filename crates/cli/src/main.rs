@@ -38,7 +38,8 @@ const MAX_PROBE_BYTES: u64 = 256 * 1024 * 1024;
   export NESSA_SOCKET="$HOME/.nessa-live/project.sock"
   nessa-storage ls
   nessa-storage search TODO README.md
-  nessa-storage cat README.md"#
+  nessa-storage cat README.md
+  nessa-storage session"#
 )]
 struct Cli {
     #[command(subcommand)]
@@ -51,6 +52,8 @@ enum Command {
     Object(ObjectCommand),
     #[command(flatten)]
     Direct(direct::DirectCommand),
+    /// Run sequential JSON Lines commands over one coordinator connection.
+    Session(direct::SessionCommand),
     /// Mount a shared S3 project or inspect its history.
     Project {
         #[command(subcommand)]
@@ -248,6 +251,12 @@ fn main() -> ExitCode {
         .run(command),
         Command::Direct(command) => direct::run(
             command,
+            &direct::SocketEffects,
+            &mut io::stdin().lock(),
+            &mut stdout,
+            &mut stderr,
+        ),
+        Command::Session(command) => command.run(
             &direct::SocketEffects,
             &mut io::stdin().lock(),
             &mut stdout,

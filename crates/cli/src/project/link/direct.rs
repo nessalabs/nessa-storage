@@ -24,6 +24,7 @@ mod protocol;
 mod tests;
 
 pub(super) const HELLO: &[u8] = b"nessa-storage-direct/1";
+pub(super) const SESSION_HELLO: &[u8] = b"nessa-storage-agent/1";
 const PEER_CHECK_INTERVAL: Duration = Duration::from_millis(10);
 
 pub(crate) fn run_direct(
@@ -34,40 +35,97 @@ pub(crate) fn run_direct(
     let body = protocol::encode_request(request)?;
     let deadline = Instant::now() + FRAME_TIMEOUT;
     let stream = socket::connect(socket_path, deadline)?;
-    exchange(&stream, deadline, &body, request, output)
+    handshake(&stream, deadline, HELLO)?;
+    exchange(&stream, &body, request, output, None)
+}
+
+pub(crate) struct DirectSession {
+    pending: Option<(UnixStream, u64)>,
+}
+
+impl DirectSession {
+    pub(crate) const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
+    pub(crate) fn connect(socket_path: &Path) -> io::Result<Self> {
+        let deadline = Instant::now() + FRAME_TIMEOUT;
+        let stream = socket::connect(socket_path, deadline)?;
+        Self::negotiate(stream, deadline)
+    }
+
+    fn negotiate(stream: UnixStream, deadline: Instant) -> io::Result<Self> {
+        handshake(&stream, deadline, SESSION_HELLO)?;
+        Ok(Self {
+            pending: Some((stream, 1)),
+        })
+    }
+
+    pub(crate) fn request(
+        &mut self,
+        request: &DirectRequest,
+        output: &mut dyn Output,
+    ) -> io::Result<()> {
+        let (stream, sequence) = self
+            .pending
+            .take()
+            .ok_or_else(|| fault_error(Fault::Disconnected))?;
+        let body = protocol::encode_request(request)?;
+        exchange(&stream, &body, request, output, Some(sequence))?;
+        self.pending = sequence.checked_add(1).map(|next| (stream, next));
+        Ok(())
+    }
+}
+
+fn handshake(stream: &UnixStream, deadline: Instant, hello: &[u8]) -> io::Result<()> {
+    frame::write_frame(stream, hello, deadline)?;
+    if frame::read_frame_bounded(stream, deadline, hello.len())? != hello {
+        return Err(invalid_frame());
+    }
+    Ok(())
 }
 
 fn exchange(
     stream: &UnixStream,
-    deadline: Instant,
     body: &[u8],
     request: &DirectRequest,
     output: &mut dyn Output,
+    sequence: Option<u64>,
 ) -> io::Result<()> {
-    frame::write_frame(stream, HELLO, deadline)?;
-    if frame::read_frame_bounded(stream, deadline, HELLO.len())? != HELLO {
-        return Err(invalid_frame());
-    }
-
     let deadline = Instant::now() + FRAME_TIMEOUT;
     frame::write_frame(stream, body, deadline)?;
     if let DirectRequest::Put { data, .. } = request {
         frame::write_frame(stream, data, deadline).map_err(uncertain_put)?;
-        let fault = receive(stream, request, output).map_err(uncertain_put)?;
-        return match fault {
-            Some(Fault::Disconnected) => Err(uncertain_put(fault_error(Fault::Disconnected))),
-            Some(fault) => Err(fault_error(fault)),
-            None => Ok(()),
-        };
     }
-    receive(stream, request, output)?.map_or(Ok(()), |fault| Err(fault_error(fault)))
+
+    let result = receive(stream, request, output, sequence);
+    match (request, result) {
+        (DirectRequest::Put { .. }, Err(error)) => Err(uncertain_put(error)),
+        (DirectRequest::Put { .. }, Ok(Some(Fault::Disconnected))) => {
+            Err(uncertain_put(fault_error(Fault::Disconnected)))
+        }
+        (_, Err(error)) => Err(error),
+        (_, Ok(Some(fault))) => Err(fault_error(fault)),
+        (_, Ok(None)) => Ok(()),
+    }
 }
 
 fn receive(
     stream: &UnixStream,
     request: &DirectRequest,
     output: &mut dyn Output,
+    sequence: Option<u64>,
 ) -> io::Result<Option<Fault>> {
+    if let Some(sequence) = sequence {
+        let expected = protocol::acknowledgment(sequence);
+        let body = frame::read_incoming_bounded(
+            stream,
+            Instant::now() + REQUEST_TIMEOUT,
+            FRAME_TIMEOUT,
+            expected.len(),
+        )?;
+        if body != expected {
+            return Err(invalid_frame());
+        }
+    }
     let (limit, mut remaining) = match request {
         DirectRequest::Cat { offset, length, .. } => {
             let available = (MAX_FILE_BYTES as u64).saturating_sub(*offset);
@@ -115,7 +173,43 @@ pub(super) fn serve(
     stopped: &AtomicBool,
 ) -> io::Result<()> {
     frame::write_frame(stream, HELLO, Instant::now() + FRAME_TIMEOUT)?;
+    serve_command(stream, session, stopped, None).map(|_| ())
+}
+
+pub(super) fn serve_session(
+    stream: &UnixStream,
+    session: &impl Client,
+    stopped: &AtomicBool,
+    idle_timeout: Duration,
+) -> io::Result<()> {
+    frame::write_frame(stream, SESSION_HELLO, Instant::now() + FRAME_TIMEOUT)?;
+    for sequence in 1..=u64::MAX {
+        if !frame::readable(stream, idle_timeout)? {
+            return Err(ErrorKind::TimedOut.into());
+        }
+        if stopped.load(Ordering::Acquire)
+            || serve_command(stream, session, stopped, Some(sequence))?.is_err()
+        {
+            return Ok(());
+        }
+    }
+    Ok(())
+}
+
+fn serve_command(
+    stream: &UnixStream,
+    session: &impl Client,
+    stopped: &AtomicBool,
+    sequence: Option<u64>,
+) -> io::Result<Result<(), Fault>> {
     let request = protocol::read_request(stream, Instant::now() + FRAME_TIMEOUT)?;
+    if let Some(sequence) = sequence {
+        frame::write_frame(
+            stream,
+            &protocol::acknowledgment(sequence),
+            Instant::now() + FRAME_TIMEOUT,
+        )?;
+    }
     let tag = match request {
         DirectRequest::List { .. } => ROWS,
         DirectRequest::Search { .. } => MATCHES,
@@ -143,7 +237,8 @@ pub(super) fn serve(
         Ok(()) => &[DONE][..],
         Err(fault) => &[FAULT, fault_tag(fault)][..],
     };
-    frame::write_frame(stream, terminal, Instant::now() + FRAME_TIMEOUT)
+    frame::write_frame(stream, terminal, Instant::now() + FRAME_TIMEOUT)?;
+    Ok(result)
 }
 
 struct SocketOutput<'a> {

@@ -25,6 +25,8 @@ use nessa_storage_records::{decode, encode, index_size};
 use nessa_storage_s3::{S3Object, S3Project, S3Settings};
 use tokio::runtime::Runtime;
 
+#[path = "support/floci_endpoint.rs"]
+mod floci_endpoint;
 mod support;
 use support::EncodedJournal;
 
@@ -118,12 +120,7 @@ fn fixture_bucket() -> String {
 
 fn isolated_endpoint() -> String {
     let endpoint = env::var("NESSA_FLOCI_TEST_ENDPOINT").expect("run with scripts/floci.sh test");
-    let port = endpoint
-        .strip_prefix("http://127.0.0.1:")
-        .and_then(|value| value.parse::<u16>().ok())
-        .filter(|port| *port != 0 && *port != 4566)
-        .expect("expected an ephemeral loopback Floci endpoint");
-    assert_eq!(endpoint, format!("http://127.0.0.1:{port}"));
+    floci_endpoint::validate(&endpoint).unwrap();
     assert_eq!(
         env::var("AWS_ENDPOINT_URL").as_deref(),
         Ok(endpoint.as_str())

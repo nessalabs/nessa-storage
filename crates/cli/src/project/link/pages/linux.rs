@@ -7,7 +7,7 @@ use std::{
 
 use nessa_storage_project::coordinated::{
     MAX_IO,
-    cache::{Page, PageCache},
+    cache::{ByteAdmission, Page, PageCache},
 };
 use nix::sys::{
     memfd::{MFdFlags, memfd_create},
@@ -36,6 +36,7 @@ pub(super) struct MemfdPages<F = Memfd> {
     file: F,
     capacity: u64,
     cursor: u64,
+    admission: ByteAdmission,
     entries: BTreeMap<Key, Entry>,
     fifo: VecDeque<(u64, Key)>,
 }
@@ -59,6 +60,7 @@ impl<F: PageFile> MemfdPages<F> {
             file,
             capacity,
             cursor: 0,
+            admission: ByteAdmission::default(),
             entries: BTreeMap::new(),
             fifo: VecDeque::new(),
         }
@@ -140,12 +142,18 @@ impl<F: PageFile> PageCache for MemfdPages<F> {
 
     fn insert(&mut self, ino: u64, offset: u64, size: u32, page: &Page) {
         let key = Key { ino, offset, size };
-        self.entries.remove(&key);
+        let replacing = self.entries.remove(&key).is_some();
 
         let len = page.bytes.len();
         let expected = u64::from(size).min(page.file_size.saturating_sub(offset));
         if len == 0 || size as usize > MAX_IO || len as u64 != expected || expected > self.capacity
         {
+            return;
+        }
+
+        let pressured = !replacing
+            && (self.cursor > self.capacity - expected || self.fifo.len() >= MAX_ENTRIES);
+        if pressured && !self.entries.is_empty() && !self.admission.admit_miss(expected) {
             return;
         }
 
@@ -168,12 +176,16 @@ impl<F: PageFile> PageCache for MemfdPages<F> {
             },
         );
         self.fifo.push_back((start, key));
+        if pressured {
+            self.admission.record_admission(expected);
+        }
     }
 
     fn clear(&mut self) {
         self.entries.clear();
         self.fifo.clear();
         self.cursor = 0;
+        self.admission = ByteAdmission::default();
         self.file.discard();
     }
 }

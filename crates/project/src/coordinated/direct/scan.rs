@@ -1,5 +1,6 @@
 mod cache;
 mod matcher;
+mod summary;
 #[cfg(test)]
 mod tests;
 
@@ -12,9 +13,10 @@ use super::super::metadata::Facts;
 use super::super::{Fault, MAX_IO, WINDOW};
 use super::{DirectRequest, Item, Output};
 
-use cache::Content;
 pub(crate) use cache::SearchCache;
+use cache::{Content, SummaryCheck};
 use matcher::Matcher;
+use summary::{Builder, Probes};
 
 pub(super) fn run(
     view: &ProjectView,
@@ -35,6 +37,7 @@ pub(super) fn run(
             cache,
             query: cache.query(needle),
             matcher: Matcher::new(needle),
+            probes: Probes::new(needle),
         }
         .run(view, paths, output),
         DirectRequest::Put { .. } => Err(Fault::Unsupported),
@@ -125,6 +128,7 @@ struct Search<'a> {
     cache: &'a SearchCache,
     query: Arc<()>,
     matcher: Matcher<'a>,
+    probes: Probes,
 }
 
 impl Search<'_> {
@@ -196,20 +200,21 @@ impl Search<'_> {
         let content = Content::new(blob)?;
         let found = match self.cache.get(&self.query, &content) {
             Some(found) => {
-                for part in blob.parts() {
-                    if let Blob::Local {
-                        data,
-                        digest: expected,
-                    } = part
-                        && digest(data) != *expected
-                    {
-                        return Err(Fault::Io);
-                    }
-                }
+                validate_local(blob)?;
                 found
             }
             None => {
-                let found = self.verify(blob, &read, output)?;
+                let found = match self.cache.check_summary(&content, &self.probes) {
+                    SummaryCheck::Excluded => {
+                        validate_local(blob)?;
+                        false
+                    }
+                    SummaryCheck::Read => self.verify(blob, &read, content, None, output)?,
+                    SummaryCheck::Build => {
+                        let builder = Builder::new(blob.size());
+                        self.verify(blob, &read, content, Some(builder), output)?
+                    }
+                };
                 self.cache.insert(&self.query, content, found);
                 found
             }
@@ -220,7 +225,14 @@ impl Search<'_> {
         Ok(())
     }
 
-    fn verify(&self, blob: &Blob, read: &ReadView, output: &mut dyn Output) -> Result<bool, Fault> {
+    fn verify(
+        &self,
+        blob: &Blob,
+        read: &ReadView,
+        content: Content,
+        mut builder: Option<Builder>,
+        output: &mut dyn Output,
+    ) -> Result<bool, Fault> {
         let mut offset = 0;
         let mut matched = 0;
         let mut found = false;
@@ -228,11 +240,31 @@ impl Search<'_> {
             output.check()?;
             let count = read_size(blob, blob.size() - offset, offset);
             let bytes = self.workspace.read_view(read, offset, count)?;
+            if let Some(builder) = &mut builder {
+                builder.extend(&bytes);
+            }
             if !found {
                 found = self.matcher.contains(&bytes, &mut matched);
             }
             offset += count as u64;
         }
+        if let Some(builder) = builder {
+            self.cache.summarize(content, builder.finish());
+        }
         Ok(found)
     }
+}
+
+fn validate_local(blob: &Blob) -> Result<(), Fault> {
+    for part in blob.parts() {
+        if let Blob::Local {
+            data,
+            digest: expected,
+        } = part
+            && digest(data) != *expected
+        {
+            return Err(Fault::Io);
+        }
+    }
+    Ok(())
 }
