@@ -9,6 +9,7 @@ mod tests;
 
 use std::sync::{Arc, OnceLock};
 
+use crate::content::verify_size;
 use crate::view::exclusive_start;
 use crate::{Blob, CHUNK_BYTES, Entry, ProjectView, ReadView, Span, Workspace, digest};
 
@@ -196,7 +197,8 @@ impl Search<'_> {
                     _ => None,
                 });
                 let mut plan = ReadPlan::new(group.len() == 1);
-                self.files(files, &mut plan, pool, output)?;
+                let eager_signature = group.len() <= EAGER_SIGNATURE_EXPLICIT_FILES;
+                self.files(files, &mut plan, eager_signature, pool, output)?;
             }
         }
         Ok(())
@@ -218,7 +220,9 @@ impl Search<'_> {
                 Entry::File { blob, .. } => Some((path.as_str(), blob)),
                 Entry::Directory => None,
             });
-            self.files(files, &mut plan, pool, output)?;
+            let single_file =
+                start == prefix && entries.len() < WINDOW && files.clone().nth(1).is_none();
+            self.files(files, &mut plan, single_file, pool, output)?;
             if entries.len() < WINDOW {
                 return Ok(());
             }
@@ -231,6 +235,7 @@ impl Search<'_> {
         &'env self,
         mut files: impl Iterator<Item = (&'file str, &'file Blob)> + Clone,
         plan: &mut ReadPlan,
+        eager_signature: bool,
         pool: &mut Pool<'_, 'env>,
         output: &mut dyn Output,
     ) -> Result<(), Fault> {
@@ -238,7 +243,7 @@ impl Search<'_> {
         let mut first_candidate = true;
         while let Some((path, blob)) = files.next() {
             output.check()?;
-            let mut candidate = match self.prepare(path, blob, &mut batch) {
+            let mut candidate = match self.prepare(path, blob, &mut batch, eager_signature) {
                 Ok(Prepared::Decided(found)) => {
                     plan.record_no_read();
                     batch.decided(path, found, output)?;
@@ -297,6 +302,7 @@ impl Search<'_> {
         path: &'file str,
         blob: &Blob,
         batch: &mut Batch<'file>,
+        eager_signature: bool,
     ) -> Result<Prepared, Fault> {
         let read = ReadView::new(blob)?;
         let content = Content::new(blob)?;
@@ -312,20 +318,22 @@ impl Search<'_> {
         } else {
             self.cache.check_summary(&content, self.probes())
         };
-        let build = match summary {
+        let (build_summary, reuse) = match summary {
             SummaryCheck::Decided(found) => {
                 validate_local(blob)?;
                 self.cache.insert(&self.query, content, found);
                 return Ok(Prepared::Decided(found));
             }
-            SummaryCheck::Read => false,
-            SummaryCheck::Build => true,
+            SummaryCheck::Read => (false, false),
+            SummaryCheck::Reuse => (false, true),
+            SummaryCheck::Build => (true, false),
         };
         Ok(Prepared::Verify(Candidate {
             blob: blob.clone(),
             read,
             content,
-            build,
+            build_summary,
+            build_signature: eager_signature || reuse,
             exact: false,
         }))
     }
@@ -335,30 +343,25 @@ impl Search<'_> {
         candidate: Candidate,
         mut check: impl FnMut() -> Result<(), Fault>,
     ) -> Result<Verified, Fault> {
-        let Candidate {
-            blob,
-            read,
-            content,
-            build,
-            exact,
-        } = candidate;
+        let blob = &candidate.blob;
+        let read = &candidate.read;
         if matches!(blob, Blob::Chunks { .. }) {
             check()?;
             let mut validated_local = false;
             if let Some(found) =
                 self.cache
                     .leaves
-                    .verify(&blob, &self.matcher, self.probes(), |offset, count| {
+                    .verify(blob, &self.matcher, self.probes(), |offset, count| {
                         check()?;
                         if !validated_local {
-                            validate_local(&blob)?;
+                            validate_local(blob)?;
                             validated_local = true;
                         }
-                        Ok(self.workspace.read_view_exact(&read, offset, count)?)
+                        Ok(self.workspace.read_view_exact(read, offset, count)?)
                     })?
             {
                 if !validated_local {
-                    validate_local(&blob)?;
+                    validate_local(blob)?;
                 }
                 check()?;
                 return Ok(Verified {
@@ -369,21 +372,17 @@ impl Search<'_> {
             }
         }
 
-        let mut builders = Builders {
-            summary: build.then(|| Builder::new(blob.size())),
-            signature: self.cache.slices.builder(content),
-            leaves: self.cache.leaves.builder(&blob),
-        };
+        let mut builders = self.builders_for(&candidate);
         let mut offset = 0;
         let mut matched = 0;
         let mut found = false;
         while offset < blob.size() {
             check()?;
-            let count = read_size(&blob, blob.size() - offset, offset);
-            let bytes = if exact {
-                self.workspace.read_view_exact(&read, offset, count)?
+            let count = read_size(blob, blob.size() - offset, offset);
+            let bytes = if candidate.exact {
+                self.workspace.read_view_exact(read, offset, count)?
             } else {
-                self.workspace.read_view(&read, offset, count)?
+                self.workspace.read_view(read, offset, count)?
             };
             builders.extend(&bytes);
             if !found {
@@ -398,6 +397,35 @@ impl Search<'_> {
             read: offset != 0,
             built,
         })
+    }
+
+    fn verify_stored(&self, candidate: Candidate, bytes: &[u8]) -> Result<Verified, Fault> {
+        let Some(span) = candidate.parallel_span() else {
+            return Err(Fault::Io);
+        };
+        verify_size(span.size, bytes.len())?;
+        let mut builders = self.builders_for(&candidate);
+        builders.extend(bytes);
+        let mut matched = 0;
+        Ok(Verified {
+            found: self.matcher.contains(bytes, &mut matched),
+            read: true,
+            built: builders.finish(),
+        })
+    }
+
+    fn builders_for(&self, candidate: &Candidate) -> Builders {
+        let mut builders = Builders {
+            summary: candidate
+                .build_summary
+                .then(|| Builder::new(candidate.blob.size())),
+            signature: None,
+            leaves: self.cache.leaves.builder(&candidate.blob),
+        };
+        if candidate.build_signature {
+            builders.signature = self.cache.slices.builder(candidate.content);
+        }
+        builders
     }
 
     fn save(&self, content: Content, result: Verified) -> bool {
@@ -415,6 +443,7 @@ impl Search<'_> {
     }
 }
 
+const EAGER_SIGNATURE_EXPLICIT_FILES: usize = 8;
 const SPARSE_DECISIONS: u8 = 8;
 
 struct ReadPlan {
@@ -453,7 +482,8 @@ struct Candidate {
     blob: Blob,
     read: ReadView,
     content: Content,
-    build: bool,
+    build_summary: bool,
+    build_signature: bool,
     exact: bool,
 }
 

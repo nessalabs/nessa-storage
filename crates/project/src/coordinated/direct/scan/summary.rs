@@ -1,3 +1,5 @@
+use crate::CHUNK_BYTES;
+
 const GRAM_BYTES: usize = 5;
 const GRAM_MASK: u64 = (1 << (GRAM_BYTES * 8)) - 1;
 const MAX_GRAM_PROBES: usize = 16;
@@ -100,11 +102,39 @@ impl Probes {
     }
 }
 
-pub(super) struct Summary(pub(super) Box<[u64]>);
+pub(super) struct Summary(Box<[u64]>);
 
 impl Summary {
     pub(super) fn bytes(&self) -> usize {
         size_of_val(self.0.as_ref())
+    }
+
+    pub(super) fn packed_bytes_for(size: u64) -> usize {
+        packed_word_count(size, Builder::words_for(size)) * size_of::<u64>()
+    }
+
+    pub(super) fn packed_words(&self, size: u64) -> impl Iterator<Item = u64> + '_ {
+        let (unchanged, folded) = self.0.split_at(unfolded_word_count(size, self.0.len()));
+        unchanged.iter().copied().chain(
+            folded
+                .chunks(2)
+                .map(|pair| pair[0] | pair.get(1).copied().unwrap_or(0)),
+        )
+    }
+
+    pub(super) fn restore_packed(
+        size: u64,
+        mut packed: impl ExactSizeIterator<Item = u64>,
+    ) -> Option<Self> {
+        let total = Builder::words_for(size);
+        if packed.len() != packed_word_count(size, total) {
+            return None;
+        }
+        let prefix = unfolded_word_count(size, total);
+        let mut words = Vec::with_capacity(total);
+        words.extend(packed.by_ref().take(prefix));
+        words.extend(packed.flat_map(|word| [word; 2]).take(total - prefix));
+        Some(Self(words.into_boxed_slice()))
     }
 
     pub(super) fn decision(&self, probes: &Probes) -> Option<bool> {
@@ -193,6 +223,19 @@ fn bigram_words(filters: usize) -> usize {
     filters
         .div_ceil(GRAM_WORDS_PER_BIGRAM_WORD + 1)
         .min(MAX_BIGRAM_WORDS)
+}
+
+fn unfolded_word_count(size: u64, total: usize) -> usize {
+    if size <= CHUNK_BYTES as u64 {
+        BYTE_WORDS + bigram_words(total - BYTE_WORDS)
+    } else {
+        total
+    }
+}
+
+fn packed_word_count(size: u64, total: usize) -> usize {
+    let prefix = unfolded_word_count(size, total);
+    prefix + (total - prefix).div_ceil(2)
 }
 
 fn byte_word(byte: u8) -> usize {

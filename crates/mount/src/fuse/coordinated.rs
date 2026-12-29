@@ -4,6 +4,8 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+#[cfg(target_os = "linux")]
+use fuser::{AccessFlags, SessionACL};
 use fuser::{
     Config, Errno, FileAttr, FileHandle, FileType, INodeNo, InitFlags, KernelConfig, MountOption,
     OpenFlags, RenameFlags,
@@ -38,6 +40,7 @@ fn config() -> Config {
     config.mount_options = vec![
         MountOption::FSName("nessa-storage-coordinated".to_owned()),
         MountOption::RW,
+        #[cfg(target_os = "macos")]
         MountOption::DefaultPermissions,
         MountOption::NoDev,
         MountOption::NoSuid,
@@ -45,6 +48,7 @@ fn config() -> Config {
     ];
     #[cfg(target_os = "linux")]
     {
+        config.acl = SessionACL::Owner;
         config.n_threads = Some(4);
     }
     config
@@ -115,6 +119,16 @@ impl Coordinated {
             ino: ino.0,
             handle: handle.map(|id| id.0),
         })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn check_access(&self, ino: INodeNo, mask: AccessFlags) -> Result<(), Errno> {
+        let attr = self.getattr(ino, None)?;
+        let owner_mode = (i32::from(attr.perm) >> 6) & 0o7;
+        if mask.bits() & !owner_mode != 0 {
+            return Err(Errno::EACCES);
+        }
+        Ok(())
     }
 
     fn setattr(

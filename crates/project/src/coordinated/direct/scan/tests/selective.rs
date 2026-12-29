@@ -88,7 +88,7 @@ fn warm_crossing_reads_only_the_surviving_ranges() {
 }
 
 #[test]
-fn disconnected_verification_discards_a_complete_last_read() {
+fn spec_adapt_001_cancellation() {
     let fixture = Fixture::new();
     let Blob::Stored(span) = fixture.store.blob(1, b"needle") else {
         unreachable!();
@@ -133,7 +133,14 @@ fn disconnected_verification_discards_a_complete_last_read() {
         fixture.cache.check_summary(&content, &Probes::new(needle)),
         SummaryCheck::Build
     ));
+    assert!(fixture.cache.slices.builder(content).is_some());
     assert_eq!(*fixture.store.exact.lock().unwrap(), [span]);
+    assert_eq!(
+        fixture.search(&selected, needle, &["target"]).unwrap(),
+        ["target"]
+    );
+    assert!(fixture.cache.slices.builder(content).is_none());
+    assert_eq!(fixture.store.reads(), 2);
 }
 
 #[test]
@@ -149,7 +156,7 @@ fn sliced_exclusion_rejects_a_corrupt_local_alias() {
     assert!(fixture.cache.slices.excludes(&query, content));
     assert!(matches!(
         fixture.cache.check_summary(&content, &Probes::new(needle)),
-        SummaryCheck::Read
+        SummaryCheck::Reuse
     ));
     let corrupt = Blob::Local {
         data: Arc::from(&b"bad mi is ss"[..]),
@@ -180,7 +187,7 @@ fn leaf_exclusion_rejects_corrupt_pending_bytes() {
     assert!(!fixture.cache.slices.excludes(&query, content));
     assert!(matches!(
         fixture.cache.check_summary(&content, &Probes::new(needle)),
-        SummaryCheck::Read
+        SummaryCheck::Reuse
     ));
 
     head[0] = b'z';
@@ -309,7 +316,7 @@ fn required_full_scan_warms_leaves_and_slices_after_restore() {
         .collect();
     let blob = chunks_blob(parts.clone()).unwrap();
     let content = Content::new(&blob).unwrap();
-    let selected = view([("target", file(blob))]);
+    let selected = view([("other", local(b"plain")), ("target", file(blob))]);
     assert!(fixture.search(&selected, b"warm", &[]).unwrap().is_empty());
     fixture.cache.flush(Some(&index), || Ok(())).unwrap();
     assert_eq!(fixture.store.reads(), 4);
@@ -318,7 +325,7 @@ fn required_full_scan_warms_leaves_and_slices_after_restore() {
     let needle = b"miss";
     assert!(matches!(
         fixture.cache.check_summary(&content, &Probes::new(needle)),
-        SummaryCheck::Read
+        SummaryCheck::Reuse
     ));
     assert!(
         !fixture
@@ -350,4 +357,104 @@ fn required_full_scan_warms_leaves_and_slices_after_restore() {
     };
     assert_eq!(*fixture.store.exact.lock().unwrap(), [*left, *right]);
     assert_eq!(fixture.store.reads(), 10);
+}
+
+fn adaptive_target() -> (Fixture, ProjectView, Blob) {
+    let fixture = Fixture::new();
+    let mut chunks = [
+        vec![b'a'; CHUNK_BYTES],
+        vec![b'b'; CHUNK_BYTES],
+        vec![b'c'; CHUNK_BYTES],
+        vec![b'd'; CHUNK_BYTES],
+    ];
+    chunks[1][CHUNK_BYTES - 3..].copy_from_slice(b"nee");
+    chunks[2][..3].copy_from_slice(b"dle");
+    chunks[3][..12].copy_from_slice(b"hit mi is ss");
+    for chunk in &mut chunks {
+        chunk[32..44].copy_from_slice(b"shared-token");
+    }
+    let parts = chunks
+        .iter()
+        .enumerate()
+        .map(|(index, bytes)| fixture.store.blob(index as u64 * CHUNK_BYTES as u64, bytes))
+        .collect();
+    let blob = chunks_blob(parts).unwrap();
+    let selected = view([("other", local(b"plain")), ("target", file(blob.clone()))]);
+    (fixture, selected, blob)
+}
+
+#[test]
+fn spec_adapt_001_cold() {
+    let (fixture, selected, blob) = adaptive_target();
+    assert!(fixture.search(&selected, b"warm", &[]).unwrap().is_empty());
+    assert_eq!(fixture.store.reads(), 4);
+
+    let content = Content::new(&blob).unwrap();
+    let probes = Probes::new(b"needle");
+    assert!(matches!(
+        fixture.cache.check_summary(&content, &probes),
+        SummaryCheck::Reuse
+    ));
+    assert!(fixture.cache.slices.builder(content).is_some());
+    assert_eq!(
+        fixture.search(&selected, b"needle", &[]).unwrap(),
+        ["target"]
+    );
+    assert_eq!(fixture.store.exact.lock().unwrap().len(), 2);
+    assert_eq!(fixture.store.reads(), 6);
+    assert!(fixture.cache.slices.builder(content).is_some());
+}
+
+#[test]
+fn spec_adapt_001_reuse() {
+    let (fixture, selected, blob) = adaptive_target();
+    assert!(fixture.search(&selected, b"warm", &[]).unwrap().is_empty());
+    assert_eq!(fixture.store.reads(), 4);
+    assert_eq!(
+        fixture.search(&selected, b"shared-token", &[]).unwrap(),
+        ["target"]
+    );
+    assert_eq!(fixture.store.reads(), 8);
+
+    let content = Content::new(&blob).unwrap();
+    assert!(fixture.cache.slices.builder(content).is_none());
+    assert!(fixture.search(&selected, b"miss", &[]).unwrap().is_empty());
+    assert_eq!(fixture.store.reads(), 8);
+    assert_eq!(
+        fixture.search(&selected, b"needle", &[]).unwrap(),
+        ["target"]
+    );
+    assert_eq!(fixture.store.exact.lock().unwrap().len(), 2);
+    assert_eq!(fixture.store.reads(), 10);
+}
+
+#[test]
+fn spec_adapt_001_fallback() {
+    let fixture = Fixture::new();
+    let mut seed = 123_u32;
+    let mut bytes: Vec<_> = (0..16 * 1024)
+        .map(|_| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed as u8
+        })
+        .collect();
+    bytes.extend_from_slice(b"first-hit tail-hit");
+    let blob = fixture.store.blob(1, &bytes);
+    let content = Content::new(&blob).unwrap();
+    let selected = view([("target", file(blob))]);
+
+    assert_eq!(
+        fixture
+            .search(&selected, b"first-hit", &["target"])
+            .unwrap(),
+        ["target"]
+    );
+    assert!(fixture.cache.slices.builder(content).is_none());
+    assert_eq!(
+        fixture.search(&selected, b"tail-hit", &["target"]).unwrap(),
+        ["target"]
+    );
+    assert_eq!(fixture.store.reads(), 2);
 }

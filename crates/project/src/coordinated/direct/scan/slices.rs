@@ -1,7 +1,7 @@
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use super::Content;
@@ -10,6 +10,7 @@ const GRAM_BYTES: usize = 3;
 const ROWS: usize = 3_072;
 const SIGNATURE_WORDS: usize = ROWS / u64::BITS as usize;
 const MAX_SLOTS: usize = 16_384;
+const MAX_SATURATED: usize = 256;
 const SLOT_WORDS: usize = MAX_SLOTS / u64::BITS as usize;
 const SPARSE_SLOTS: usize = 64;
 const MAX_PROBES: usize = 16;
@@ -23,6 +24,8 @@ pub(super) struct Index {
 
 struct State {
     by_content: HashMap<Content, usize>,
+    saturated: HashSet<Content>,
+    saturation_order: VecDeque<Content>,
     slots: Vec<Slot>,
     rows: Box<[Row]>,
     capacity: usize,
@@ -56,6 +59,8 @@ impl Index {
             identity: Arc::new(()),
             state: Mutex::new(State {
                 by_content: HashMap::new(),
+                saturated: HashSet::new(),
+                saturation_order: VecDeque::new(),
                 slots: Vec::new(),
                 rows: Box::default(),
                 capacity,
@@ -127,20 +132,27 @@ impl Index {
             return None;
         }
         let state = self.state.lock().expect("search slices lock");
-        (!state.by_content.contains_key(&content)).then(Builder::default)
+        (!state.by_content.contains_key(&content) && !state.saturated.contains(&content))
+            .then(Builder::default)
     }
 
     pub(super) fn insert(&self, content: Content, signature: Signature) {
-        let Some(words) = signature.words else {
-            return;
-        };
-        if signature.grams == 0
-            || signature.grams != content.size().saturating_sub(GRAM_BYTES as u64 - 1)
-        {
+        if signature.bytes < GRAM_BYTES as u64 || signature.bytes != content.size() {
             return;
         }
         let mut state = self.state.lock().expect("search slices lock");
-        state.insert(content, words);
+        if let Some(words) = signature.words {
+            state.insert(content, words);
+        } else if state.saturated.insert(content) {
+            if state.saturation_order.len() == MAX_SATURATED {
+                let oldest = state
+                    .saturation_order
+                    .pop_front()
+                    .expect("search saturation log full");
+                state.saturated.remove(&oldest);
+            }
+            state.saturation_order.push_back(content);
+        }
     }
 }
 
@@ -258,7 +270,7 @@ impl Row {
 
 pub(super) struct Signature {
     words: Option<Box<[u64; SIGNATURE_WORDS]>>,
-    grams: u64,
+    bytes: u64,
 }
 
 fn occupied_rows(words: &[u64; SIGNATURE_WORDS], mut visit: impl FnMut(usize)) {
@@ -275,7 +287,7 @@ pub(super) struct Builder {
     words: Option<[u64; SIGNATURE_WORDS]>,
     gram: u32,
     needed: usize,
-    grams: u64,
+    bytes: u64,
 }
 
 impl Default for Builder {
@@ -284,13 +296,14 @@ impl Default for Builder {
             words: Some([0; SIGNATURE_WORDS]),
             gram: 0,
             needed: GRAM_BYTES - 1,
-            grams: 0,
+            bytes: 0,
         }
     }
 }
 
 impl Builder {
     pub(super) fn extend(&mut self, bytes: &[u8]) {
+        self.bytes = self.bytes.saturating_add(bytes.len() as u64);
         let Some(words) = &mut self.words else {
             return;
         };
@@ -306,8 +319,7 @@ impl Builder {
                 let row = row(gram);
                 words[word(row)] |= bit(row);
             }
-            self.grams = self.grams.saturating_add(block.len() as u64);
-            if self.grams > MAX_OCCUPIED_ROWS as u64
+            if self.bytes > (MAX_OCCUPIED_ROWS + GRAM_BYTES - 1) as u64
                 && words
                     .iter()
                     .map(|word| word.count_ones() as usize)
@@ -324,7 +336,7 @@ impl Builder {
     pub(super) fn finish(self) -> Signature {
         Signature {
             words: self.words.map(Box::new),
-            grams: self.grams,
+            bytes: self.bytes,
         }
     }
 }

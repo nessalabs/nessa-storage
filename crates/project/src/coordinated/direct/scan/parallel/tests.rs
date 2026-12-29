@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
-use std::sync::mpsc::{channel, sync_channel};
+use std::sync::mpsc::{TryRecvError, channel, sync_channel};
 use std::sync::{Arc, Condvar, Mutex};
 
 use crate::{
@@ -17,12 +17,21 @@ enum Event {
     Started(u64),
     Finished(u64),
     Canceled,
+    Merged([u64; 2]),
+}
+
+#[derive(Clone, Copy)]
+enum MergeReply {
+    Complete,
+    WrongCount,
+    WrongSize,
 }
 
 struct GatedStore {
     snapshot: Snapshot,
     events: Sender<Event>,
     dependent: Option<(u64, u64)>,
+    merge: Option<MergeReply>,
     released: Mutex<BTreeMap<u64, bool>>,
     gate: Condvar,
 }
@@ -43,6 +52,32 @@ impl Store for GatedStore {
     fn independent_reads(&self, left: Span, right: Span) -> bool {
         self.dependent != Some((left.offset, right.offset))
             && self.dependent != Some((right.offset, left.offset))
+    }
+
+    fn can_merge_search(&self, spans: &[Span]) -> bool {
+        let [left, right] = spans else {
+            return false;
+        };
+        self.merge.is_some() && matches!((left.offset, right.offset), (20, 27) | (27, 20))
+    }
+
+    fn read_search_batch(&self, spans: &[Span]) -> io::Result<Bodies> {
+        assert!(self.can_merge_search(spans));
+        self.events
+            .send(Event::Merged([spans[0].offset, spans[1].offset]))
+            .unwrap();
+        let mut bytes: Bodies = spans
+            .iter()
+            .map(|span| Arc::from(body(span.offset)))
+            .collect();
+        match self.merge.expect("merge enabled") {
+            MergeReply::Complete => {}
+            MergeReply::WrongCount => {
+                bytes.pop();
+            }
+            MergeReply::WrongSize => bytes[1] = Arc::from(&b""[..]),
+        }
+        Ok(bytes)
     }
 
     fn read(&self, span: Span) -> io::Result<Arc<[u8]>> {
@@ -92,6 +127,40 @@ impl Fixture {
     }
 
     fn with_dependent_reads(entries: &[(&str, u64)], dependent: Option<(u64, u64)>) -> Self {
+        Self::with_reads(entries, dependent, None)
+    }
+
+    fn with_sparse_merge(entries: &[(&str, u64)], after: &[&str], reply: MergeReply) -> Self {
+        let decided: Vec<_> = after
+            .iter()
+            .flat_map(|path| (0..8).map(move |number| format!("{path}-{number}")))
+            .collect();
+        let entries: Vec<_> = entries
+            .iter()
+            .copied()
+            .chain(decided.iter().map(|path| (path.as_str(), 50)))
+            .collect();
+        let fixture = Self::with_reads(&entries, Some((20, 27)), Some(reply));
+        fixture.release(50, true);
+        let workspace = &fixture.workspace;
+        search(
+            workspace,
+            &fixture.cache,
+            &workspace.view(),
+            &[decided[0].as_str()],
+            &mut Recorder::default(),
+        )
+        .unwrap();
+        assert_eq!(fixture.event(), Event::Started(50));
+        assert_eq!(fixture.event(), Event::Finished(50));
+        fixture
+    }
+
+    fn with_reads(
+        entries: &[(&str, u64)],
+        dependent: Option<(u64, u64)>,
+        merge: Option<MergeReply>,
+    ) -> Self {
         let (send, events) = channel();
         let tree: Tree = entries
             .iter()
@@ -114,6 +183,7 @@ impl Fixture {
             },
             events: send,
             dependent,
+            merge,
             released: Mutex::default(),
             gate: Condvar::new(),
         });
@@ -159,8 +229,10 @@ fn body(offset: u64) -> &'static [u8] {
     match offset {
         10 => b"hit one",
         20 => b"hit two",
+        27 => b"no word",
         30 => b"hit three",
         40 => b"hit four",
+        50 => b"absent",
         _ => panic!("unexpected offset"),
     }
 }
@@ -468,4 +540,182 @@ fn spec_verify_001_locality() {
         fixture.release(40, true);
         assert_eq!(scan.join().unwrap(), ["a", "b", "c", "d"]);
     });
+}
+
+#[test]
+fn spec_merge_001_order() {
+    let fixture = Fixture::with_sparse_merge(
+        &[("a", 40), ("b", 27), ("bb", 27), ("c", 20), ("cc", 20)],
+        &["a", "bb"],
+        MergeReply::Complete,
+    );
+    let (workspace, cache) = (&fixture.workspace, &fixture.cache);
+    let view = workspace.view();
+    thread::scope(|scope| {
+        let scan = scope.spawn(|| {
+            let mut output = Recorder::default();
+            search(workspace, cache, &view, &[], &mut output).unwrap();
+            output.matches
+        });
+        let events = [fixture.event(), fixture.event()];
+        assert!(events.contains(&Event::Started(40)));
+        assert!(events.contains(&Event::Merged([27, 20])));
+        fixture.release(40, true);
+        assert_eq!(scan.join().unwrap(), ["a", "c", "cc"]);
+        assert_eq!(fixture.event(), Event::Finished(40));
+        assert!(fixture.events.try_recv().is_err());
+    });
+}
+
+#[test]
+fn sparse_range_merges_demands_across_already_decided_paths() {
+    let aliases = ["b1", "b2", "b3", "b4", "b5", "b6", "b7", "b8"];
+    let entries: Vec<_> = [("a", 20), ("c", 27)]
+        .into_iter()
+        .chain(aliases.map(|path| (path, 10)))
+        .collect();
+    let fixture = Fixture::with_reads(&entries, Some((20, 27)), Some(MergeReply::Complete));
+    fixture.release(10, true);
+    let (workspace, cache) = (&fixture.workspace, &fixture.cache);
+    let view = workspace.view();
+    search(workspace, cache, &view, &["b1"], &mut Recorder::default()).unwrap();
+    assert_eq!(fixture.event(), Event::Started(10));
+    assert_eq!(fixture.event(), Event::Finished(10));
+
+    let mut output = Recorder::default();
+    search(workspace, cache, &view, &[], &mut output).unwrap();
+    assert_eq!(
+        output.matches,
+        ["a", "b1", "b2", "b3", "b4", "b5", "b6", "b7", "b8"]
+    );
+    assert_eq!(fixture.event(), Event::Merged([20, 27]));
+    assert!(fixture.events.try_recv().is_err());
+}
+
+#[test]
+fn dense_search_preserves_dependent_adaptive_reads() {
+    preserve_dependent_adaptive_reads(&[]);
+}
+
+#[test]
+fn named_dense_search_preserves_dependent_adaptive_reads() {
+    preserve_dependent_adaptive_reads(&["b", "a"]);
+}
+
+fn preserve_dependent_adaptive_reads(paths: &[&str]) {
+    let fixture = Fixture::with_reads(
+        &[("a", 20), ("b", 27)],
+        Some((20, 27)),
+        Some(MergeReply::Complete),
+    );
+    for offset in [20, 27] {
+        fixture.release(offset, true);
+    }
+    let (workspace, cache) = (&fixture.workspace, &fixture.cache);
+    let mut output = Recorder::default();
+    search(workspace, cache, &workspace.view(), paths, &mut output).unwrap();
+    assert_eq!(output.matches, ["a"]);
+    assert_eq!(
+        fixture.events.try_iter().collect::<Vec<_>>(),
+        [
+            Event::Started(20),
+            Event::Finished(20),
+            Event::Started(27),
+            Event::Finished(27),
+        ]
+    );
+}
+
+#[test]
+fn independent_adaptive_reads_remain_parallel() {
+    let fixture = Fixture::with_reads(&[("a", 20), ("b", 27)], None, Some(MergeReply::Complete));
+    let (workspace, cache) = (&fixture.workspace, &fixture.cache);
+    let view = workspace.view();
+    thread::scope(|scope| {
+        let scan = scope.spawn(|| {
+            let mut output = Recorder::default();
+            search(workspace, cache, &view, &["b", "a"], &mut output).unwrap();
+            output.matches
+        });
+        fixture.expect_started(&[20, 27]);
+        fixture.release(20, true);
+        fixture.release(27, true);
+        assert_eq!(scan.join().unwrap(), ["a"]);
+    });
+}
+
+#[test]
+fn wrong_batch_count_keeps_earlier_independent_match() {
+    let fixture = Fixture::with_sparse_merge(
+        &[("a", 40), ("b", 20), ("c", 27)],
+        &["a", "b"],
+        MergeReply::WrongCount,
+    );
+    fixture.release(40, true);
+    let (workspace, cache) = (&fixture.workspace, &fixture.cache);
+    let mut output = Recorder::default();
+    assert_eq!(
+        search(workspace, cache, &workspace.view(), &[], &mut output,),
+        Err(Fault::Io)
+    );
+    assert_eq!(output.matches, ["a"]);
+    assert!(
+        fixture
+            .events
+            .try_iter()
+            .any(|event| event == Event::Merged([20, 27]))
+    );
+}
+
+#[test]
+fn wrong_batch_size_keeps_earlier_merged_match() {
+    let fixture =
+        Fixture::with_sparse_merge(&[("a", 20), ("b", 27)], &["a"], MergeReply::WrongSize);
+    let (workspace, cache) = (&fixture.workspace, &fixture.cache);
+    let mut output = Recorder::default();
+    assert_eq!(
+        search(workspace, cache, &workspace.view(), &[], &mut output,),
+        Err(Fault::Io)
+    );
+    assert_eq!(output.matches, ["a"]);
+    assert_eq!(fixture.event(), Event::Merged([20, 27]));
+    assert!(fixture.events.try_recv().is_err());
+}
+
+#[test]
+fn cancellation_after_merged_read_does_not_save_decisions() {
+    struct CancelAfterRead<'a>(&'a Receiver<Event>);
+
+    impl Output for CancelAfterRead<'_> {
+        fn check(&mut self) -> Result<(), Fault> {
+            match self.0.try_recv() {
+                Err(TryRecvError::Empty) => Ok(()),
+                Ok(Event::Merged([20, 27])) => Err(Fault::Disconnected),
+                event => panic!("unexpected event {event:?}"),
+            }
+        }
+
+        fn emit(&mut self, item: Item<'_>) -> Result<(), Fault> {
+            panic!("unexpected item {item:?}")
+        }
+    }
+
+    let fixture = Fixture::with_sparse_merge(&[("a", 20), ("b", 27)], &["a"], MergeReply::Complete);
+    let (workspace, cache) = (&fixture.workspace, &fixture.cache);
+    let view = workspace.view();
+    let paths = &[];
+    assert_eq!(
+        search(
+            workspace,
+            cache,
+            &view,
+            paths,
+            &mut CancelAfterRead(&fixture.events),
+        ),
+        Err(Fault::Disconnected)
+    );
+    let mut output = Recorder::default();
+    search(workspace, cache, &view, paths, &mut output).unwrap();
+    assert_eq!(output.matches, ["a"]);
+    assert_eq!(fixture.event(), Event::Merged([20, 27]));
 }

@@ -16,6 +16,10 @@ use super::{
 };
 
 const PARALLEL_GETS: usize = 4;
+const SEARCH_DEMANDS: usize = 128;
+const SEARCH_RANGE_BYTES: u64 = 1024 * 1024;
+const SEARCH_GAP_BYTES: u64 = 4 * 1024;
+const SEARCH_OVERFETCH_DIVISOR: u64 = 4;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FetchKey {
@@ -129,6 +133,74 @@ fn span_end(span: Span) -> io::Result<u64> {
         .ok_or_else(|| invalid_data("invalid S3 project span"))
 }
 
+fn span_demands(spans: &[Span]) -> io::Result<Vec<Demand>> {
+    spans
+        .iter()
+        .enumerate()
+        .map(|(index, &span)| {
+            Ok(Demand {
+                index,
+                span,
+                end: span_end(span)?,
+            })
+        })
+        .collect()
+}
+
+fn search_cover<'a>(mut demands: impl Iterator<Item = &'a Demand>) -> Option<Range<u64>> {
+    let first = demands.next()?;
+    let mut range = first.span.offset..first.end;
+    if range.is_empty() || range.end - range.start > SEARCH_RANGE_BYTES {
+        return None;
+    }
+    let mut distinct = false;
+    let mut gaps = 0;
+    for demand in demands {
+        if demand.span.revision != first.span.revision || demand.span.size == 0 {
+            return None;
+        }
+        let gap = demand.span.offset.saturating_sub(range.end);
+        if gap > SEARCH_GAP_BYTES {
+            return None;
+        }
+        distinct |= demand.span.offset != first.span.offset || demand.end != first.end;
+        gaps += gap;
+        range.end = range.end.max(demand.end);
+        if range.end - range.start > SEARCH_RANGE_BYTES {
+            return None;
+        }
+    }
+    let demanded = range.end - range.start - gaps;
+    (distinct && gaps <= demanded / SEARCH_OVERFETCH_DIVISOR).then_some(range)
+}
+
+pub(super) fn can_merge_search(spans: &[Span]) -> bool {
+    if !(2..=SEARCH_DEMANDS).contains(&spans.len()) {
+        return false;
+    }
+    let Ok(mut demands) = span_demands(spans) else {
+        return false;
+    };
+    demands.sort_unstable_by_key(|demand| (demand.span.revision, demand.span.offset));
+    search_cover(demands.iter()).is_some()
+}
+
+fn append_exact_range(ranges: &mut Vec<FetchRange>, origin: &Arc<Origin>, demand: Demand) {
+    if let Some(last) = ranges
+        .last_mut()
+        .filter(|last| last.covers_adjacent(&demand))
+    {
+        last.append(demand);
+    } else {
+        ranges.push(FetchRange {
+            revision: demand.span.revision,
+            origin: origin.clone(),
+            bytes: demand.span.offset..demand.end,
+            demands: vec![demand],
+        });
+    }
+}
+
 impl S3Project {
     pub(super) fn cached_origin(&self, revision: u64) -> Option<Arc<Origin>> {
         let mut cache = self.cache.lock().expect("project cache");
@@ -239,22 +311,24 @@ impl S3Project {
         match spans {
             [] => Ok(Vec::new()),
             [span] => self.read_span(*span, mode).map(|bytes| vec![bytes]),
-            _ => self.read_demanded(spans, mode),
+            _ => self.read_demanded(spans, mode, false),
         }
     }
 
-    fn read_demanded(&self, spans: &[Span], mode: ReadMode) -> io::Result<Vec<Arc<[u8]>>> {
-        let demands = spans
-            .iter()
-            .enumerate()
-            .map(|(index, &span)| {
-                Ok(Demand {
-                    index,
-                    span,
-                    end: span_end(span)?,
-                })
-            })
-            .collect::<io::Result<Vec<_>>>()?;
+    pub(super) fn read_search_spans(&self, spans: &[Span]) -> io::Result<Vec<Arc<[u8]>>> {
+        if !(2..=SEARCH_DEMANDS).contains(&spans.len()) {
+            return self.read_spans(spans, ReadMode::Exact);
+        }
+        self.read_demanded(spans, ReadMode::Exact, true)
+    }
+
+    fn read_demanded(
+        &self,
+        spans: &[Span],
+        mode: ReadMode,
+        search: bool,
+    ) -> io::Result<Vec<Arc<[u8]>>> {
+        let demands = span_demands(spans)?;
         let mut read_ahead = false;
         let hits = {
             let mut cache = self.cache.lock().expect("project cache");
@@ -276,7 +350,10 @@ impl S3Project {
             }
         }
 
-        let ranges = self.demanded_ranges(missing, &mut files)?;
+        let mut ranges = self.demanded_ranges(missing, &mut files)?;
+        if search {
+            self.merge_search_ranges(&mut ranges, &mut files)?;
+        }
         let read_ahead = read_ahead
             && ranges.len() == 1
             && spans.windows(2).all(|pair| {
@@ -370,22 +447,51 @@ impl S3Project {
                     files[demand.index] = Some(bytes);
                     continue;
                 }
-                if let Some(last) = ranges
-                    .last_mut()
-                    .filter(|last| last.covers_adjacent(&demand))
-                {
-                    last.append(demand);
-                } else {
-                    ranges.push(FetchRange {
-                        revision,
-                        origin: origin.clone(),
-                        bytes: demand.span.offset..demand.end,
-                        demands: vec![demand],
-                    });
-                }
+                append_exact_range(&mut ranges, &origin, demand);
             }
         }
         Ok(ranges)
+    }
+
+    fn merge_search_ranges(
+        &self,
+        ranges: &mut Vec<FetchRange>,
+        files: &mut [Option<Arc<[u8]>>],
+    ) -> io::Result<()> {
+        let Some(cover) = search_cover(ranges.iter().flat_map(|range| &range.demands)) else {
+            return Ok(());
+        };
+        let first = &ranges[0];
+        let revision = first.revision;
+        let origin = first.origin.clone();
+        let permit = self.payload_gets.one(FetchKey::range(revision, &cover));
+        let mut missing = Vec::new();
+        for demand in ranges.drain(..).flat_map(|range| range.demands) {
+            let hit = self.cache.lock().expect("project cache").get(demand.span);
+            match self.cached_span(demand.span, hit)? {
+                Some(bytes) => files[demand.index] = Some(bytes),
+                None => missing.push(demand),
+            }
+        }
+
+        if search_cover(missing.iter()).as_ref() != Some(&cover) {
+            drop(permit);
+            for demand in missing {
+                append_exact_range(ranges, &origin, demand);
+            }
+            return Ok(());
+        }
+        let range = FetchRange {
+            revision,
+            origin,
+            bytes: cover,
+            demands: missing,
+        };
+        let (range, bytes) = self.fetch_uncached_range(range, false)?;
+        for (demand, bytes) in range.demands.iter().zip(bytes) {
+            files[demand.index] = Some(bytes);
+        }
+        Ok(())
     }
 
     fn fetch_range(
@@ -405,6 +511,14 @@ impl S3Project {
             return Ok((range, files));
         }
 
+        self.fetch_uncached_range(range, read_ahead)
+    }
+
+    fn fetch_uncached_range(
+        &self,
+        range: FetchRange,
+        read_ahead: bool,
+    ) -> io::Result<(FetchRange, Vec<Arc<[u8]>>)> {
         let fetched = range.payload_range(read_ahead);
         let bytes = self.read_payload(range.revision, &range.origin, fetched.clone())?;
         let prefetched = fetched.end > range.bytes.end;

@@ -209,11 +209,120 @@ fn spec_coord_007_flags() {
     assert_eq!(fs.flush(), Ok(()));
     assert_eq!(fs.sync(FILE, ID), Ok(()));
     assert_eq!(fs.close(FILE, ID), Ok(()));
-    assert!(
+    assert_eq!(
         config()
+            .mount_options
+            .contains(&MountOption::DefaultPermissions),
+        cfg!(target_os = "macos")
+    );
+    assert!(script.0.lock().unwrap().is_empty());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn spec_kernel_001_owner() {
+    let config = config();
+    assert_eq!(config.acl, SessionACL::Owner);
+    assert!(
+        !config
             .mount_options
             .contains(&MountOption::DefaultPermissions)
     );
+    assert!(config.mount_options.contains(&MountOption::NoDev));
+    assert!(config.mount_options.contains(&MountOption::NoSuid));
+
+    let query = Request::Attr {
+        ino: FILE.0,
+        handle: None,
+    };
+    let (fs, script) = mount([
+        (query.clone(), Ok(Response::Attr(attr(FILE.0, Kind::File)))),
+        (query.clone(), Ok(Response::Attr(attr(FILE.0, Kind::File)))),
+        (query, Err(Fault::Missing)),
+    ]);
+    assert_eq!(
+        fs.check_access(FILE, AccessFlags::R_OK | AccessFlags::W_OK),
+        Ok(())
+    );
+    assert_eq!(fs.check_access(FILE, AccessFlags::F_OK), Ok(()));
+    assert_eq!(fs.check_access(FILE, AccessFlags::F_OK), Err(Errno::ENOENT));
+    assert!(script.0.lock().unwrap().is_empty());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn spec_kernel_001_execute() {
+    let query = Request::Attr {
+        ino: FILE.0,
+        handle: None,
+    };
+    let file = attr(FILE.0, Kind::File);
+    let executable = Attr {
+        executable: true,
+        generation: 1,
+        ..file
+    };
+    let revoked = Attr {
+        generation: 2,
+        ..file
+    };
+    let root = Request::Attr {
+        ino: ROOT,
+        handle: None,
+    };
+    let (fs, script) = mount([
+        (query.clone(), Ok(Response::Attr(file))),
+        (query.clone(), Ok(Response::Attr(executable))),
+        (query, Ok(Response::Attr(revoked))),
+        (root, Ok(Response::Attr(attr(ROOT, Kind::Directory)))),
+    ]);
+    assert_eq!(fs.check_access(FILE, AccessFlags::X_OK), Err(Errno::EACCES));
+    assert_eq!(
+        fs.check_access(FILE, AccessFlags::R_OK | AccessFlags::X_OK),
+        Ok(())
+    );
+    assert_eq!(fs.check_access(FILE, AccessFlags::X_OK), Err(Errno::EACCES));
+    assert_eq!(fs.check_access(INodeNo::ROOT, AccessFlags::X_OK), Ok(()));
+    assert!(script.0.lock().unwrap().is_empty());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn spec_kernel_001_fenced() {
+    let query = Request::Attr {
+        ino: FILE.0,
+        handle: None,
+    };
+    let (fs, script) = mount([(query, Err(Fault::Disconnected))]);
+    assert_eq!(fs.check_access(FILE, AccessFlags::F_OK), Err(Errno::EIO));
+    assert_eq!(fs.check_access(FILE, AccessFlags::X_OK), Err(Errno::EIO));
+    assert_eq!(fs.flush(), Err(Errno::EIO));
+    assert!(script.0.lock().unwrap().is_empty());
+}
+
+#[test]
+fn spec_kernel_001_metadata() {
+    assert_eq!(filesystem::TTL, Duration::ZERO);
+    let query = Request::Attr {
+        ino: FILE.0,
+        handle: None,
+    };
+    let initial = attr(FILE.0, Kind::File);
+    let updated = Attr {
+        size: 8,
+        executable: true,
+        generation: 1,
+        ..initial
+    };
+    let (fs, script) = mount([
+        (query.clone(), Ok(Response::Attr(initial))),
+        (query, Ok(Response::Attr(updated))),
+    ]);
+    let before = fs.getattr(FILE, None).unwrap();
+    let after = fs.getattr(FILE, None).unwrap();
+    assert_eq!((before.size, before.perm), (0, 0o644));
+    assert_eq!((after.size, after.perm), (8, 0o755));
+    assert!(after.mtime > before.mtime);
     assert!(script.0.lock().unwrap().is_empty());
 }
 

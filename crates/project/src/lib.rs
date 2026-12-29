@@ -72,6 +72,16 @@ pub trait Store: Send + Sync {
     fn read_verified_batch(&self, spans: &[Span], _mode: ReadMode) -> io::Result<Vec<Arc<[u8]>>> {
         spans.iter().map(|span| self.read_verified(*span)).collect()
     }
+
+    /// Indicates whether the search demands can share a fetch based on span geometry alone.
+    fn can_merge_search(&self, _spans: &[Span]) -> bool {
+        false
+    }
+
+    /// Returns verified search leaves in input order, allowing bounded interior overfetch.
+    fn read_search_batch(&self, spans: &[Span]) -> io::Result<Vec<Arc<[u8]>>> {
+        self.read_verified_batch(spans, ReadMode::Exact)
+    }
 }
 
 pub enum Publish {

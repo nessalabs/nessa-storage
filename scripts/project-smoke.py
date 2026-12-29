@@ -13,6 +13,7 @@ CONFLICT = f"{COVER}.conflict-bob"
 ALICE_CARD = "scene/cards/alice.bin"
 BOB_CARD = "scene/cards/bob.bin"
 EMPTY = "scene/empty"
+SNAPSHOT_CREATED = "scene/cards/new-revision.bin"
 SEED = b"original\x00\xff"
 ALICE_EDIT = b"alice!\x00\x01\x02\x03"
 BOB_EDIT = b"bob!!!\xff\xfe\xfd\xfc"
@@ -223,12 +224,17 @@ def exercise(work, binary, uri):
 def exercise_snapshot(work, binary, uri):
     pinned = work / "snapshot" / COVER
     assert pinned.read_bytes() == ALICE_EDIT
+    missing = work / "snapshot" / SNAPSHOT_CREATED
+    for _ in range(3):
+        assert not missing.exists(), missing
 
     with (work / "alice" / COVER).open("wb", buffering=0) as writer:
         assert writer.write(REPLACEMENT) == len(REPLACEMENT)
         os.fsync(writer.fileno())
     assert run_cli(binary, "cat", uri, COVER) == REPLACEMENT
+    write_and_sync(work / "alice" / SNAPSHOT_CREATED, SEED)
     assert pinned.read_bytes() == ALICE_EDIT
+    assert not missing.exists(), missing
 
     try:
         pinned.open("r+b").close()
@@ -236,6 +242,11 @@ def exercise_snapshot(work, binary, uri):
         assert error.errno == errno.EROFS, error
     else:
         raise AssertionError(f"Snapshot allowed a writable open: {pinned}")
+
+
+def check_new_snapshot(work):
+    assert (work / "snapshot" / SNAPSHOT_CREATED).read_bytes() == SEED
+    (work / "alice" / SNAPSHOT_CREATED).unlink()
 
 
 def write_and_sync(path, data):
@@ -276,6 +287,8 @@ if __name__ == "__main__":
             check_final_tree(work / author)
     elif phase == "snapshot":
         exercise_snapshot(work, *args)
+    elif phase == "snapshot-new-revision":
+        check_new_snapshot(work)
     elif phase == "fork":
         exercise_fork(work, *args)
     elif phase == "fork-remount":

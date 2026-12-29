@@ -377,6 +377,55 @@ def metadata_edits(alice, bob):
     return final
 
 
+def live_permissions(alice, bob):
+    directory = bob / "live-permissions"
+    view = alice / directory.name
+    source, target = directory / "probe", directory / "renamed"
+    visible, renamed = view / source.name, view / target.name
+    script = b"#!/bin/sh\nprintf 'live permissions\\n'\n"
+    directory.mkdir()
+    try:
+        with descriptor(".", os.O_RDONLY | os.O_DIRECTORY) as current:
+            try:
+                os.chdir(view)
+                assert os.getcwd() == str(view)
+            finally:
+                os.fchdir(current)
+
+        for _ in range(3):
+            for path in (visible, renamed):
+                assert not os.access(path, os.F_OK), path
+                expect_error({errno.ENOENT}, path.stat)
+
+        source.write_bytes(script)
+        assert os.access(visible, os.R_OK | os.W_OK), visible
+        assert not os.access(visible, os.X_OK), visible
+        expect_error({errno.EACCES}, subprocess.run, [visible])
+
+        source.chmod(0o700)
+        assert os.access(visible, os.R_OK | os.W_OK | os.X_OK), visible
+        check_attributes(visible, len(script), True)
+        assert subprocess.check_output([visible], timeout=5) == b"live permissions\n"
+
+        source.chmod(0o600)
+        assert not os.access(visible, os.X_OK), visible
+        check_attributes(visible, len(script), False)
+        expect_error({errno.EACCES}, subprocess.run, [visible])
+
+        source.rename(target)
+        assert not os.access(visible, os.F_OK), visible
+        expect_error({errno.ENOENT}, visible.stat)
+        assert os.access(renamed, os.R_OK | os.W_OK), renamed
+        assert renamed.read_bytes() == script
+        target.unlink()
+        assert not os.access(renamed, os.F_OK), renamed
+    finally:
+        source.unlink(missing_ok=True)
+        target.unlink(missing_ok=True)
+        directory.rmdir()
+    print("Live mounts checked owner access, chdir, exec and names after peer changes.", flush=True)
+
+
 def stream_bytes(blocks):
     return b"".join(struct.pack(">I", block) * (READ_SIZE // 4) for block in range(blocks))
 
@@ -664,6 +713,8 @@ def exercise(alice, bob, label=None, project=None):
     rename_and_unlink(alice, bob)
     advisory_locks(alice, bob)
     names = metadata_edits(alice, bob)
+    if project:
+        live_permissions(alice, bob)
     sequential_changes(alice, bob)
     if label:
         discovery_timings(alice, bob, label, names)
@@ -861,8 +912,10 @@ if __name__ == "__main__":
             case "published":
                 verify_publication(*args[2:])
             case "fenced":
-                expect_error({errno.EIO, errno.ENOTCONN}, (alice / "offsets.bin").read_bytes)
-                expect_error({errno.EIO, errno.ENOTCONN}, (bob / "offsets.bin").read_bytes)
+                for root in (alice, bob):
+                    path = root / "offsets.bin"
+                    assert not os.access(path, os.R_OK), path
+                    expect_error({errno.EIO, errno.ENOTCONN}, path.read_bytes)
             case "verify":
                 verify_restart(alice, bob, *args[2:])
             case "delegated-reads":

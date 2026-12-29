@@ -44,6 +44,7 @@ struct Summaries {
 pub(super) enum SummaryCheck {
     Decided(bool),
     Read,
+    Reuse,
     Build,
 }
 
@@ -167,7 +168,7 @@ impl Summaries {
             return retained
                 .summary
                 .decision(probes)
-                .map_or(SummaryCheck::Read, SummaryCheck::Decided);
+                .map_or(SummaryCheck::Reuse, SummaryCheck::Decided);
         }
 
         let bytes = Builder::bytes_for(content.size);

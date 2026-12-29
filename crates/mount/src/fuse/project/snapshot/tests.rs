@@ -1,8 +1,9 @@
 use std::collections::BTreeMap;
 use std::num::NonZeroU64;
 use std::ops::Bound::{Included, Unbounded};
+use std::os::unix::ffi::OsStrExt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::time::UNIX_EPOCH;
 
 use nessa_storage_project::{
@@ -76,9 +77,12 @@ impl Store for Memory {
     }
 }
 
+#[derive(Default)]
 struct Index {
     entries: Tree,
     unavailable: AtomicBool,
+    lookup_error: AtomicI32,
+    lookups: AtomicUsize,
 }
 
 impl ProjectIndex for Index {
@@ -99,6 +103,11 @@ impl ProjectIndex for Index {
     }
 
     fn get(&self, path: &str) -> io::Result<Option<Entry>> {
+        self.lookups.fetch_add(1, Ordering::Relaxed);
+        let error = self.lookup_error.load(Ordering::Relaxed);
+        if error != 0 {
+            return Err(os(error));
+        }
         Ok(self.entries.get(path).cloned())
     }
 
@@ -158,7 +167,129 @@ fn flat(store: Arc<Memory>, tree: Tree) -> SnapshotMount {
 }
 
 fn lookup(mount: &SnapshotMount, name: &str) -> FileAttr {
-    mount.lookup(ROOT, OsStr::new(name)).unwrap()
+    mount.lookup(ROOT, OsStr::new(name)).unwrap().unwrap()
+}
+
+#[test]
+fn spec_dentry_001_missing() {
+    let revision = flat(
+        Arc::new(Memory::default()),
+        [
+            ("dir".into(), Entry::Directory),
+            ("other".into(), Entry::Directory),
+        ]
+        .into(),
+    );
+    let parent = lookup(&revision, "dir").ino;
+    for _ in 0..2 {
+        assert!(
+            revision
+                .lookup(parent, OsStr::new("absent"))
+                .unwrap()
+                .is_none()
+        );
+    }
+    assert_eq!(lookup(&revision, "other").ino.0, parent.0 + 1);
+    let mut state = revision.state.lock().unwrap();
+    state.forget(parent, 1);
+    assert!(state.binding(parent).is_err());
+}
+
+#[test]
+fn spec_dentry_001_errors() {
+    let store = Arc::new(Memory::default());
+    let span = store.store(1, 0, b"bytes");
+    let index = Arc::new(Index {
+        entries: [
+            ("dir".into(), Entry::Directory),
+            ("file".into(), file(span)),
+        ]
+        .into(),
+        ..Index::default()
+    });
+    let revision = mount(store, ProjectRoot::Paged(index.clone()));
+    let file = lookup(&revision, "file").ino;
+    let failure = revision.lookup(file, OsStr::new("absent")).unwrap_err();
+    assert_eq!(failure.raw_os_error(), Some(libc::ENOTDIR));
+    let forgotten = lookup(&revision, "dir").ino;
+    let (missing, stale) = {
+        let mut state = revision.state.lock().unwrap();
+        state.forget(forgotten, 1);
+        (
+            state.reference("missing-parent", FileType::Directory),
+            state.reference("file", FileType::Directory),
+        )
+    };
+    for (parent, expected) in [
+        (forgotten, libc::ENOENT),
+        (missing, libc::ENOENT),
+        (stale, libc::ESTALE),
+    ] {
+        let failure = revision.lookup(parent, OsStr::new("absent")).unwrap_err();
+        assert_eq!(failure.raw_os_error(), Some(expected));
+    }
+    for name in [OsStr::new("a/b"), OsStr::from_bytes(b"\xff")] {
+        let failure = revision.lookup(ROOT, name).unwrap_err();
+        assert_eq!(failure.raw_os_error(), Some(libc::EINVAL));
+    }
+    let dir = lookup(&revision, "dir").ino;
+    for error in [libc::ENOENT, libc::ETIMEDOUT] {
+        index.lookup_error.store(error, Ordering::Relaxed);
+        for parent in [ROOT, dir] {
+            let failure = revision.lookup(parent, OsStr::new("absent")).unwrap_err();
+            assert_eq!(failure.raw_os_error(), Some(error));
+        }
+    }
+    index.lookup_error.store(0, Ordering::Relaxed);
+    assert!(
+        revision
+            .lookup(dir, OsStr::new("absent"))
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn spec_dentry_001_revision() {
+    let store = Arc::new(Memory::default());
+    let first = flat(store.clone(), Tree::new());
+    let name = OsStr::new("added");
+    assert!(first.lookup(ROOT, name).unwrap().is_none());
+
+    let second = mount(
+        store,
+        ProjectRoot::Flat(root(2, [("added".into(), Entry::Directory)].into())),
+    );
+    assert!(first.lookup(ROOT, name).unwrap().is_none());
+    assert_eq!(lookup(&second, "added").kind, FileType::Directory);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires /dev/fuse and permission to mount"]
+fn linux_kernel_caches_only_confirmed_snapshot_misses() {
+    let index = Arc::new(Index::default());
+    let revision = mount(
+        Arc::new(Memory::default()),
+        ProjectRoot::Paged(index.clone()),
+    );
+    let mountpoint = tempfile::tempdir().unwrap();
+    let mount = fuser::spawn_mount(revision, mountpoint.path(), &config()).unwrap();
+    let missing = mountpoint.path().join("absent");
+    let unreadable = mountpoint.path().join("unreadable");
+    for _ in 0..2 {
+        let failure = std::fs::metadata(&missing).unwrap_err();
+        assert_eq!(failure.raw_os_error(), Some(libc::ENOENT));
+    }
+    assert_eq!(index.lookups.load(Ordering::Relaxed), 1);
+
+    index.lookup_error.store(libc::ENOENT, Ordering::Relaxed);
+    for _ in 0..2 {
+        let failure = std::fs::metadata(&unreadable).unwrap_err();
+        assert_eq!(failure.raw_os_error(), Some(libc::ENOENT));
+    }
+    assert_eq!(index.lookups.load(Ordering::Relaxed), 3);
+    mount.umount_and_join().unwrap();
 }
 
 #[test]
@@ -180,13 +311,7 @@ fn spec_pinned_002_stable() {
         (same.ino, same.size, same.mtime),
         (attr.ino, attr.size, attr.mtime)
     );
-    assert_eq!(
-        mount
-            .lookup(ROOT, OsStr::new("new"))
-            .unwrap_err()
-            .raw_os_error(),
-        Some(libc::ENOENT)
-    );
+    assert!(mount.lookup(ROOT, OsStr::new("new")).unwrap().is_none());
     let second = mount.open(same.ino, READ).unwrap();
     for handle in [first, second] {
         assert_eq!(mount.read(same.ino, handle, 0, 16).unwrap(), b"original");
@@ -322,7 +447,7 @@ fn spec_pinned_002_directory() {
         entries: (0..300)
             .map(|id| (format!("entry{id:03}"), Entry::Directory))
             .collect(),
-        unavailable: AtomicBool::default(),
+        ..Index::default()
     });
     let mount = mount(store, ProjectRoot::Paged(index));
     let first = mount.opendir(ROOT, READ).unwrap();
@@ -373,6 +498,7 @@ fn spec_pinned_002_errors() {
     let index = Arc::new(Index {
         entries: [("file".into(), file(span))].into(),
         unavailable: AtomicBool::new(true),
+        ..Index::default()
     });
     let mount = mount(store.clone(), ProjectRoot::Paged(index.clone()));
     let dir = mount.opendir(ROOT, READ).unwrap();

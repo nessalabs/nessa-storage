@@ -105,14 +105,15 @@ impl SnapshotMount {
         finish(&mut state, path, result)
     }
 
-    fn lookup(&self, parent: INodeNo, name: &OsStr) -> io::Result<FileAttr> {
+    fn lookup(&self, parent: INodeNo, name: &OsStr) -> io::Result<Option<FileAttr>> {
         self.with_inode(
             parent,
             |path, expected| lookup_entry(self.published.view(), path, expected, name),
             |state, _, (path, entry)| {
-                let entry = entry.ok_or_else(|| os(libc::ENOENT))?;
-                let ino = state.reference(&path, kind(&entry));
-                Ok(self.attr(ino, &entry))
+                Ok(entry.map(|entry| {
+                    let ino = state.reference(&path, kind(&entry));
+                    self.attr(ino, &entry)
+                }))
             },
         )
     }
@@ -293,7 +294,16 @@ impl Filesystem for SnapshotMount {
 
     fn lookup(&self, _: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
         match self.lookup(parent, name) {
-            Ok(attr) => reply.entry(&SNAPSHOT_TTL, &attr, Generation(0)),
+            Ok(Some(attr)) => reply.entry(&SNAPSHOT_TTL, &attr, Generation(0)),
+            #[cfg(target_os = "linux")]
+            Ok(None) => reply.entry_with_ttls(
+                &Duration::ZERO,
+                &SNAPSHOT_TTL,
+                &self.attr(INodeNo(0), &Entry::Directory),
+                Generation(0),
+            ),
+            #[cfg(target_os = "macos")]
+            Ok(None) => reply.error(Errno::ENOENT),
             Err(error) => reply.error(errno(error)),
         }
     }

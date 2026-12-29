@@ -711,6 +711,14 @@ impl Store for S3Project {
     fn read_verified_batch(&self, spans: &[Span], mode: ReadMode) -> io::Result<Vec<Arc<[u8]>>> {
         self.read_spans(spans, mode)
     }
+
+    fn can_merge_search(&self, spans: &[Span]) -> bool {
+        fetch::can_merge_search(spans)
+    }
+
+    fn read_search_batch(&self, spans: &[Span]) -> io::Result<Vec<Arc<[u8]>>> {
+        self.read_search_spans(spans)
+    }
 }
 
 fn missing_revision() -> io::Error {

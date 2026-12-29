@@ -144,3 +144,36 @@ fn spec_slice_001_collision() {
     assert!(!excludes(&index, collision, needle));
     assert!(excludes(&index, collision, b"unrelated gram"));
 }
+
+#[test]
+fn saturated_signatures_require_complete_reads_and_age_out() {
+    let index = Index::default();
+    let mut seed = 123_u32;
+    let noisy: Vec<_> = (0..16 * 1024)
+        .map(|_| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed as u8
+        })
+        .collect();
+    let first = content(&noisy);
+    let mut partial = index.builder(first).unwrap();
+    partial.extend(&noisy[..8 * 1024]);
+    let partial = partial.finish();
+    assert!(partial.words.is_none());
+    index.insert(first, partial);
+    assert!(index.builder(first).is_some());
+
+    index.insert(first, signature(&[&noisy]));
+    assert!(index.builder(first).is_none());
+    let mut next = noisy;
+    for id in 0..MAX_SATURATED {
+        next.extend_from_slice(&id.to_le_bytes());
+        let current = content(&next);
+        index.insert(current, signature(&[&next]));
+        assert!(index.builder(current).is_none());
+        next.truncate(next.len() - size_of::<usize>());
+    }
+    assert!(index.builder(first).is_some());
+}

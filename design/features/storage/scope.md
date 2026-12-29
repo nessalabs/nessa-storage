@@ -10,7 +10,7 @@ An operator can provision unrelated tenants with overlapping project names. Each
   Required scenarios: separation, invalid, fork, private, reuse
 - **TRACE-001**: The scoped coordinator assigns a unique ID to each decoded operation and reports redacted direct commands, mutations and failures through a bounded sink.
   Required scenarios: distinct, direct, mount, failure, redaction, volume
-- **PLAN-001**: Selective verification uses validated demanded spans without pulling speculative neighbors, preserving dense read behavior.
+- **PLAN-001**: Selective verification validates demanded spans without speculative read-ahead and preserves dense read behavior. MERGE-001 bounds interior gaps between selected demands.
   Required scenarios: sparse, dense, cached, invalid
 - **LEAVES-001**: Chunk search only excludes impossible start positions and validates every surviving range in the selected view.
   Required scenarios: interior, crossing, replacement, corruption, budget

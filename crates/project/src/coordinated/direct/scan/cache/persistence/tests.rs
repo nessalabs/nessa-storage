@@ -10,6 +10,8 @@ use crate::{
     Tree, Workspace, chunks_blob, digest, local_blob,
 };
 
+use super::super::super::summary::Probes;
+use super::super::SummaryCheck;
 use super::*;
 
 const PRESENT: &[u8] = b"present";
@@ -332,7 +334,7 @@ fn spec_restore_001_bounded() {
     let index = Index::default();
     let cache = SearchCache::restore(Some(&index));
     let size = MAX_WHOLE_BYTES as u64;
-    let entries = MAX_SEARCH_BATCH / Builder::bytes_for(size) + 2;
+    let entries = (MAX_SEARCH_BATCH - 1) / (KEY_BYTES + Summary::packed_bytes_for(size)) + 1;
     {
         let mut summaries = cache.summaries.lock().unwrap();
         summaries.max_entries = entries;
@@ -392,7 +394,7 @@ fn disconnected_output_stops_index_flush() {
     let journal = Arc::new(MemoryJournal::default());
     let workspace = Workspace::open(store, journal.clone(), "alice".into()).unwrap();
     let size = 1024 * 1024;
-    let files = MAX_SEARCH_BATCH / (KEY_BYTES + Builder::bytes_for(size as u64)) + 1;
+    let files = (MAX_SEARCH_BATCH - 1) / (KEY_BYTES + Summary::packed_bytes_for(size as u64)) + 1;
     workspace
         .edit(|tree| {
             for file in 0..files {
@@ -437,4 +439,187 @@ impl Output for DisconnectOnAppend {
         }
         Ok(())
     }
+}
+
+#[test]
+fn spec_packed_001_bounds() {
+    for size in [
+        CHUNK_BYTES - 1,
+        CHUNK_BYTES,
+        CHUNK_BYTES + 1,
+        MAX_FILE_BYTES,
+    ] {
+        let size = size as u64;
+        let expanded = Builder::bytes_for(size);
+        let packed = Summary::packed_bytes_for(size);
+        if size <= CHUNK_BYTES as u64 {
+            assert!(packed < expanded * 3 / 5);
+        } else {
+            assert_eq!(packed, expanded);
+        }
+        check_packed_bounds(size, expanded, packed);
+    }
+}
+
+fn check_packed_bounds(size: u64, expanded: usize, packed: usize) {
+    let index = Index::default();
+    let cache = SearchCache::restore(Some(&index));
+    let keys = [[1; DIGEST_BYTES], [2; DIGEST_BYTES]].map(|digest| Content {
+        digest,
+        size,
+        chunked: true,
+    });
+    for content in keys {
+        cache.summarize(content, Builder::new(size).finish());
+    }
+    cache.flush(Some(&index), || Ok(())).unwrap();
+    let batches = index.batches.lock().unwrap();
+    assert_eq!(batches.len(), 1);
+    let batch = &batches[0];
+    assert_eq!(batch.len(), 1 + keys.len() * (KEY_BYTES + packed));
+
+    let mut summaries = Summaries::new(expanded - 1, keys.len());
+    restore_batch(&mut summaries, batch).unwrap();
+    assert!(summaries.filters.is_empty());
+    assert_eq!(summaries.bytes, 0);
+    let mut summaries = Summaries::new(expanded, keys.len());
+    restore_batch(&mut summaries, batch).unwrap();
+    assert_eq!(summaries.bytes, expanded);
+    assert_eq!(summaries.filters.len(), 1);
+    assert!(summaries.filters.contains_key(&keys[1]));
+}
+
+#[test]
+fn spec_packed_001_restore() {
+    let index = Index::default();
+    let cache = SearchCache::restore(Some(&index));
+    let sizes = [
+        0,
+        1,
+        4,
+        28,
+        29,
+        52,
+        53,
+        100,
+        101,
+        172,
+        173,
+        256,
+        CHUNK_BYTES,
+        CHUNK_BYTES + 1,
+    ];
+    let mut entries = Vec::new();
+    for size in sizes {
+        let data: Vec<_> = (0..size).map(|byte| byte as u8).collect();
+        let content = Content {
+            digest: digest(&data),
+            size: size as u64,
+            chunked: false,
+        };
+        let mut builder = Builder::new(content.size);
+        for chunk in data.chunks(3) {
+            builder.extend(chunk);
+        }
+        cache.summarize(content, builder.finish());
+        entries.push((content, data));
+    }
+    cache.flush(Some(&index), || Ok(())).unwrap();
+    let mut legacy = vec![UNPACKED_VERSION];
+    let content = entries[1].0;
+    legacy.extend_from_slice(&content.digest);
+    legacy.extend_from_slice(&content.size.to_le_bytes());
+    legacy.push(0);
+    legacy.resize(1 + KEY_BYTES + Builder::bytes_for(content.size), 0);
+    let mut batches = index.batches.lock().unwrap();
+    batches.insert(0, legacy.clone());
+    batches.push(legacy);
+    drop(batches);
+
+    let restarted = SearchCache::restore(Some(&index));
+    let warm = cache.summaries.lock().unwrap();
+    let mut summaries = restarted.summaries.lock().unwrap();
+    for (content, data) in entries {
+        let restored = &summaries.filters[&content].summary;
+        assert_eq!(restored.bytes(), Builder::bytes_for(content.size));
+        if content.size > CHUNK_BYTES as u64 {
+            assert!(
+                restored
+                    .packed_words(content.size)
+                    .eq(warm.filters[&content].summary.packed_words(content.size))
+            );
+        }
+        for byte in 0..=u8::MAX {
+            assert_eq!(
+                restored.decision(&Probes::new(&[byte])),
+                Some(data.contains(&byte))
+            );
+        }
+        for width in 2..=data.len().min(17) {
+            for needle in data.windows(width) {
+                assert_eq!(restored.decision(&Probes::new(needle)), None);
+            }
+        }
+        let mut foreign = content;
+        foreign.chunked = !foreign.chunked;
+        assert!(matches!(
+            summaries.check(&foreign, &Probes::new(b"\0")),
+            SummaryCheck::Build
+        ));
+    }
+}
+
+#[test]
+fn spec_packed_001_malformed() {
+    let store = StoreView::new("path", PRESENT);
+    let journal = Arc::new(MemoryJournal::default());
+    assert_eq!(search(&start(&store, &journal), PRESENT).unwrap(), ["path"]);
+    let good = journal.index.batches.lock().unwrap()[0].clone();
+    let mut malformed_flag = good.clone();
+    malformed_flag[KEY_BYTES] = 2;
+    let mut incomplete_key = good.clone();
+    incomplete_key.push(0);
+    let short = good[..good.len() - 1].to_vec();
+    let folded = CHUNK_BYTES as u64;
+    let full = folded + 1;
+    let invalid_widths = [
+        (folded, Summary::packed_bytes_for(folded) - 1),
+        (full, Summary::packed_bytes_for(full) - 1),
+        (full, Summary::packed_bytes_for(folded)),
+    ]
+    .map(|(size, width)| {
+        let mut batch = vec![VERSION];
+        batch.extend_from_slice(&[0; DIGEST_BYTES]);
+        batch.extend_from_slice(&size.to_le_bytes());
+        batch.push(0);
+        batch.resize(1 + KEY_BYTES + width, 0);
+        batch
+    });
+    for bad in [malformed_flag, incomplete_key, short]
+        .into_iter()
+        .chain(invalid_widths)
+    {
+        *journal.index.batches.lock().unwrap() = vec![good.clone(), bad];
+        let before = store.reads.load(Ordering::Relaxed);
+        assert_eq!(search(&start(&store, &journal), b"p").unwrap(), ["path"]);
+        assert_eq!(store.reads.load(Ordering::Relaxed), before + 1);
+    }
+}
+
+#[test]
+fn spec_packed_001_collision() {
+    let data = b"abccabdcacbbcdaddbccaaabaccbbddabdbcbddcddabcabacdbadadababadbacddaaddbbcdcbbadccccabcdbdbddbbbaccbbdbabcabaadcccdbbdccbc";
+    let absent = b"cbaaa";
+    let store = StoreView::new("path", data);
+    let journal = Arc::new(MemoryJournal::default());
+    let warm = start(&store, &journal);
+    assert_eq!(search(&warm, b"abcca").unwrap(), ["path"]);
+    assert_eq!(store.reads.load(Ordering::Relaxed), 1);
+    assert!(search(&warm, absent).unwrap().is_empty());
+    assert_eq!(store.reads.load(Ordering::Relaxed), 1);
+    drop(warm);
+
+    let restarted = start(&store, &journal);
+    assert!(search(&restarted, absent).unwrap().is_empty());
+    assert_eq!(store.reads.load(Ordering::Relaxed), 2);
 }

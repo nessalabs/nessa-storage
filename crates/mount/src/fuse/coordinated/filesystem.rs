@@ -2,6 +2,8 @@ use std::ffi::OsStr;
 use std::io;
 use std::time::{Duration, SystemTime};
 
+#[cfg(target_os = "linux")]
+use fuser::AccessFlags;
 use fuser::{
     BsdFileFlags, Errno, FileHandle, Filesystem, FopenFlags, Generation, INodeNo, KernelConfig,
     LockOwner, OpenFlags, Owner, RenameFlags, ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory,
@@ -13,7 +15,7 @@ use nessa_storage_project::coordinated::Request as Call;
 
 use super::{BLOCK_SIZE, Coordinated, init_config};
 
-const TTL: Duration = Duration::ZERO;
+pub(super) const TTL: Duration = Duration::ZERO;
 const FILE_OPEN: FopenFlags = FopenFlags::FOPEN_DIRECT_IO;
 
 impl Filesystem for Coordinated {
@@ -40,6 +42,11 @@ impl Filesystem for Coordinated {
             Ok(attr) => reply.attr(&TTL, &attr),
             Err(errno) => reply.error(errno),
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn access(&self, _: &Request, ino: INodeNo, mask: AccessFlags, reply: ReplyEmpty) {
+        empty(reply, self.check_access(ino, mask));
     }
 
     fn setattr(

@@ -73,7 +73,7 @@ fn visit(summaries: &mut Summaries, probes: &Probes, index: u64) -> bool {
     match summaries.check(&content, probes) {
         SummaryCheck::Decided(false) => true,
         SummaryCheck::Decided(true) => panic!("absent literal matched"),
-        SummaryCheck::Read => false,
+        SummaryCheck::Read | SummaryCheck::Reuse => false,
         SummaryCheck::Build => {
             let mut builder = Builder::new(data.len() as u64);
             builder.extend(&data);
@@ -89,4 +89,21 @@ fn entry(index: u64) -> (Content, Summary) {
     let mut builder = Builder::new(data.len() as u64);
     builder.extend(&data);
     (content, builder.finish())
+}
+
+#[test]
+fn capacity_bypass_does_not_report_summary_reuse() {
+    let (content, summary) = entry(1);
+    let probes = Probes::new(&1_u64.to_le_bytes()[..2]);
+    let mut bypassed = Summaries::new(0, 0);
+    assert!(matches!(
+        bypassed.check(&content, &probes),
+        SummaryCheck::Read
+    ));
+    let mut retained = Summaries::new(summary.bytes(), 1);
+    retained.insert(content, summary);
+    assert!(matches!(
+        retained.check(&content, &probes),
+        SummaryCheck::Reuse
+    ));
 }

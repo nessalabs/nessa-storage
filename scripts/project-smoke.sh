@@ -109,6 +109,18 @@ stop_mount() {
     fail "$author mount did not exit after unmount."
 }
 
+latest_revision() {
+    timeout 12s "$NESSA_BIN" project log "$uri" --limit 1 |
+        python3 -E -c 'import json, sys; print(json.load(sys.stdin)[0]["revision"])'
+}
+
+start_snapshot() {
+    timeout --kill-after=5s 60s "$NESSA_BIN" project snapshot "$uri" "$work/snapshot" \
+        --revision "$1" >> "$work/snapshot.log" 2>&1 &
+    mount_pids[snapshot]=$!
+    wait_for_mount snapshot
+}
+
 mkdir -- "$work/alice" "$work/bob" "$work/snapshot" "$work/fork"
 floci_start '' projects --cidfile "$cidfile" >/dev/null
 endpoint=$(floci_endpoint "$(< "$cidfile")")
@@ -138,18 +150,18 @@ timeout --kill-after=5s 90s python3 -E "$scripts/project-smoke.py" exercise "$wo
 stop_mount alice
 start_mount alice
 timeout --kill-after=5s 15s python3 -E "$scripts/project-smoke.py" remount "$work"
-revision=$(timeout 12s "$NESSA_BIN" project log "$uri" --limit 1 |
-    python3 -E -c 'import json, sys; print(json.load(sys.stdin)[0]["revision"])')
-timeout --kill-after=5s 60s "$NESSA_BIN" project snapshot "$uri" "$work/snapshot" \
-    --revision "$revision" > "$work/snapshot.log" 2>&1 &
-mount_pids[snapshot]=$!
-wait_for_mount snapshot
+revision=$(latest_revision)
+start_snapshot "$revision"
 timeout --kill-after=5s 20s python3 -E "$scripts/project-smoke.py" snapshot "$work" "$NESSA_BIN" "$uri"
 stop_mount snapshot
 if timeout 3s mountpoint -q -- "$work/snapshot"; then
     fail 'Snapshot remained mounted after its process exited.'
 fi
-printf 'Snapshot kept the published bytes after a newer write, denied a writable open, and exited after unmount.\n'
+new_revision=$(latest_revision)
+start_snapshot "$new_revision"
+timeout --kill-after=5s 15s python3 -E "$scripts/project-smoke.py" snapshot-new-revision "$work"
+stop_mount snapshot
+printf 'Snapshots pinned bytes and missing names per revision, denied a writable open, and exited after unmount.\n'
 
 fork=(--fork build --from "$revision")
 start_mount fork "${fork[@]}"

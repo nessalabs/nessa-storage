@@ -290,7 +290,14 @@ fn read_stored_batch(
     spans: &[Span],
     mode: ReadMode,
 ) -> io::Result<Vec<Arc<[u8]>>> {
-    let data = store.read_verified_batch(spans, mode)?;
+    check_batch_size(spans, store.read_verified_batch(spans, mode)?)
+}
+
+pub(crate) fn read_search_batch(store: &dyn Store, spans: &[Span]) -> io::Result<Vec<Arc<[u8]>>> {
+    check_batch_size(spans, store.read_search_batch(spans)?)
+}
+
+fn check_batch_size(spans: &[Span], data: Vec<Arc<[u8]>>) -> io::Result<Vec<Arc<[u8]>>> {
     if data.len() != spans.len() {
         return Err(io::Error::new(
             ErrorKind::InvalidData,
@@ -320,7 +327,7 @@ fn read_leaf(store: &dyn Store, blob: &Blob, mode: ReadMode) -> io::Result<Arc<[
     }
 }
 
-fn verify_size(expected: u64, actual: usize) -> io::Result<()> {
+pub(crate) fn verify_size(expected: u64, actual: usize) -> io::Result<()> {
     if (actual as u64) < expected {
         return Err(io::Error::new(
             ErrorKind::UnexpectedEof,

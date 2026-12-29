@@ -431,3 +431,159 @@ fn spec_plan_001_invalid() {
     assert_eq!(&*files[0], &record.bytes[offset..offset + FILE]);
     assert_eq!(calls.load(Ordering::Relaxed), 4);
 }
+
+#[test]
+fn spec_merge_001_nearby() {
+    let record = Record::new(1, 3 * WINDOW);
+    let left = record.span(FILE, FILE);
+    let right = record.span(2 * FILE + 1024, FILE);
+    let (project, calls) = project_requests([
+        record.suffix(),
+        record.get(FILE..3 * FILE + 1024),
+        record.get(2 * FILE..2 * FILE + 1024),
+    ]);
+    assert!(project.can_merge_search(&[right, left]));
+    assert!(project.can_merge_search(&[left, record.span(2 * FILE, FILE)]));
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+
+    let files = project.read_search_batch(&[right, left]).unwrap();
+    assert_eq!(&*files[0], &record.bytes[2 * FILE + 1024..3 * FILE + 1024]);
+    assert_eq!(&*files[1], &record.bytes[FILE..2 * FILE]);
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    assert_eq!(project.read_search_batch(&[right, left]).unwrap(), files);
+    let gap = record.span(2 * FILE, 1024);
+    assert_eq!(
+        &*project
+            .read_verified_batch(&[gap], ReadMode::Exact)
+            .unwrap()[0],
+        &record.bytes[2 * FILE..2 * FILE + 1024]
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 3);
+}
+
+#[test]
+fn spec_merge_001_distant() {
+    let record = Record::new(1, 6 * WINDOW);
+    let long = record.span(0, 1024 * 1024);
+    let tail = record.span(1024 * 1024, FILE);
+    let large_gap_left = 0..4 * FILE;
+    let large_gap_right = 5 * FILE + 1..9 * FILE + 1;
+    let low_demand_left = 0..FILE;
+    let low_demand_right = 2 * FILE..3 * FILE;
+    for (left, right) in [
+        (large_gap_left, large_gap_right),
+        (low_demand_left, low_demand_right),
+    ] {
+        let demands = [
+            record.span(left.start, left.len()),
+            record.span(right.start, right.len()),
+        ];
+        let GatedProject {
+            project, incoming, ..
+        } = gated_responses(
+            record.suffix(),
+            [
+                (0, record.get(left.clone())),
+                (1, record.get(right.clone())),
+            ],
+        );
+        assert!(!project.can_merge_search(&[long, tail]));
+        assert!(!project.can_merge_search(&demands));
+        assert!(!project.can_merge_search(&[demands[0], demands[0], demands[1]]));
+        thread::scope(|scope| {
+            let worker = scope.spawn(|| project.read_search_batch(&demands));
+            let mut releases = first_wave(&incoming, &[0, 1]);
+            finish(&incoming, 0, releases.remove(&0).unwrap());
+            finish(&incoming, 1, releases.remove(&1).unwrap());
+            let files = worker.join().unwrap().unwrap();
+            assert_eq!(&*files[0], &record.bytes[left]);
+            assert_eq!(&*files[1], &record.bytes[right]);
+        });
+    }
+}
+
+#[test]
+fn spec_merge_001_isolation() {
+    let first = Record::new(1, 3 * WINDOW);
+    let second = Record::new(2, 3 * WINDOW);
+    let left = first.span(0, FILE);
+    let right = second.span(FILE + 1024, FILE);
+    let (project, calls) = project_requests([
+        first.suffix(),
+        first.get(0..FILE),
+        second.suffix(),
+        second.get(FILE + 1024..2 * FILE + 1024),
+    ]);
+    assert!(!project.can_merge_search(&[left, right]));
+    project
+        .read_verified_batch(&[left], ReadMode::Exact)
+        .unwrap();
+    let files = project.read_search_batch(&[right, left]).unwrap();
+    assert_eq!(&*files[0], &second.bytes[FILE + 1024..2 * FILE + 1024]);
+    assert_eq!(&*files[1], &first.bytes[..FILE]);
+    assert_eq!(calls.load(Ordering::Relaxed), 4);
+
+    let middle = first.span(FILE + 1024, 2 * FILE);
+    let right = first.span(3 * FILE + 2048, FILE);
+    let GatedProject {
+        project, incoming, ..
+    } = gated_responses(
+        first.suffix(),
+        [
+            (0, first.get(FILE + 1024..3 * FILE + 1024)),
+            (1, first.get(0..FILE)),
+            (2, first.get(3 * FILE + 2048..4 * FILE + 2048)),
+        ],
+    );
+    assert!(project.can_merge_search(&[left, middle, right]));
+    thread::scope(|scope| {
+        let worker = scope.spawn(|| project.read_verified_batch(&[middle], ReadMode::Exact));
+        let mut releases = first_wave(&incoming, &[0]);
+        finish(&incoming, 0, releases.remove(&0).unwrap());
+        worker.join().unwrap().unwrap();
+
+        let worker = scope.spawn(|| project.read_search_batch(&[left, middle, right]));
+        let mut releases = first_wave(&incoming, &[1, 2]);
+        finish(&incoming, 1, releases.remove(&1).unwrap());
+        finish(&incoming, 2, releases.remove(&2).unwrap());
+        let files = worker.join().unwrap().unwrap();
+        assert_eq!(&*files[0], &first.bytes[..FILE]);
+        assert_eq!(&*files[1], &first.bytes[FILE + 1024..3 * FILE + 1024]);
+        assert_eq!(&*files[2], &first.bytes[3 * FILE + 2048..4 * FILE + 2048]);
+    });
+}
+
+#[test]
+fn spec_merge_001_invalid() {
+    let record = Record::new(1, 3 * WINDOW);
+    let left = record.span(FILE, FILE);
+    let right = record.span(2 * FILE + 1024, FILE);
+    let range = FILE..3 * FILE + 1024;
+    let mut changed = record.get(range.clone());
+    changed.reply.headers_mut().insert("etag", r#""changed""#);
+    let mut contents = record.bytes[range.clone()].to_vec();
+    contents[FILE + 1024] ^= 1;
+    let corrupt = paged_get(1, record_get(record.bytes.len(), range.start, &contents));
+    let outside = record.span(record.payload, 1);
+    let (project, calls) = project_requests([record.suffix(), changed, corrupt, record.get(range)]);
+
+    let overflow = Span {
+        offset: u64::MAX,
+        ..right
+    };
+    assert!(!project.can_merge_search(&[left, overflow]));
+    let error = project.read_search_batch(&[left, overflow]).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidData);
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+
+    let error = project.read_search_batch(&[left, outside]).unwrap_err();
+    assert_eq!(error.to_string(), "S3 project span extends into the index");
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    let error = project.read_search_batch(&[left, right]).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidData);
+    let error = project.read_search_batch(&[left, right]).unwrap_err();
+    assert_eq!(error.to_string(), "invalid project file span digest");
+    let files = project.read_search_batch(&[left, right]).unwrap();
+    assert_eq!(&*files[1], &record.bytes[2 * FILE + 1024..3 * FILE + 1024]);
+    assert_eq!(calls.load(Ordering::Relaxed), 4);
+}

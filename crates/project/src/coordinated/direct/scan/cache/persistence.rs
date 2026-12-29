@@ -9,7 +9,8 @@ use crate::{MAX_FILE_BYTES, MAX_SEARCH_BATCH, SearchIndex};
 
 use super::{Builder, Content, Fault, SearchCache, Summaries, Summary};
 
-const VERSION: u8 = 1;
+const UNPACKED_VERSION: u8 = 1;
+const VERSION: u8 = 2;
 const DIGEST_BYTES: usize = 32;
 const SIZE_BYTES: usize = size_of::<u64>();
 const KEY_BYTES: usize = DIGEST_BYTES + SIZE_BYTES + 1;
@@ -107,10 +108,10 @@ impl SearchCache {
 impl Summaries {
     fn encode(&mut self, latest: u64, batch: &mut Vec<u8>) {
         while let Some((&sequence, content)) = self.dirty.keys.first_key_value() {
-            let summary = &self.filters[content].summary;
+            let packed_bytes = Summary::packed_bytes_for(content.size);
             let header = usize::from(batch.is_empty());
             if sequence > latest
-                || batch.len() + header + KEY_BYTES + summary.bytes() > MAX_SEARCH_BATCH
+                || batch.len() + header + KEY_BYTES + packed_bytes > MAX_SEARCH_BATCH
             {
                 break;
             }
@@ -121,7 +122,8 @@ impl Summaries {
             batch.extend_from_slice(&content.digest);
             batch.extend_from_slice(&content.size.to_le_bytes());
             batch.push(u8::from(content.chunked));
-            for word in &summary.0 {
+            let summary = &self.filters[content].summary;
+            for word in summary.packed_words(content.size) {
                 batch.extend_from_slice(&word.to_le_bytes());
             }
             self.dirty.keys.pop_first();
@@ -131,18 +133,23 @@ impl Summaries {
 
 fn restore_batch(summaries: &mut Summaries, payload: &[u8]) -> Option<()> {
     let (&version, mut rows) = payload.split_first()?;
-    if version != VERSION || rows.is_empty() || payload.len() > MAX_SEARCH_BATCH {
+    if rows.is_empty() || payload.len() > MAX_SEARCH_BATCH {
         return None;
+    }
+    match version {
+        UNPACKED_VERSION => return Some(()),
+        VERSION => {}
+        _ => return None,
     }
     while !rows.is_empty() {
         let (content, data, tail) = row(rows)?;
-        let words = data
-            .as_chunks::<{ size_of::<u64>() }>()
-            .0
-            .iter()
-            .map(|word| u64::from_le_bytes(*word))
-            .collect();
-        summaries.insert(content, Summary(words));
+        if summaries.fits(Builder::bytes_for(content.size)) {
+            let (words, []) = data.as_chunks::<{ size_of::<u64>() }>() else {
+                return None;
+            };
+            let packed = words.iter().copied().map(u64::from_le_bytes);
+            summaries.insert(content, Summary::restore_packed(content.size, packed)?);
+        }
         rows = tail;
     }
     Some(())
@@ -164,7 +171,7 @@ fn row(bytes: &[u8]) -> Option<(Content, &[u8], &[u8])> {
         1 => true,
         _ => return None,
     };
-    let (words, tail) = rest.split_at_checked(Builder::bytes_for(size))?;
+    let (words, tail) = rest.split_at_checked(Summary::packed_bytes_for(size))?;
     Some((
         Content {
             digest,
