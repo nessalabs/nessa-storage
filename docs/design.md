@@ -57,6 +57,12 @@ Run with realistic round-trip delay and bandwidth limits. Report cold and warm r
 
 The [writable CLI](../README.md#share-a-project) uses an S3 prefix as a numbered sequence of immutable revisions. Only clients that follow this protocol should write to the prefix. An agent name is an attribution label. The bucket controls access. Use a dedicated prefix, trusted writers and conditional-write enforcement. The file digest checks byte integrity. Someone able to replace records can also replace their digests.
 
+### Independent projects in Finder
+
+The [Mac launcher](../design/features/storage/launcher.md) mounts the same independent project workspace as the CLI. A stable local scope binds the private journal to the exact endpoint, bucket and prefix. Saving keys to Keychain is optional and removing a saved profile leaves the journal available for recovery. Rust publishes revisions, preserves conflicting edits and retries transient sync failures. The launcher reports the latest completed sync outcome and waits for final sync on disconnect. The [Linux outage scenario](../scripts/project-outage.py) checks journal replay across process exit and verifies the published revisions through a separate reader. Native Finder and FSKit verification is in progress.
+
+The [FSKit adapter](../crates/mount/src/fuse/native/fskit.rs) uses the installed macFUSE 5.5 MFMount framework. A local socket pair preserves request boundaries for fuser. macFUSE delivers system requests such as volume statistics with a zero user ID. The private mount accepts the owner and system requests. Replies keep the FUSE header separate from the payload as in the macFUSE library. The launcher checks the attached filesystem ID before opening the path. An eject verifies the mount again, though an external remount between verification and a path-based system call remains a race.
+
 ### One order for live operations
 
 An S3 conditional PUT can order revisions, but two disconnected clients can both report a successful exclusive create before either publishes. One coordinator makes that decision before replying and reuses the existing journal. A timeout alone cannot stop a paused former owner from writing later. Automatic failover would require the storage layer to reject old owners, as in [Chubby's sequencers, §2.4](https://storage.googleapis.com/gweb-research2023-media/pubtools/4444.pdf). This version keeps one persistent owner.

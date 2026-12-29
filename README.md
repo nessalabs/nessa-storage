@@ -2,13 +2,17 @@
 
 Search and edit live files directly from the command line, mount the same project on two machines or give a build its own writable copy of a published revision. For large source media, mount a single S3 object as a read-only file and seek through it on demand.
 
-**Early prototype.** Use disposable projects and trusted collaborators. The writable CLI has been exercised on Linux with FUSE and an S3 emulator. The macOS launcher handles single objects. Windows support is pending.
+**Early prototype.** Use disposable projects and trusted collaborators. The writable CLI has been exercised on Linux with FUSE and an S3 emulator. The macOS launcher opens writable R2 and Railway projects and read-only videos. Native Finder and FSKit verification is in progress. Windows support is pending.
 
 **Choose a write mode before starting.** For live edits to the same files, use one [coordinator](#coordinate-live-edits-on-linux). Independent mounts exchange revisions and can produce conflict files or both succeed at exclusive creation. Neither mode is ready for databases or applications that require full POSIX locking.
 
+## Try it on macOS
+
+Build the app on macOS 14 or newer and open it from Finder. Select **Project** to work in an independent cloud project with local recovery. See the [Mac setup and mount guide](apps/macos/README.md).
+
 ## Try it on Linux
 
-Use Rust 1.97 or newer, a C toolchain, CMake, and FUSE 3 with access to `/dev/fuse`. On macOS 14 or newer, see the [macFUSE and SwiftUI launcher instructions](apps/macos/README.md).
+Use Rust 1.97 or newer, a C toolchain, CMake, and FUSE 3 with access to `/dev/fuse`.
 
 ```sh
 cargo build --release --locked -p nessa-storage
@@ -316,7 +320,7 @@ just test unit
 | `just test fuse-profile` | Check pairing, trace integrity and aggregate reporting with offline fixtures |
 | `just test integration` | Run kernel, S3, media and project tests |
 | `just test all` | Combine the Rust CI and Linux integration checks |
-| `just test swift` | Check Swift boundaries and run the launcher domain and application scenarios with Swift 6 |
+| `just test swift` | Check Swift boundaries and run launcher scenarios with Swift 6, including native adapter tests on macOS |
 | `just up` and `just down` | Start and remove the disposable development Floci container on `127.0.0.1:4566` |
 
 Use `just up` for interactive experiments with Docker Engine 28 or newer. Earlier versions have a [localhost publishing limitation](https://docs.docker.com/engine/network/port-publishing/). Its storage is temporary and `just down` discards its contents. For that emulator only, use a dedicated shell with `AWS_ENDPOINT_URL=http://127.0.0.1:4566`, `AWS_ACCESS_KEY_ID=test`, `AWS_SECRET_ACCESS_KEY=test` and `AWS_REGION=us-east-1`. The integration suite starts separate instances on ephemeral ports and supplies its own credentials. It does not require `just up`.

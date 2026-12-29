@@ -5,8 +5,13 @@ kind: system
 status: implemented
 summary: Clients use direct commands or filesystem mounts to access live projects, isolated forks, published snapshots and individual objects.
 parent: null
-sourceRevision: "2ad2f31627ddbb5d834f4de3240af3621ec77753"
+sourceRevision: "dab3d9fc576f3bbe8260d63051231939b5af300e"
 sources:
+  - design/features/storage/launcher.md
+  - design/features/storage/budget.md
+  - design/features/storage/reconnect.md
+  - apps/macos/Sources/NessaStorageApplication/MountController.swift
+  - crates/mount/src/fuse/project/sync.rs
   - design/features/storage/addressing.md
   - crates/s3/src/tests/addressing.rs
   - crates/s3/src/aws.rs
@@ -92,11 +97,12 @@ diagramLinks:
 
 The [S3 endpoint](../../README.md#choose-an-object-store) selects the backing store at startup. Single objects, projects and forks share the same addressing and signing rules. Changing the endpoint leaves existing data in its original store.
 
-The command runner can handle a single operation or a sequence in an agent session. The macOS launcher starts a mount command and observes it. Other applications use normal file operations.
+The command runner can handle a single operation or a sequence in an agent session. The [macOS launcher](launcher.md) observes one video or independent project mount at a time. Other applications use normal file operations.
 
 ```mermaid card=map
 flowchart LR
-    Launcher[macOS launcher] --> CLI[Command runner]
+    Launcher[macOS launcher] -->|Launch and observe| CLI[Command runner]
+    Launcher -->|Optional saved project| Keychain[Mac Keychain]
     CLI --> Mount[Read-only mount]
     CLI --> Reader[Block reader]
     Mount --> Reader
@@ -147,9 +153,9 @@ A trusted operator can [bind a project to a private coordinator](projects.md#sco
 
 A [snapshot](projects.md#read-only-snapshots) selects one published revision. It can share cached pages between opens and remember confirmed Linux misses because the root never advances. It omits live and unpublished edits. The writable modes below have different visibility guarantees.
 
-The [project workspace](projects.md) opens a paged revision from its root and verifies leaves as requested. An open directory retains its snapshot. For independent mounts the workspace journals changes with their base identity, shares a journal sync across overlapping flushes, publishes changed chunks and index pages, and adopts peer revisions. The CLI can also list history and read a specific version without a mount. The macOS launcher runs the single-object command.
+The [project workspace](projects.md) opens a paged revision from its root and verifies leaves as requested. An open directory retains its snapshot. For independent mounts the workspace journals changes with their base identity, shares a journal sync across overlapping flushes, publishes changed chunks and index pages, and adopts peer revisions. The CLI can also list history and read a specific version without a mount. A writable Mac project keeps recovery state in Application Support. The [read budget](../../design/features/storage/budget.md) controls how much verified data the adapter retains between requests.
 
-Live mounts share a [coordinator](projects.md#live-projects). The server owns the recovery state, orders changes before other mounts observe them and publishes revisions. The server binds each new name. Linux mounts use one FUSE worker by default and can select two or four. Each handle gets its own response even when the client combines several pending operations. A Linux client can reuse a [directory permission](projects.md#directory-permission) for repeated lookups, including a confirmed absence while its parent remains valid. The client retains a page of the directory it opened and can read ahead within a file chunk. The attached client can assemble a candidate range from up to four resident pieces and validates the result on each read. Linux clients can opt into [short read permissions](projects.md#read-permission). Writers can request early return of conflicting permissions. A disconnected client must remount. The [Linux workflow](../../scripts/coordinated.sh) checks two mounts, claim refusal and recovery. This review covers project commands, both write modes, forks, client page reuse and the read-only snapshot. The reader and launcher lifecycles are unchanged.
+Live mounts share a [coordinator](projects.md#live-projects). The server owns the recovery state, orders changes before other mounts observe them and publishes revisions. The server binds each new name. Linux mounts use one FUSE worker by default and can select two or four. Each handle gets its own response even when the client combines several pending operations. A Linux client can reuse a [directory permission](projects.md#directory-permission) for repeated lookups, including a confirmed absence while its parent remains valid. The client retains a page of the directory it opened and can read ahead within a file chunk. The attached client can assemble a candidate range from up to four resident pieces and validates the result on each read. Linux clients can opt into [short read permissions](projects.md#read-permission). Writers can request early return of conflicting permissions. A disconnected client must remount. The [Linux workflow](../../scripts/coordinated.sh) checks two mounts, claim refusal and recovery.
 
 ## Mount one source
 

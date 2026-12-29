@@ -1,0 +1,37 @@
+# Finder launcher for writable projects
+
+## Intent
+
+Open a writable R2 or Railway project in Finder, see whether it can sync, and recover journaled edits after a network or process failure. Keep single-object video mounting available in the same app. The [Mac guide](../../../apps/macos/README.md) describes setup and use.
+
+## Ownership and plan
+
+- Swift domain validates presence and process representability, the R2 account and jurisdiction, and the 0–1024 MiB cache setting. Blank cache uses 48 MiB. It preserves the exact project prefix bytes for Rust. The domain also owns mount state transitions.
+- Swift application owns one session and one polling subscription. It forwards mount and Keychain requests through injected effects and consumes typed attachment, sync, conflict and exit results. A polling generation excludes stale callbacks. SwiftUI collects intent and maps typed state to controls and notices.
+- The Mac adapter passes project credentials in the child environment through a provider-specific command. Single Video inherits its launch environment. The adapter keeps one opt-in Keychain item and reports load, save and removal failures independently of the mount.
+- The private Application Support scope is a digest of length-framed endpoint, bucket and prefix bytes. Cache and credential updates retain the scope. A per-project lock protects the stable Finder path and the native adapter validates directory ownership, mode and identity. It pins the mount identity after the child reports attachment. Retirement releases the reservation and keeps the private mount directory and journal. Rust owns the journal lock and recovery. A persistent installation ID supplies the Rust author label.
+- The [Rust mount](reconnect.md) owns attachment, sync, conflict preservation and final-sync exit status. Its [read budget](budget.md) covers retained index pages and payload. The launcher requests FSKit on macOS 15.4 and later. Earlier versions use the macFUSE default. Native Finder and FSKit verification is in progress.
+
+## Lifecycle evidence
+
+The [controller suite](../../../apps/macos/Tests/NessaStorageTests/MountControllerTests.swift) exercises fake effects. The [domain tests](../../../apps/macos/Tests/NessaStorageDomainTests/ProjectProfileTests.swift), [parser tests](../../../apps/macos/Tests/NessaStorageTests/ProjectSyncParserTests.swift) and [native Mac tests](../../../apps/macos/Tests/NessaStorageMacTests) cover the indicated boundaries.
+
+| State and event | Required outcome | Evidence |
+| --- | --- | --- |
+| Idle, invalid profile | Refuse before reserving a mount or touching Keychain. A valid retry supplies exact prefix bytes and the selected cache. | `testInvalidProfileDoesNotLaunchOrChangeRememberedCredentials`, `testProjectPrefixReachesRustWithoutURLOrUnicodeNormalization`, `testEndpointsAndCacheBudget` |
+| App launches with a remembered profile | Restore once and supply the saved input. Keychain failure stays visible independently of the session. | `testRestoredProfileSuppliesExactCredentialsAndCanBeForgottenWhileReconnecting`, `testKeychainErrorsAreIndependentOfMountAndRecordWhichOperationFailed` |
+| Child attaches or reports network trouble | Permit Finder for the running child on verified attachment. Report cloud status and preserved conflicts independently. A mounted child continues through sync retries. | `testAttachmentIsIndependentOfConnectivity`, `testMountedSyncReportsDoNotRestartAHealthyChild`, `testPreservesConflictAcrossCoalescedRecords` |
+| Child unexpectedly exits and macOS confirms detachment | Retry serially with the same profile and journal after 1, 2, 4, 8 and then 16 seconds per attempt. **Retry Now** advances the next attempt. A successful sync resets the delay. | `testProjectRetriesOnlyWhenGoneAndRetainsJournalThroughCappedBackoff` |
+| Startup fails permanently, or path or journal is unavailable | Stop automatic retry for exit 4 or a local setup refusal. An unknown mount observation holds the session. A foreign occupant observed after child exit releases only the reservation. | `testPermanentStartupRefusalRetiresReconnectAndAllowsSwitchToVideo`, `testUnavailableJournalNeverLaunchesProject`, `testLocalOccupiedDirectoryStopsReconnectWithoutCleaningExistingMount`, `testForeignOccupiedPathAfterChildExitReleasesOnlyReservation` |
+| Disconnect or app quit with a busy or unknown volume | Keep the session while waiting for a definite outcome. Busy or timeout declines quit. Explicit Disconnect or Cancel attempts to clear the saved profile and stops automatic retry. Quit preserves opt-in. | `testBusyProjectDisconnectForgetsProfileAndPreventsSubsequentAutoReconnect`, `testBusyQuitKeepsOptInAndRecoveryRemainsAvailable`, `testUnavailableMountTableDelaysUnmountUntilObservationRecovers`, `testQuitTimeoutKeepsSessionForPendingUnmount` |
+| Drive detaches or final sync fails | Wait for child exit and its bounded output drain. A clean eject stops retries. Exit 3 reports failed final sync and declines pending quit. The journal survives. | `testManualEjectWaitsForFinalSyncAndNeverRestarts`, `testProjectQuitReportsFinalSyncFailureWithoutDeletingJournalOrRememberedProfile`, `testFinalSyncConflictSurvivesSuccessfulChildExit` |
+| A later mount selects the same project, or local state is unsafe | Reuse the private journal across launches and changes to cache or credentials. Keep keys out of command arguments. Reject unsafe or already reserved paths. | `testProjectPathsArePrivateStableAndIsolatedByRemoteIdentity`, `testRotatingCredentialsAndChangingCacheKeepJournalAndScopeChildInputs`, `testUnsafeMountEntriesAreRefusedAndPreserved`, `testReservationRefusesAnUnavailableMountAndConcurrentReservation` |
+| Child emits partial, malformed or oversized output | Accept complete recognized records. Retain the last connectivity outcome and a sticky conflict flag. The parser caps a line at 1024 bytes. | `testWaitsForCompleteRecords`, `testIgnoresMalformedAndOverlongRecords`, `testPreservesConflictAcrossCoalescedRecords` |
+
+A launch uses O(B) time and retained text for B input bytes. The controller holds a fixed number of handles and uses O(1) work per poll outside native effects. Mount observation takes O(M) work for M mount entries, plus path comparison. The parser takes O(S) time for S bytes read and O(1) retained space. The final nonblocking drain reads up to 1 MiB. Read caches, active I/O buffers and disk-backed recovery belong to their existing Rust owners.
+
+## Adverse cases
+
+A second retry timer would overlap mount polling and could race Disconnect. Reuse one subscription and stop it when its session retires. An endpoint outage with a live child belongs to the background worker. Restarting that child would interrupt Finder and risk a second mount at the same path. A temporary mount directory loses stable local placement, and deriving the scope from the bucket alone mixes distinct projects. Keep validated identity in the path adapter and the keys in Keychain only when requested.
+
+The [Linux outage smoke scenario](../../../scripts/project-outage.py) cuts off a live mount while an independent reader observes published history. It checks local edits, publication after reconnect, exit 3 on an offline unmount and recovery of the next revision from the same journal with a different cache setting. macOS acceptance also needs Finder writes and eject, Keychain restore and forget, and busy and failed quit on a real Mac.

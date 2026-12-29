@@ -62,9 +62,9 @@ Resolve a pending old-layout upload by exact reconstructed root identity for bot
 
 Do remote validation of the published projection outside both coordinator and workspace locks. Reconcile against the current durable attempt and current local overlay at adoption, including newly projected paths, reversals and deletions. Coordinated handles use the registry, independent workspace pins retain their own adoption path. Recheck journal health before installing. Separate one periodic attempt from complete shutdown and explicit barriers. Cover a lost response and later edits in recovery.
 
-The original multi-span gate serialized unrelated requests, while cold readers could duplicate the same small window. Bound parallel payload GETs per store, coalesce same-window demand, release permits after body completion including failures and wake waiters to recheck the cache. Avoid holding the cache lock during I/O. Use O(1) retained synchronization state per fixed slot plus the callers' existing buffers.
+The original multi-span gate serialized unrelated requests, while cold readers could duplicate the same small window. Bound parallel payload GETs per store, coalesce same-window demand, release permits after body completion including failures and wake waiters to recheck the cache. A waiter may refetch when retention is disabled or the window exceeds the available budget. Avoid holding the cache lock during I/O. Use O(1) retained synchronization state per fixed slot plus the callers' existing buffers.
 
-- **PARALLEL-003**: Independent cold payload requests can progress together within the transport bound and overlapping small reads share a successful window.
+- **PARALLEL-003**: Independent cold payload requests can progress together within the transport bound and overlapping small reads share a successful window while it is retained.
   Required scenarios: distinct, shared, retry, bound
 - **PARALLEL-004**: Successful publication awaiting sparse page verification admits later durable edits and retains them on adoption and replay.
   Required scenarios: projection, reversal
@@ -91,13 +91,13 @@ Isolating the files that trigger speculative reads (up to 16 KiB) reduces bytes 
 
 A pending older attempt can otherwise let a synchronous overwrite get reversed while retrying the older upload. Resolve the older attempt before admitting that synchronous mutation, then capture its own bytes under admission. Check recovered attempts against storage before the write claim and refuse a conflicting head before serving clients. A foreign result fences even after restart. For a sparse retry where the new ordering exceeds a layout limit, check the prior fingerprint before refusing the attempt.
 
-A shared limit alone can still admit identical cold reads. Share an identical range through verification and cache insertion. Recheck queued work after admission. Hold no partially acquired set of permits while waiting for another.
+A shared limit alone can still admit identical cold reads. Hold demand for an identical range through verification and any cache insertion. Recheck the cache after admission. Hold no partially acquired set of permits while waiting for another.
 
 - **PARALLEL-006**: A synchronous overwrite with an older outstanding attempt cannot report success until the overwrite has reached a revision.
   Required scenarios: reversal
 - **PARALLEL-007**: A recovered coordinator verifies an outstanding attempt before serving clients.
   Required scenarios: collision, retry
-- **LOCALITY-004**: Identical cold multi-span reads share verified bytes without blocking unrelated ranges.
+- **LOCALITY-004**: Identical cold multi-span reads share a retained verified window without blocking unrelated ranges.
   Required scenarios: duplicate
 - **LOCALITY-005**: An encoding limit in the new order cannot hide an exact prior-layout publication.
   Required scenarios: limit

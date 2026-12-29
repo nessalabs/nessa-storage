@@ -5,8 +5,16 @@ kind: statechart
 status: implemented
 summary: Direct clients and mounts share a coordinator. Independent mounts exchange revisions. A writable fork starts at an immutable parent revision.
 parent: storage
-sourceRevision: "2ad2f31627ddbb5d834f4de3240af3621ec77753"
+sourceRevision: "dab3d9fc576f3bbe8260d63051231939b5af300e"
 sources:
+  - design/features/storage/budget.md
+  - design/features/storage/reconnect.md
+  - crates/mount/src/fuse/project/sync.rs
+  - crates/mount/src/fuse/native/fskit.rs
+  - crates/mount/src/fuse/native/fskit/channel.rs
+  - crates/mount/src/fuse/native/fskit/tests.rs
+  - crates/cli/src/project/sync_events.rs
+  - scripts/project-outage.py
   - design/features/storage/addressing.md
   - crates/s3/src/tests/addressing.rs
   - crates/s3/src/aws.rs
@@ -545,6 +553,30 @@ stateDiagram-v2
     Reconciling --> Clean: matching publication and no pending edits
     Reconciling --> Pending: merge and retry remaining changes
 ```
+
+## Independent mount connectivity
+
+The [mount worker](../../crates/mount/src/fuse/project/sync.rs) reports changes to the last completed sync. A connected drive can still have an open draft or pending edits. The [read cache](../../design/features/storage/budget.md) can drop all entries without deleting journaled changes. Reads can fail when their bytes are missing during an outage.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Attaching
+    Attaching --> Refused: setup failure
+    Attaching --> Attached: filesystem ready
+    Attached --> Connected: sync succeeds
+    Attached --> Retrying: sync fails
+    Connected --> Retrying: sync fails
+    Retrying --> Retrying: capped backoff
+    Retrying --> Connected: sync succeeds
+    Attached --> Closing: detach
+    Connected --> Closing: detach
+    Retrying --> Closing: detach
+    Closing --> Stopped: worker joined and final sync succeeded
+    Closing --> Recovery: final sync failed
+    Recovery --> Attaching: reopen the same journal
+```
+
+The [transport tests](../../crates/mount/src/fuse/native/fskit/tests.rs) exercise startup, message boundaries and shutdown with a substitute channel. The [mounted outage test](../../scripts/project-outage.py) observes the published head independently before and after reconnect and journal replay.
 
 ## Directory pages
 
