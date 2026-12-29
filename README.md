@@ -70,6 +70,24 @@ Linux supports exclusive creation and nonblocking `flock`. Contended blocking lo
 
 Close files and unmount clients with `fusermount3 -u "$HOME/live-project"` before stopping the tunnel and server. After a disconnect or an ambiguous write error, unmount, restore the same server from its state if needed and attach again. Inspect the data before retrying. A request may have completed. Remove a stale socket only after verifying its process has stopped. See [ordering, durability and limits](docs/design.md#one-order-for-live-operations).
 
+### Run a coordinator for one tenant
+
+On a trusted Linux host, provision a separate unprivileged account and persistent private state directory for each isolated worker. Supply credentials restricted to its project prefix. For this example that prefix is `s3://example-bucket/base/tenants/t1/projects/p1`. Include the necessary list permission. Use an absolute state path with protected ancestors and no symlinks.
+
+```sh
+state="$HOME/.nessa-t1-p1"
+mkdir -m 700 "$state"
+./target/release/nessa-storage project serve-tenant \
+  --root s3://example-bucket/base --tenant t1 --project p1 \
+  --state-dir "$state" --agent worker
+```
+
+In another terminal under that account, use `export NESSA_SOCKET="$HOME/.nessa-t1-p1/project.sock"` with the commands below. A live mount can use `project attach "$NESSA_SOCKET" "$HOME/live-project"` with an empty mountpoint. Tenant and project IDs are 1–64 lowercase ASCII letters, digits, underscores or hyphens. Use opaque IDs. Give each fork its own state directory and supply both `--fork` and `--from`. Keep the entire directory across restarts. Do not reuse it for a different project.
+
+The operator chooses the scope. Every client with access to that socket can operate on the project. **There is no per-user authorization or revocation.** Keep untrusted clients outside the coordinator account. See [trust boundaries and memory costs](docs/search-and-tenancy.md#deployed-by-a-trusted-operator).
+
+The scoped server writes JSON Lines to stderr. Correlate events by `request_id`. It logs direct commands, mutations, locks and failures. Routine successful mount reads and handle operations get IDs but normally emit no records. Use `--trace-mount-reads` for short diagnostics. Restrict access and rotate logs. The 1,024-event queue and 250 ms shutdown drain are best effort. A later record can report `dropped_events`. Use command status and recovery state to determine whether a write succeeded.
+
 ### Use a live project without a mount
 
 Start the coordinator above. With the release binary on your path, point the CLI at its private socket. No S3 credentials or FUSE mount are needed on the client. A socket grants read and write access to the project. Share it only with trusted clients.
@@ -93,7 +111,7 @@ Use `--socket PATH` to override the environment for one command. Paths are relat
 
 Success exits with 0. An empty search exits with 1. Direct command errors exit with 2 and write diagnostics to stderr. Check status before trusting streamed output. A failed command may have emitted a partial result. An interrupted put can have taken effect. Inspect the file before deciding whether to try again. A successful put has reached publication.
 
-Each search selects one view and checks the current paths. The coordinator records compact summaries of fully verified files. A summary can answer a one-byte query exactly or rule out a longer term. A common term may still read most of the data. See the [measurements](docs/design.md#live-reads-and-reusable-search-indexes) for first use, repeat queries and restart.
+Each search selects one view and checks the current paths. The coordinator records compact summaries of fully verified files. A summary can answer a one-byte query exactly or rule out a longer term. In memory, a trigram index can exclude files and chunk filters narrow reads in large files. A common term may still read most of the data. See the [measurements](docs/design.md#selective-search-and-scoped-coordinators) for first use, repeat queries and restart.
 
 The coordinator may use up to 96 MiB for `search-index` inside the journal’s private lock directory. The file contains digests and facts about bytes in the project. Protect it like project data. Restart can reuse intact summaries. A missing or damaged cache causes extra reads. If the file is damaged, stop the coordinator and inspect it before removing only that file. Preserve the journal, its lock directory and coordinator identity. See [search design and the proposed hosting boundary](docs/search-and-tenancy.md).
 

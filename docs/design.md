@@ -130,9 +130,71 @@ Two Linux hosts used a coordinated fork with 8 MiB of pages per client. We check
 
 We held a revision upload and paused the emulator, then acknowledged a rename, mode change, truncate and 4,476 new bytes. Both the direct client and peer mount saw the pending bytes. After killing the coordinator the disconnected client received I/O errors and its direct command failed. We confirmed the old stored bytes before replay. Both hosts recovered the exact file and mode. Directory sync and a direct object-store read confirmed publication. The parent remained at revision 9. This checks process failure with the journal disk intact. It does not simulate loss of that disk or simultaneous storage failures.
 
+### Selective search and scoped coordinators
+
+The [plan](../design/features/storage/scope.md) covers the [implementation](https://github.com/nessalabs/nessa-storage/commit/48a104441a754738ba2ba372d9f20a8c6bc7f50a). See [algorithms and memory budgets](search-and-tenancy.md#cost-of-exact-search) for the trade-offs. These Linux measurements use Floci. They do not predict provider latency or bills.
+
+Native files and nine S3 revisions held the same checkout. We verified Git blob identities and modes for 14,387 regular files in 2,167 directories totaling 182,631,278 bytes. We excluded three symbolic links. An independent byte scan and native ripgrep agreed on all 36 literal queries. We checked complete matching path lists, including hidden and binary files.
+
+#### Search latency and transfer
+
+Three pairs of fresh coordinators alternated the [previous build](https://github.com/nessalabs/nessa-storage/commit/87f6e8c1af491ddd543be6d512380cd0ebee648f) and the updated search engine. Each coordinator had one CPU. Clients ran on a separate CPU. Native ripgrep used two threads, fixed strings, no ignores and no mmap. Native timings are medians of five runs on an existing tree. The first search used empty application caches. OS and emulator caches remained warm. We took the median of nine hot repeats per direct build and three runs for each other direct row. A separate run measured object traffic.
+
+| Workload in order | Native ms | Previous direct ms | New direct ms | Previous → new S3 MB |
+| --- | ---: | ---: | ---: | ---: |
+| First search, 6,301 matches | 120 | 2,524 | 2,886 | 194.98 → 194.98 |
+| Repeat same term | 120 | 19.7 | 18.8 | 0 → 0 |
+| New term, 157 matches | 102 | 142 | 160 | 18.75 → 11.54 |
+| New term, 46 matches | 77 | 79 | 59 | 7.22 → 2.37 |
+| Absent literal | 77 | 21 | 18 | 0 → 0 |
+| Common term, 3,417 matches | 85 | 961 | 1,000 | 127.10 → 113.26 |
+| Two bytes, 5,595 matches | 117 | 1,186 | 1,307 | 176.58 → 175.12 |
+
+Counts cover range and suffix GET bodies after startup, including index traffic. They exclude headers, writes and client output. Across 35 distinct subsequent terms the payload fell from 3,151,899,464 to 2,708,214,968 bytes (14.1% less) while requests rose from 17,385 to 18,385 (5.8% more). Eviction can turn a repeated term into a miss. The first scan cost about 14% more time with the extra indexes. The five fresh terms in the paired runs together took a median 2.53 s versus 2.43 s before. A remote backend with high per-request costs can favor larger transfers. Measure range coalescing under multiple request latencies before choosing a provider-specific policy.
+
+The optional on-disk index used 60,249,806 bytes, 33.0% of source size. Its 14,117 distinct summaries covered all 14,387 files, including 352 chunked files. A summary records facts about content without storing the original bytes. After restart the first absent query still loaded 3.44 MB of metadata. In the metered run peak coordinator RSS rose from 150.1 to 180.4 MiB. File sizes, redundancy and eviction will change those ratios on other trees.
+
+In a separate 8 MiB file, we displaced the payload with 40 MiB of other reads between searches. A literal spanning a 64 KiB boundary needed one 131,072-byte GET, down from eight GETs totaling 8,388,608 bytes. Other positive terms took 65,536–196,608 bytes. Both versions read all 8 MiB on first use. This synthetic example isolates the chunk index. Compressed media can behave differently.
+
+#### Writable mounts and Git
+
+We enabled read delegations on fresh Linux attachments and ran the same full-tree ripgrep twice per budget. The ratio compares allocated memfd blocks after the second pass with source bytes. It cannot tell how many distinct files are resident. Avoided transfer compares the second pass with the first at that budget. A partial file can suffice for a path match.
+
+| Client budget MiB | Allocated / source | Repeat seconds | Repeat GETs | Repeat S3 MB | Transfer avoided |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 | 0% | 20.94 | 1,543 | 238.27 | 1.4% |
+| 8 | 4.6% | 13.44 | 1,508 | 236.28 | 4.4% |
+| 32 | 18.4% | 13.04 | 1,314 | 203.38 | 17.6% |
+| 64 | 36.7% | 11.16 | 1,104 | 144.29 | 41.6% |
+| 128 | 73.5% | 9.31 | 449 | 58.70 | 75.9% |
+| 256 | 96.7% | 6.76 | 0 | 0 | 100% |
+
+Two-thread Git grep used an external Git index and the working tree. We verified all 40 matching paths against native files. The direct command used the same literal and two directory scopes. It has no Git index or ignore semantics. These development runs include a local traffic meter on object-backed paths. We measured parent reuse before the final tracing and planner refinements.
+
+| Access path | First run ms | Repeat ms | Last run S3 MB |
+| --- | ---: | ---: | ---: |
+| Native Git | 93 | 59–69 | 0 |
+| Previous writable mount, 32 MiB | 7,129 | 5,934–6,101 | 59.91 |
+| Writable mount with parent reuse, 32 MiB | 5,090 | 4,910–5,326 | 60.94 |
+| Writable mount, 256 MiB | 6,287 | 3,944–4,205 | 0 |
+| Pinned snapshot | 1,316 | 150–168 | 0 |
+| Direct search | 2,321 | 12–14 | 0 |
+
+Separate kernel traces before and after parent reuse both recorded 246,712 requests, including 114,661 attribute checks and 97,256 lookups for 8,698 opens. Reusing a parent saves work within a request. It leaves the kernel request count unchanged. These single sweeps are noisy. The timing difference cannot be attributed entirely to that optimization. The snapshot permits kernel caching because its revision stays fixed. Use live access for pending edits and writes.
+
+#### Isolation, tracing and crash recovery
+
+Two coordinators with different OS owners used the same project, fork and file names under two tenant prefixes. Each returned its own bytes and matches through restart. Each account received permission errors on the other's socket, lock directory and index. Clients ran without storage credentials. A separate same-account scenario checks foreign state refusal. Test real provider IAM and isolate workers before offering access to untrusted clients.
+
+On fresh scopes we compared five direct searches followed by three Git searches with a 256 MiB attachment. Default tracing wrote 1.91 MB versus 75.86 MB with full mount events. We observed no queue drops. Negative lookups still produced failure records. Repeating the 40-match search on the final scoped build with default logging took 16–18 ms directly and 4.62–5.49 s through writable Git. The logs are best-effort diagnostics and cannot ensure durable audit retention.
+
+Two Linux hosts used one coordinator over a private test bridge. One streamed search retained its initial 12,503 paths through a same-size peer edit. The next returned all 12,502 current paths in order. Leaving the stream blocked past its write deadline failed the command. Clients must discard partial results. We checked positive and negative searches, held handles, suspended readers, rename, replacement, unlink and 12 rounds of changes in size and mode.
+
+We blocked publication of a rename, paused the emulator, acknowledged a mode change and 4,476 new bytes, then killed the coordinator. Disconnected clients received errors. Object storage still had the old file before recovery. With the original journal disk intact, both hosts recovered the new name, mode and exact bytes. Directory sync and a fresh S3 read confirmed publication. The parent stayed at revision 9. Loss of the journal volume before publication remains outside this guarantee.
+
 ### Live reads and reusable search indexes
 
-The [current plan](../design/features/storage/sweep.md) covers read authority, storage bounds and failure handling. The [research note](search-and-tenancy.md) compares database designs, search indexes and the proposed customer boundary.
+The [earlier plan](../design/features/storage/sweep.md) covers read authority, storage bounds and failure handling. The [research note](search-and-tenancy.md) compares database designs, search indexes and the proposed customer boundary.
 
 We compared [the prior release build](https://github.com/nessalabs/nessa-storage/commit/b3ccf6793dcc591763c0ecf600375e13a21276c8) and [the new source](https://github.com/nessalabs/nessa-storage/commit/9ab66646a9ef16eee74f66a8b6b9226befb9674c) on the same Linux host. A real checkout provided 14,387 regular files, 2,167 directories and 182,631,278 file bytes. We checked the paths, modes and Git blob identities and excluded three symbolic links. All data searches included hidden and binary files. A byte scan and native ripgrep agreed on the matching path sets for all 36 literals. The writable project used the same files in nine revisions on local Floci. Counts below are successful S3 range and suffix response body bytes after startup. They include index traffic and exclude headers, writes and client output. They measure neither a cloud bill nor WAN performance.
 

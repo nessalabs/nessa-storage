@@ -5,8 +5,20 @@ kind: statechart
 status: implemented
 summary: Direct clients and mounts share a coordinator. Independent mounts exchange revisions. A writable fork starts at an immutable parent revision.
 parent: storage
-sourceRevision: "9ab66646a9ef16eee74f66a8b6b9226befb9674c"
+sourceRevision: "48a104441a754738ba2ba372d9f20a8c6bc7f50a"
 sources:
+  - crates/cli/src/project/link/audit.rs
+  - crates/cli/src/project/link/audit/tests.rs
+  - crates/cli/src/project/link/server/tests.rs
+  - crates/cli/src/project/scope.rs
+  - crates/cli/src/project/tests/scope.rs
+  - crates/project/src/coordinated/direct/scan/leaves.rs
+  - crates/project/src/coordinated/direct/scan/leaves/tests.rs
+  - crates/project/src/coordinated/direct/scan/slices.rs
+  - crates/project/src/coordinated/direct/scan/slices/tests.rs
+  - crates/project/src/coordinated/direct/scan/tests/selective.rs
+  - design/features/storage/scope.md
+  - scripts/coordinated-scope.py
   - crates/cli/src/project/link/frame/tests.rs
   - crates/journal/src/search_index.rs
   - crates/journal/src/search_index/format.rs
@@ -248,15 +260,48 @@ A request already received can finish after a disconnect. Remount and inspect be
 
 The [scenarios](../../design/features/storage/coordination.md) cover admission, ordering, identity, locking and failure. The [kernel workflow](../../scripts/coordinated.sh) checks restart while publication is unavailable. See the [two-host measurements and limits](../design.md#measurements-with-two-linux-hosts) for differences from ext4, including POSIX record locks and post-append file positions. This review excludes automatic takeover and native macOS execution.
 
+## Scoped coordinator
+
+The [operator command](../../crates/cli/src/project/scope.rs) selects the project and optional fork. It requires a private directory owned by the worker. Use a dedicated OS account and credentials limited to the resolved prefix. All clients admitted to the socket share that scope. The operator must isolate workers. This command does not authenticate remote users.
+
+```mermaid card=lifecycle title="Serving a provisioned project"
+stateDiagram-v2
+    [*] --> Resolving
+    Resolving --> Refused: invalid scope or unsafe state directory
+    Resolving --> Opening: derive location and private paths
+    Opening --> Refused: incompatible journal or failed recovery
+    Opening --> Binding: workspace ready
+    Binding --> Refused: socket or project claim unavailable
+    Binding --> Serving: claim accepted
+    Serving --> Serving: handle request in this project
+    Serving --> Stopping: stop signal or service failure
+    Stopping --> Failed: worker or final publication failed
+    Stopping --> Closed: publication complete
+    Refused --> [*]
+    Failed --> [*]
+    Closed --> [*]
+    class Resolving start
+    class Opening,Binding,Serving,Stopping working
+    class Refused,Failed refused
+    class Closed done
+```
+
+The [server](../../crates/cli/src/project/link/server.rs) assigns a scoped session to each admitted connection. [Request records](../../crates/cli/src/project/link/audit.rs) distinguish execution from reply delivery. Only decoded commands receive IDs. Routine successful mount reads normally skip logging. Failed reads can have a finish record alone. Queue overflow, sink failure or abrupt shutdown can lose records. A publication error at shutdown still fails the command. The [two-project check](../../scripts/coordinated-scope.py) exercises independent results, restart, redaction and refusal of a foreign state directory.
+
 ## Direct commands
 
-A [direct client](../../crates/cli/src/direct.rs) opens a private socket for one command or a [sequence of JSON Lines requests](../../crates/cli/src/direct/session.rs). The [server](../../crates/cli/src/project/link/direct.rs) checks the peer, request type, paths and limits. A listing, search or read selects one immutable view of the coordinator's working state. An edit made during that call becomes visible to a subsequent command. Search checks current paths on every invocation. An exact answer requires matching content and query bytes. The [byte set](../../crates/project/src/coordinated/direct/scan/summary.rs) for verified content answers one-byte searches exactly. Probabilistic filters can only rule a file out. Verify remaining candidates through EOF. [Independent reads](../../crates/project/src/coordinated/direct/scan/parallel.rs) can overlap. One owner emits answers in path order. A disconnect stops new work and waits for active helpers.
+A [direct client](../../crates/cli/src/direct.rs) opens a private socket for one command or a [sequence of JSON Lines requests](../../crates/cli/src/direct/session.rs). The [server](../../crates/cli/src/project/link/direct.rs) checks the peer, request type, paths and limits. A listing, search or read selects one immutable view of the coordinator's working state. An edit made during that call becomes visible to a subsequent command. Search checks current paths on every invocation. An exact answer requires matching content and query bytes. The [byte set](../../crates/project/src/coordinated/direct/scan/summary.rs) for verified content answers one-byte searches exactly. Probabilistic filters can only rule a file out. [Trigrams](../../crates/project/src/coordinated/direct/scan/slices.rs) can exclude whole files. [Chunk filters](../../crates/project/src/coordinated/direct/scan/leaves.rs) can exclude starts within a chunk when both that chunk and its right boundary still match. Verify surviving intervals including crossings. Without enough evidence, verify the whole file. [Independent reads](../../crates/project/src/coordinated/direct/scan/parallel.rs) can overlap. One owner emits answers in path order. A disconnect stops new work and waits for active helpers.
 
 ```mermaid card=lifecycle title="Direct command"
 stateDiagram-v2
     [*] --> Checking: negotiate one command or a session
     Checking --> Refused: bad request or session
     Checking --> Reading: select live view
+    Reading --> Selecting: search current paths
+    Selecting --> Reading: proven decision for current content
+    Selecting --> Verifying: unresolved chunks or files
+    Verifying --> Failed: invalid or missing bytes
+    Verifying --> Reading: verified match or miss
     Reading --> Reading: send results or progress
     Reading --> Failed: read, connection or validation failure
     Reading --> Saving: search has verified new summaries
@@ -276,7 +321,7 @@ stateDiagram-v2
     Complete --> Checking: session receives next command
     Complete --> [*]: one-shot, EOF or idle expiration
     class Checking start
-    class Reading,Staged,Saving working
+    class Reading,Selecting,Verifying,Staged,Saving working
     class Waiting waiting
     class Refused,Failed refused
     class Uncertain uncertain
@@ -285,7 +330,7 @@ stateDiagram-v2
 
 The caller must check the final status. On a session the first reply to each command must acknowledge its sequence number. This identifies the command and carries no durability guarantee. Any failure ends the session. The server closes it after 60 seconds idle between commands. A long scan sends progress when it reaches a checkpoint. A single blocked interval can still exceed the 60-second wait for a reply. A disconnected client cannot assume a put failed. A confirmed put changes the existing inode in place, preserves executable status and reaches the same publication barrier as a synchronous write. The [put tests](../../crates/project/tests/coordinated/direct/put_tests.rs) include a replacement while waiting for recall. The [socket tests](../../crates/cli/src/project/link/direct/tests.rs) cover interruptions and malformed results.
 
-On startup [replay](../../crates/project/src/coordinated/direct/scan/cache/persistence.rs) accepts only complete summaries from the bound [index file](../../crates/journal/src/search_index.rs). Bad framing, checksum or identity discards the restored cache. A miss scans current bytes. A changed file cannot use the old content identity. In-memory exact query results disappear on restart. Cache writes can be lost and never acknowledge a file edit. See [recovery scenarios](../../crates/project/src/coordinated/direct/scan/cache/persistence/tests.rs) and [private file checks](../../crates/journal/src/search_index/tests.rs).
+On startup [replay](../../crates/project/src/coordinated/direct/scan/cache/persistence.rs) accepts only complete summaries from the bound [index file](../../crates/journal/src/search_index.rs). Bad framing, checksum or identity discards the restored cache. A miss scans current bytes. A changed file cannot use the old content identity. Exact query decisions, trigram rows and chunk summaries disappear on restart. Subsequent required full reads can rebuild them. The planner can request exact spans for isolated candidates. Cache writes can be lost and never acknowledge a file edit. See [recovery scenarios](../../crates/project/src/coordinated/direct/scan/cache/persistence/tests.rs) and [private file checks](../../crates/journal/src/search_index/tests.rs).
 
 ## Live reads and publication
 

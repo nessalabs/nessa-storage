@@ -5,8 +5,14 @@ kind: system
 status: implemented
 summary: Clients use direct commands or filesystem mounts to access live projects, isolated forks, published snapshots and individual objects.
 parent: null
-sourceRevision: "9ab66646a9ef16eee74f66a8b6b9226befb9674c"
+sourceRevision: "48a104441a754738ba2ba372d9f20a8c6bc7f50a"
 sources:
+  - crates/cli/src/project/link/audit.rs
+  - crates/cli/src/project/scope.rs
+  - crates/cli/src/project/tests/scope.rs
+  - crates/project/src/coordinated/direct/scan/leaves.rs
+  - crates/project/src/coordinated/direct/scan/slices.rs
+  - design/features/storage/scope.md
   - crates/journal/src/search_index.rs
   - crates/project/src/coordinated/direct/scan/cache/persistence.rs
   - crates/project/src/coordinated/direct/scan/parallel.rs
@@ -75,6 +81,7 @@ flowchart LR
     CLI -->|Search, list, read or put| Direct[One command or sequential session]
     Direct --> Owner
     Owner -->|Check current content| Filters[Verified search summaries]
+    Filters -->|Narrow candidate reads| Select[Trigrams and chunk summaries]
     Filters -->|Optional replay and append| IndexFile[Private disposable index]
     CLI -->|Attach| Client[Live mount]
     Client -->|Same open handle| Range[Read cache]
@@ -88,6 +95,9 @@ flowchart LR
     Client -->|Edits| Owner
     Owner -->|Request early return| Client
     CLI -->|Serve| Owner
+    CLI -->|Serve one tenant project| Scope[Validate scope and state]
+    Scope --> Owner
+    Owner -->|Redacted events on scoped servers| Trace[Operator diagnostics]
     Owner -->|Ordered calls| Projects
     Projects -->|Durable edits| Journal[Private recovery journal]
     Revisions[Immutable S3 revisions] -->|Pinned ranges| Batches[Batch and verify]
@@ -99,6 +109,8 @@ flowchart LR
 ```
 
 ## Access a project
+
+A trusted operator can [bind a project to a private coordinator](projects.md#scoped-coordinator) with its own object prefix, journal, caches and socket. Clients use the same filesystem and direct commands. All admitted clients share project access. A separate user policy service is still needed for remote sharing.
 
 [Direct commands](projects.md#direct-commands) and live mounts share the same coordinator. An agent can inspect a directory, stream bytes, find literal matches or replace a small file without starting FUSE. Each command selects the current view. The coordinator can recover verified summaries after restart, check them against the current view and skip downloads for excluded files. The optional index never determines which edits survive. A [writable fork](projects.md#writable-forks) uses its own history above an immutable base. Choose its write mode independently.
 
