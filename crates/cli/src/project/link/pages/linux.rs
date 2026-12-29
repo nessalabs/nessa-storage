@@ -16,6 +16,8 @@ use nix::sys::{
 
 const MIB: u64 = 1024 * 1024;
 const MAX_ENTRIES: usize = 65_536;
+const MAX_PREDECESSORS: usize = 8;
+const MAX_PIECES: usize = 4;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct Key {
@@ -30,6 +32,31 @@ struct Entry {
     len: usize,
     generation: u64,
     file_size: u64,
+}
+
+impl Entry {
+    fn same_file_state(self, other: Self) -> bool {
+        self.generation == other.generation && self.file_size == other.file_size
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Piece {
+    key: Key,
+    entry: Entry,
+    end: u64,
+}
+
+impl Piece {
+    fn at(key: Key, entry: Entry, offset: u64, requested_end: u64) -> Option<Self> {
+        let stored_end = key.offset.checked_add(u64::try_from(entry.len).ok()?)?;
+        let end = stored_end.min(requested_end).min(entry.file_size);
+        (key.offset <= offset && offset < end).then_some(Self { key, entry, end })
+    }
+
+    fn covers(self, requested_end: u64) -> bool {
+        self.end == requested_end.min(self.entry.file_size)
+    }
 }
 
 pub(super) struct MemfdPages<F = Memfd> {
@@ -94,48 +121,92 @@ impl<F: PageFile> MemfdPages<F> {
 
         start
     }
+
+    fn find_piece(
+        &self,
+        ino: u64,
+        offset: u64,
+        requested_end: u64,
+        file_state: Option<Entry>,
+    ) -> Option<Piece> {
+        let lower = Key {
+            ino,
+            offset: 0,
+            size: 0,
+        };
+        let upper = Key {
+            ino,
+            offset,
+            size: u32::MAX,
+        };
+        let mut partial: Option<Piece> = None;
+        for (&key, &entry) in self
+            .entries
+            .range(lower..=upper)
+            .rev()
+            .take(MAX_PREDECESSORS)
+        {
+            if file_state.is_some_and(|expected| !entry.same_file_state(expected)) {
+                continue;
+            }
+            let Some(piece) = Piece::at(key, entry, offset, requested_end) else {
+                continue;
+            };
+            if piece.covers(requested_end) {
+                return Some(piece);
+            }
+            if partial.is_none_or(|best| piece.end > best.end) {
+                partial = Some(piece);
+            }
+        }
+        partial
+    }
 }
 
 impl<F: PageFile> PageCache for MemfdPages<F> {
     fn get(&mut self, ino: u64, offset: u64, size: u32) -> Option<Page> {
-        let requested_end = offset.checked_add(u64::from(size))?;
-        if size as usize > MAX_IO {
+        if size == 0 || size as usize > MAX_IO {
             return None;
         }
-
+        let requested_end = offset.checked_add(u64::from(size))?;
         let exact = Key { ino, offset, size };
-        let (key, entry) = if let Some(&entry) = self.entries.get(&exact) {
-            (exact, entry)
-        } else {
-            let upper = Key {
-                size: u32::MAX,
-                ..exact
-            };
-            let (&key, &entry) = self.entries.range(..=upper).next_back()?;
-            if key.ino != ino {
+        let first = self
+            .entries
+            .get(&exact)
+            .and_then(|&entry| Piece::at(exact, entry, offset, requested_end))
+            .filter(|piece| piece.covers(requested_end))
+            .or_else(|| self.find_piece(ino, offset, requested_end, None))?;
+
+        let end = requested_end.min(first.entry.file_size);
+        let mut pieces = [first; MAX_PIECES];
+        let mut piece_count = 1;
+        let mut next = first.end;
+        while next < end {
+            let slot = pieces.get_mut(piece_count)?;
+            *slot = self.find_piece(ino, next, end, Some(first.entry))?;
+            next = slot.end;
+            piece_count += 1;
+        }
+
+        let mut bytes = vec![0; usize::try_from(end.checked_sub(offset)?).ok()?];
+        let mut position = offset;
+        let mut dest = bytes.as_mut_slice();
+        for &piece in &pieces[..piece_count] {
+            let len = usize::try_from(piece.end.checked_sub(position)?).ok()?;
+            let file_offset = (piece.entry.start % self.capacity)
+                .checked_add(position.checked_sub(piece.key.offset)?)?;
+            let (target, rest) = dest.split_at_mut_checked(len)?;
+            if self.file.read_page(target, file_offset).is_err() {
+                self.entries.remove(&piece.key);
                 return None;
             }
-            (key, entry)
-        };
-        let len = usize::try_from(requested_end.min(entry.file_size).checked_sub(offset)?).ok()?;
-        let start = usize::try_from(offset - key.offset).ok()?;
-        if len == 0 || start.checked_add(len)? > entry.len {
-            return None;
-        }
-
-        let mut bytes = vec![0; len];
-        if self
-            .file
-            .read_page(&mut bytes, entry.start % self.capacity + start as u64)
-            .is_err()
-        {
-            self.entries.remove(&key);
-            return None;
+            position = piece.end;
+            dest = rest;
         }
 
         Some(Page {
-            generation: entry.generation,
-            file_size: entry.file_size,
+            generation: first.entry.generation,
+            file_size: first.entry.file_size,
             bytes,
         })
     }

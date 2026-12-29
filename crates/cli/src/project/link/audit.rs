@@ -10,7 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use nessa_storage_project::coordinated::{Fault, Request, direct::DirectRequest};
+use nessa_storage_project::coordinated::{Fault, Request, Response, direct::DirectRequest};
 use nix::{errno::Errno, unistd::write};
 use serde::Serialize;
 
@@ -208,6 +208,21 @@ impl<'a> Session<'a> {
         self.start_operation(protocol, operation, true)
     }
 
+    pub(super) fn start_mount_request(self, request: &Request) -> io::Result<MountSpans<'a>> {
+        let operation = match request {
+            Request::Browse(_, inner) => inner,
+            request => request,
+        };
+        match operation {
+            Request::HandleBatch(operations) => operations
+                .iter()
+                .map(|operation| self.start_mount(&operation.request()))
+                .collect::<io::Result<_>>()
+                .map(MountSpans::Batch),
+            _ => self.start_mount(request).map(MountSpans::Single),
+        }
+    }
+
     pub(super) fn start_mount(self, request: &Request) -> io::Result<Span<'a>> {
         let operation = match request {
             Request::Browse(_, inner) => inner,
@@ -261,6 +276,46 @@ pub(super) enum Protocol {
     Mount,
     Direct,
     Agent,
+}
+
+pub(super) enum MountSpans<'a> {
+    Single(Span<'a>),
+    Batch(Vec<Span<'a>>),
+}
+
+impl MountSpans<'_> {
+    pub(super) fn finish(
+        self,
+        response: Option<&Result<Response, Fault>>,
+        delivery: Result<(), &io::Error>,
+    ) {
+        let execution =
+            response.map(|response| response.as_ref().map(|_| ()).map_err(|fault| *fault));
+        match self {
+            Self::Single(span) => span.finish(execution, delivery),
+            Self::Batch(spans) => {
+                let reply = match response {
+                    Some(Ok(Response::Browsed { reply, .. })) => Some(reply.as_ref()),
+                    Some(Ok(reply)) => Some(reply),
+                    _ => None,
+                };
+                if let Some(Response::Handles(replies)) = reply
+                    && replies.len() == spans.len()
+                {
+                    for (span, reply) in spans.into_iter().zip(replies) {
+                        span.finish(
+                            Some(reply.as_ref().map(|_| ()).map_err(|fault| *fault)),
+                            delivery,
+                        );
+                    }
+                } else {
+                    for span in spans {
+                        span.finish(execution, delivery);
+                    }
+                }
+            }
+        }
+    }
 }
 
 pub(super) struct Span<'a> {
@@ -384,6 +439,7 @@ fn mount_operation(request: &Request) -> &'static str {
         ReadDir { .. } => "read_dir",
         Stat => "stat",
         YieldRead => "yield_read",
+        HandleBatch(_) => "handle_batch",
         Browse(_, request) => mount_operation(request),
     }
 }

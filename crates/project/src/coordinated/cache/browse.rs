@@ -7,7 +7,7 @@ use std::{
 
 use nessa_storage_core::{MAX_FILENAME_BYTES, identity::INODE_HINT_BIT};
 
-use super::super::{Attr, ROOT, Request, Response};
+use super::super::{Attr, HandleOperation, ROOT, Request, Response};
 
 const ATTR_GENERATION_CAPACITY: usize = 512;
 const CREDIT_CAPACITY: usize = (512 * 1024) / size_of::<(u64, u64)>();
@@ -155,6 +155,20 @@ impl Browse {
         if self.epoch != Some(epoch) {
             self.clear_observations();
             self.epoch = Some(epoch);
+        }
+        if granted
+            && let (Request::HandleBatch(operations), Response::Handles(replies)) =
+                (request, response)
+        {
+            for (operation, reply) in operations.iter().zip(replies) {
+                match (operation, reply) {
+                    (HandleOperation::Open { ino }, Ok(Response::Opened { attr, handle })) => {
+                        self.opens.insert((*ino, *handle), *attr);
+                    }
+                    (HandleOperation::Close { ino, handle }, _) => self.retire_open(*ino, *handle),
+                    _ => {}
+                }
+            }
         }
         if granted
             && let (Request::Open { ino, .. }, Response::Opened { attr, handle }) =

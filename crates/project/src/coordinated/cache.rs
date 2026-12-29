@@ -11,7 +11,9 @@ use std::{ops::Range, sync::Arc, time::Duration};
 pub use self::admission::ByteAdmission;
 
 use self::stream::{Stream, Window};
-use super::{BrowseWindow, CLIENT_WINDOW, Fault, LeaseClock, Request, Response};
+use super::{
+    BrowseWindow, CLIENT_WINDOW, Fault, LeaseClock, Request, Response, valid_handle_batch,
+};
 
 /// A verified byte window and the file state it was fetched from.
 pub struct Page {
@@ -100,7 +102,9 @@ impl ReadCache {
         request: &Request,
         exchange: impl FnOnce(&Request) -> Result<Response, Fault>,
     ) -> Result<Response, Fault> {
-        if matches!(request, Request::Browse(..)) {
+        if matches!(request, Request::Browse(..))
+            || matches!(request, Request::HandleBatch(operations) if !valid_handle_batch(operations.len()))
+        {
             return Err(Fault::Invalid);
         }
         if let Some(rows) = self.listing.hit(request) {
@@ -151,21 +155,18 @@ impl ReadCache {
         }
 
         self.grant = None;
-        if let Request::Close { ino, handle } = *request {
-            self.browse.retire_open(ino, handle);
-            if self
-                .entry
-                .as_ref()
-                .is_some_and(|entry| entry.window.ino == ino && entry.window.handle == handle)
-            {
-                self.clear_read();
+        if let Request::HandleBatch(operations) = request {
+            for operation in operations {
+                self.before_exchange(&operation.request());
             }
+        } else {
+            self.before_exchange(request);
         }
         if matches!(request, Request::YieldRead) {
             self.browse.clear_opens();
         }
 
-        self.listing.before_exchange(request);
+        let batch = matches!(request, Request::HandleBatch(..));
         let window = self.browse_window;
         let timing = if request.browsable() {
             self.now().and_then(|start| {
@@ -177,12 +178,17 @@ impl ReadCache {
             None
         };
         let mut response = if let Some((start, end)) = timing {
+            let request_with_grant = Request::Browse(window, Box::new(request.clone()));
+            let response = exchange(&request_with_grant)?;
+            if batch && !request_with_grant.accepts(&response) {
+                return Err(Fault::Disconnected);
+            }
             let Response::Browsed {
                 window: returned,
                 epoch,
                 delegated,
                 reply,
-            } = exchange(&Request::Browse(window, Box::new(request.clone())))?
+            } = response
             else {
                 return Err(Fault::Disconnected);
             };
@@ -203,10 +209,28 @@ impl ReadCache {
             }
             *reply
         } else {
-            exchange(request)?
+            let response = exchange(request)?;
+            if batch && !request.accepts(&response) {
+                return Err(Fault::Disconnected);
+            }
+            response
         };
         self.listing.observe(request, &mut response);
         Ok(response)
+    }
+
+    fn before_exchange(&mut self, request: &Request) {
+        if let Request::Close { ino, handle } = *request {
+            self.browse.retire_open(ino, handle);
+            if self
+                .entry
+                .as_ref()
+                .is_some_and(|entry| entry.window.ino == ino && entry.window.handle == handle)
+            {
+                self.clear_read();
+            }
+        }
+        self.listing.before_exchange(request);
     }
 
     fn tune_browse_window(&mut self, elapsed: Duration) {

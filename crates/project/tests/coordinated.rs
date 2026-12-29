@@ -18,3 +18,6 @@ mod parallel;
 mod put_tests;
 #[path = "coordinated/writes.rs"]
 mod writes;
+
+#[path = "coordinated/reopen.rs"]
+mod reopen;

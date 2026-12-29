@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use super::*;
 
 #[derive(Default)]
-struct Pages(HashMap<(u64, u64, u32), Page>);
+pub(super) struct Pages(HashMap<(u64, u64, u32), Page>);
 
 impl PageCache for Pages {
     fn get(&mut self, ino: u64, offset: u64, size: u32) -> Option<Page> {

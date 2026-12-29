@@ -1,3 +1,5 @@
+mod ingestion;
+
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
@@ -22,6 +24,7 @@ struct Index {
     batches: Mutex<Vec<Vec<u8>>>,
     visit_failed: AtomicBool,
     append_failed: AtomicBool,
+    append_attempts: AtomicUsize,
     disconnect_next: Mutex<Option<Arc<AtomicBool>>>,
 }
 
@@ -37,6 +40,7 @@ impl SearchIndex for Index {
     }
 
     fn append(&self, payload: &[u8]) -> io::Result<()> {
+        self.append_attempts.fetch_add(1, Ordering::Relaxed);
         if self.append_failed.load(Ordering::Relaxed) {
             return Err(io::ErrorKind::PermissionDenied.into());
         }

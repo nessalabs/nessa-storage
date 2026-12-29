@@ -16,6 +16,7 @@ use nessa_storage_project::{
 
 use super::{codec::MAX_FRAME, server::serve_peer, *};
 
+mod handles;
 mod recall;
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(3);
@@ -893,7 +894,7 @@ fn ordinary_requests_surrender_read_permission_and_close_discards_bytes() {
 
 #[test]
 fn mixed_protocols_refuse_attach_and_never_admit_requests() {
-    for incompatible in [b"".as_slice(), b"nessa-storage-coordinator/4".as_slice()] {
+    for incompatible in [b"".as_slice(), b"nessa-storage-coordinator/5".as_slice()] {
         let fixture = Fixture::private();
         let path = fixture.0.join("rpc");
         let bound = BoundSocket::bind(&path).unwrap();

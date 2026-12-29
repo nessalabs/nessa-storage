@@ -1,4 +1,5 @@
 mod pages;
+mod reopen;
 
 use super::super::MAX_IO;
 use super::*;

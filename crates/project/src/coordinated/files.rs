@@ -255,7 +255,7 @@ impl State {
         offset: u64,
         data: &[u8],
         append: bool,
-    ) -> Result<Response, Fault> {
+    ) -> Result<Dispatch, Fault> {
         let (session, ino, handle) = key;
         if data.len() > MAX_IO {
             return Err(Fault::TooLarge);
@@ -264,6 +264,7 @@ impl State {
         if !access.write {
             return Err(Fault::BadHandle);
         }
+        let mut content = None;
         if !data.is_empty() {
             let entry = self.entry(workspace, ino)?;
             let (blob, executable) = file(&entry)?;
@@ -273,10 +274,16 @@ impl State {
                 blob: workspace.write_range(blob, offset, data)?,
                 executable,
             };
-            self.replace_file(workspace, ino, &updated)?;
+            let linked = self.replace_file(workspace, ino, &updated)?;
             self.changed(generation, [ino]);
+            if linked && let Entry::File { blob, .. } = updated {
+                content = Some((blob, offset));
+            }
         }
-        Ok(Response::Written(data.len() as u32))
+        Ok(Dispatch::Written {
+            count: data.len() as u32,
+            content,
+        })
     }
 
     pub(super) fn set_attr(
@@ -322,15 +329,16 @@ impl State {
         workspace: &Workspace,
         ino: u64,
         after: &Entry,
-    ) -> Result<(), Fault> {
+    ) -> Result<bool, Fault> {
         if let Some(path) = self.registry.path(ino)? {
             replace_linked(workspace, path, after)?;
+            Ok(true)
         } else {
             let before = self.registry.detached(ino).ok_or(Fault::Stale)?;
             let after = self.prepare_detached(Some(before), after.clone())?;
             *self.registry.detached_mut(ino).ok_or(Fault::Stale)? = after;
+            Ok(false)
         }
-        Ok(())
     }
 
     pub(super) fn prepare_detached(

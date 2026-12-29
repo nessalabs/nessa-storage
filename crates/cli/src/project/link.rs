@@ -31,7 +31,7 @@ pub(crate) use pages::page_cache;
 pub(super) use server::{serve, serve_scoped};
 pub(super) use socket::BoundSocket;
 
-const PROTOCOL_VERSION: &[u8] = b"nessa-storage-coordinator/5";
+const PROTOCOL_VERSION: &[u8] = b"nessa-storage-coordinator/6";
 pub(super) const RECALL: &[u8] = b"recall";
 const HEARTBEAT: Duration = Duration::from_secs(3);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(12);
@@ -168,6 +168,9 @@ impl Connection {
             let body = codec::encode_request(sequence, wire_request).map_err(|_| Fault::Invalid)?;
             let response = Self::exchange(stream, wire_request, &body, sequence, deadline)
                 .map_err(|_| Fault::Disconnected)?;
+            if matches!(request, Request::HandleBatch(..)) && response.is_err() {
+                return Err(Fault::Disconnected);
+            }
             next = sequence.checked_add(1);
             watch_until = response
                 .as_ref()

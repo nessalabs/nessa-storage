@@ -197,24 +197,64 @@ impl Index {
         } = built;
         let mut retained = self.retained.lock().expect("search leaf lock");
         for leaf in planned {
-            let key = leaf.key;
-            if retained.filters.contains_key(&key) {
-                continue;
-            }
             let summary = leaf.summary.expect("complete leaf summary");
-            let bytes = summary.bytes() + ENTRY_BYTES;
-            while retained.bytes > SUMMARY_BYTES - bytes {
-                let oldest = retained.order.pop_front().expect("search leaf index full");
-                let evicted = retained
-                    .filters
-                    .remove(&oldest)
-                    .expect("search leaf retained");
-                retained.bytes -= evicted.bytes() + ENTRY_BYTES;
-            }
-            retained.bytes += bytes;
-            retained.order.push_back(key);
-            retained.filters.insert(key, summary);
+            retained.insert(leaf.key, summary);
         }
+    }
+
+    pub(super) fn ingest<'a>(
+        &self,
+        parts: &[Blob],
+        changed: Range<usize>,
+        mut bytes: impl FnMut(usize) -> Option<&'a [u8]>,
+    ) {
+        for index in changed {
+            let key = Key::at(parts, index);
+            {
+                let Ok(retained) = self.retained.try_lock() else {
+                    return;
+                };
+                if retained.filters.contains_key(&key) {
+                    continue;
+                }
+            }
+            let Some(data) = bytes(index) else {
+                continue;
+            };
+            let overlap = key.next.map_or(0, |next| next.length.min(OVERLAP));
+            let tail = if overlap == 0 {
+                &[][..]
+            } else {
+                let Some(next) = bytes(index + 1) else {
+                    continue;
+                };
+                &next[..overlap]
+            };
+            let mut builder = FilterBuilder::new(key.length(OVERLAP) as u64);
+            builder.extend(data);
+            builder.extend(tail);
+            let Ok(mut retained) = self.retained.try_lock() else {
+                return;
+            };
+            retained.insert(key, builder.finish());
+        }
+    }
+}
+
+impl Retained {
+    fn insert(&mut self, key: Key, summary: Summary) {
+        if self.filters.contains_key(&key) {
+            return;
+        }
+        let bytes = summary.bytes() + ENTRY_BYTES;
+        while self.bytes > SUMMARY_BYTES - bytes {
+            let oldest = self.order.pop_front().expect("search leaf index full");
+            let evicted = self.filters.remove(&oldest).expect("search leaf retained");
+            self.bytes -= evicted.bytes() + ENTRY_BYTES;
+        }
+        self.bytes += bytes;
+        self.order.push_back(key);
+        self.filters.insert(key, summary);
     }
 }
 

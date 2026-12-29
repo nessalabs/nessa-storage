@@ -1,4 +1,5 @@
 mod hot;
+mod ingestion;
 mod persistence;
 #[cfg(test)]
 mod tests;
@@ -27,8 +28,11 @@ pub(crate) struct SearchCache {
     summaries: Mutex<Summaries>,
     pub(super) slices: slices::Index,
     pub(super) leaves: leaves::Index,
+    pub(super) groups: super::groups::Index,
     pub(super) parallel_scan: AtomicBool,
     flushing: AtomicBool,
+    background_append_failed: AtomicBool,
+    ingesting: AtomicBool,
 }
 
 struct Summaries {
@@ -171,12 +175,16 @@ impl Summaries {
                 .map_or(SummaryCheck::Reuse, SummaryCheck::Decided);
         }
 
-        let bytes = Builder::bytes_for(content.size);
-        if self.fits(bytes) && (!self.pressured(bytes) || self.admission.admit_miss(bytes as u64)) {
+        if self.admit_summary(content) {
             SummaryCheck::Build
         } else {
             SummaryCheck::Read
         }
+    }
+
+    fn admit_summary(&mut self, content: &Content) -> bool {
+        let bytes = Builder::bytes_for(content.size);
+        self.fits(bytes) && (!self.pressured(bytes) || self.admission.admit_miss(bytes as u64))
     }
 
     fn insert(&mut self, content: Content, summary: Summary) {

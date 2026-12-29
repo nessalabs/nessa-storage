@@ -1,6 +1,6 @@
 use crate::CHUNK_BYTES;
 
-const GRAM_BYTES: usize = 5;
+pub(super) const GRAM_BYTES: usize = 5;
 const GRAM_MASK: u64 = (1 << (GRAM_BYTES * 8)) - 1;
 const MAX_GRAM_PROBES: usize = 16;
 const MAX_BIGRAM_PROBES: usize = 5;
@@ -27,14 +27,10 @@ struct Probe {
 
 impl Probe {
     fn gram(gram: u64) -> Self {
-        let hash = (gram ^ (gram >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        let hash = (hash ^ (hash >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        let hash = hash ^ (hash >> 31);
+        let hash = gram_hash(gram);
         Self {
             word: hash as u32,
-            bits: (1 << ((hash >> 32) & 63))
-                | (1 << ((hash >> 38) & 63))
-                | (1 << ((hash >> 44) & 63)),
+            bits: gram_bits(hash),
         }
     }
 
@@ -246,6 +242,16 @@ fn byte_bit(byte: u8) -> u64 {
     1 << (byte & 63)
 }
 
-fn roll(gram: u64, byte: u8) -> u64 {
+pub(super) fn roll(gram: u64, byte: u8) -> u64 {
     ((gram << 8) | u64::from(byte)) & GRAM_MASK
+}
+
+pub(super) fn gram_hash(gram: u64) -> u64 {
+    let hash = (gram ^ (gram >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    let hash = (hash ^ (hash >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    hash ^ (hash >> 31)
+}
+
+pub(super) fn gram_bits(hash: u64) -> u64 {
+    (1 << ((hash >> 32) & 63)) | (1 << ((hash >> 38) & 63)) | (1 << ((hash >> 44) & 63))
 }

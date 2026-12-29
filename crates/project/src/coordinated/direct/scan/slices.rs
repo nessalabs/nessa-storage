@@ -44,7 +44,44 @@ pub(super) struct Query(Option<Snapshot>);
 struct Snapshot {
     index: Arc<()>,
     generation: u64,
+    evicted: u64,
     candidates: Box<[u64]>,
+}
+
+pub(super) struct Membership {
+    index: Arc<()>,
+    oldest: u64,
+    newest: u64,
+    words: Box<[(usize, u64)]>,
+}
+
+pub(super) enum MembershipCheck {
+    Excluded,
+    Possible,
+    Evicted,
+}
+
+impl Membership {
+    pub(super) fn check(&self, query: &Query) -> MembershipCheck {
+        let Some(snapshot) = query.0.as_ref() else {
+            return MembershipCheck::Possible;
+        };
+        if !Arc::ptr_eq(&self.index, &snapshot.index) || self.newest > snapshot.generation {
+            return MembershipCheck::Possible;
+        }
+        if self.oldest <= snapshot.evicted {
+            return MembershipCheck::Evicted;
+        }
+        if self
+            .words
+            .iter()
+            .all(|&(word, mask)| snapshot.candidates[word] & mask == 0)
+        {
+            MembershipCheck::Excluded
+        } else {
+            MembershipCheck::Possible
+        }
+    }
 }
 
 impl Default for Index {
@@ -157,8 +194,36 @@ impl Index {
         Query(Some(Snapshot {
             index: self.identity.clone(),
             generation: state.generation,
+            evicted: state.generation - state.slots.len() as u64,
             candidates,
         }))
+    }
+
+    pub(super) fn membership(&self, contents: &[Content]) -> Option<Membership> {
+        let state = self.state.lock().expect("search slices lock");
+        let mut words = [0u64; SLOT_WORDS];
+        let mut oldest = u64::MAX;
+        let mut newest = 0;
+        for content in contents {
+            if content.size() < GRAM_BYTES as u64 {
+                continue;
+            }
+            let &slot = state.by_content.get(content)?;
+            let generation = state.slots[slot].generation;
+            oldest = oldest.min(generation);
+            newest = newest.max(generation);
+            words[word(slot)] |= bit(slot);
+        }
+        (newest != 0).then(|| Membership {
+            index: self.identity.clone(),
+            oldest,
+            newest,
+            words: words
+                .into_iter()
+                .enumerate()
+                .filter(|&(_, mask)| mask != 0)
+                .collect(),
+        })
     }
 
     pub(super) fn excludes(&self, query: &Query, content: Content) -> bool {

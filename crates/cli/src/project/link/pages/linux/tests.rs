@@ -1,3 +1,5 @@
+use std::cell::RefCell;
+
 use super::*;
 use crate::project::link::page_cache;
 
@@ -275,6 +277,127 @@ fn contained_range_preserves_the_source_generation_and_eof() {
     assert!(cache.get(4, 17, 8).is_none());
 }
 
+#[test]
+fn spec_resident_001_overlap() {
+    let mut cache = MemfdPages::new(FakeFile::new(32), 32);
+    cache.insert(1, 0, 12, &page(1, 16, b"ABCDEFGHIJKL"));
+    cache.insert(1, 3, 1, &page(1, 16, b"D"));
+    cache.insert(1, 5, 4, &page(2, 16, b"wxyz"));
+
+    let hit = cache.get(1, 5, 7).unwrap();
+    assert_eq!(hit.bytes, b"FGHIJKL");
+    assert_eq!((hit.generation, hit.file_size), (1, 16));
+    assert_eq!(*cache.file.read_offsets.borrow(), [5]);
+
+    let hit = cache.get(1, 5, 4).unwrap();
+    assert_eq!(hit.bytes, b"wxyz");
+    assert_eq!(hit.generation, 2);
+}
+
+#[test]
+fn spec_resident_001_crossing() {
+    let mut cache = MemfdPages::new_memfd(1);
+    cache.insert(1, 8, 4, &page(7, 16, b"IJKL"));
+    cache.insert(1, 0, 4, &page(7, 16, b"ABCD"));
+    cache.insert(1, 12, 4, &page(7, 16, b"MNOP"));
+    cache.insert(1, 3, 5, &page(7, 16, b"DEFGH"));
+
+    let hit = cache.get(1, 2, 12).unwrap();
+    assert_eq!(hit.bytes, b"CDEFGHIJKLMN");
+    assert_eq!((hit.generation, hit.file_size), (7, 16));
+}
+
+#[test]
+fn spec_resident_001_eof() {
+    let mut cache = MemfdPages::new(FakeFile::new(16), 16);
+    cache.insert(1, 0, 4, &page(4, 7, b"ABCD"));
+    cache.insert(1, 4, 8, &page(4, 7, b"EFG"));
+
+    let hit = cache.get(1, 2, 12).unwrap();
+    assert_eq!(hit.bytes, b"CDEFG");
+    assert_eq!((hit.generation, hit.file_size), (4, 7));
+    assert!(cache.get(1, 7, 1).is_none());
+
+    let offset = u64::MAX - 4;
+    cache.insert(2, offset, 2, &page(4, u64::MAX, b"WX"));
+    cache.insert(2, offset + 2, 2, &page(4, u64::MAX, b"YZ"));
+    assert_eq!(cache.get(2, offset + 1, 3).unwrap().bytes, b"XYZ");
+    assert!(cache.get(2, offset + 1, 4).is_none());
+}
+
+#[test]
+fn spec_resident_002_identity() {
+    for (ino, offset, generation, file_size) in [
+        (2, 4, 1, 12),
+        (1, 4, 2, 12),
+        (1, 3, 2, 12),
+        (1, 4, 1, 10),
+        (1, 5, 1, 12),
+    ] {
+        let mut cache = MemfdPages::new(FakeFile::new(16), 16);
+        cache.insert(1, 0, 4, &page(1, 12, b"ABCD"));
+        cache.insert(ino, offset, 4, &page(generation, file_size, b"EFGH"));
+
+        assert!(cache.get(1, 0, 8).is_none());
+        assert!(cache.file.read_offsets.borrow().is_empty());
+    }
+}
+
+#[test]
+fn spec_resident_002_bounds() {
+    let mut cache = MemfdPages::new(FakeFile::new(32), 32);
+    cache.insert(1, 0, 16, &page(1, 16, b"ABCDEFGHIJKLMNOP"));
+    for offset in 1..MAX_PREDECESSORS as u64 {
+        cache.insert(1, offset, 1, &page(1, 16, &[b'A' + offset as u8]));
+    }
+    assert_eq!(cache.get(1, 7, 4).unwrap().bytes, b"HIJK");
+    cache.insert(1, 8, 1, &page(1, 16, b"I"));
+    cache.file.read_offsets.borrow_mut().clear();
+    assert!(cache.get(1, 8, 4).is_none());
+
+    for offset in 0..=MAX_PIECES as u64 {
+        cache.insert(2, offset, 1, &page(1, 8, &[b'A' + offset as u8]));
+    }
+    assert!(cache.get(2, 0, MAX_PIECES as u32 + 1).is_none());
+    assert!(cache.get(2, 0, 0).is_none());
+    assert!(cache.get(2, 0, MAX_IO as u32 + 1).is_none());
+    assert!(cache.file.read_offsets.borrow().is_empty());
+    assert_eq!(cache.get(2, 0, MAX_PIECES as u32).unwrap().bytes, b"ABCD");
+}
+
+#[test]
+fn spec_resident_002_eviction() {
+    let mut cache = MemfdPages::new(FakeFile::new(8), 8);
+    cache.insert(1, 0, 4, &page(1, 8, b"ABCD"));
+    cache.insert(1, 4, 4, &page(1, 8, b"EFGH"));
+    assert_eq!(cache.get(1, 0, 8).unwrap().bytes, b"ABCDEFGH");
+
+    cache.insert(2, 0, 4, &page(1, 4, b"IJKL"));
+    cache.file.read_offsets.borrow_mut().clear();
+    assert!(cache.get(1, 0, 8).is_none());
+    assert!(cache.file.read_offsets.borrow().is_empty());
+    assert_eq!(cache.get(1, 4, 4).unwrap().bytes, b"EFGH");
+    assert_eq!(cache.get(2, 0, 4).unwrap().bytes, b"IJKL");
+}
+
+#[test]
+fn spec_resident_002_failure() {
+    let mut cache = MemfdPages::new(FakeFile::new(8), 8);
+    cache.insert(1, 0, 4, &page(1, 8, b"ABCD"));
+    cache.insert(1, 4, 4, &page(1, 8, b"EFGH"));
+    cache.file.fail_read_at = Some(4);
+
+    assert!(cache.get(1, 0, 8).is_none());
+    assert_eq!(*cache.file.read_offsets.borrow(), [0, 4]);
+
+    cache.file.fail_read_at = None;
+    cache.file.read_offsets.borrow_mut().clear();
+    assert!(cache.get(1, 0, 8).is_none());
+    assert!(cache.get(1, 4, 4).is_none());
+    assert!(cache.file.read_offsets.borrow().is_empty());
+    assert_eq!(cache.get(1, 0, 4).unwrap().bytes, b"ABCD");
+}
+
 fn page(generation: u64, file_size: u64, bytes: &[u8]) -> Page {
     Page {
         generation,
@@ -286,6 +409,8 @@ fn page(generation: u64, file_size: u64, bytes: &[u8]) -> Page {
 struct FakeFile {
     bytes: Vec<u8>,
     fail_reads: bool,
+    fail_read_at: Option<usize>,
+    read_offsets: RefCell<Vec<usize>>,
     fail_writes: bool,
 }
 
@@ -294,6 +419,8 @@ impl FakeFile {
         Self {
             bytes: vec![0; capacity],
             fail_reads: false,
+            fail_read_at: None,
+            read_offsets: RefCell::default(),
             fail_writes: false,
         }
     }
@@ -302,7 +429,8 @@ impl FakeFile {
 impl PageFile for FakeFile {
     fn read_page(&self, bytes: &mut [u8], offset: u64) -> io::Result<()> {
         let offset = offset as usize;
-        if self.fail_reads {
+        self.read_offsets.borrow_mut().push(offset);
+        if self.fail_reads || self.fail_read_at == Some(offset) {
             bytes[0] = self.bytes[offset];
             return Err(ErrorKind::UnexpectedEof.into());
         }

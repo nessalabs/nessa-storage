@@ -1,4 +1,5 @@
 mod cache;
+mod groups;
 mod leaves;
 mod matcher;
 mod parallel;
@@ -43,6 +44,7 @@ pub(super) fn run(
                 cache,
                 query: cache.query(needle),
                 needle,
+                group_query: OnceLock::new(),
                 slice_query: OnceLock::new(),
                 matcher: Matcher::new(needle),
                 probes: OnceLock::new(),
@@ -139,6 +141,7 @@ struct Search<'a> {
     cache: &'a SearchCache,
     query: Arc<()>,
     needle: &'a [u8],
+    group_query: OnceLock<groups::Query>,
     slice_query: OnceLock<slices::Query>,
     matcher: Matcher<'a>,
     probes: OnceLock<Probes>,
@@ -198,7 +201,17 @@ impl Search<'_> {
                 });
                 let mut plan = ReadPlan::new(group.len() == 1);
                 let eager_signature = group.len() <= EAGER_SIGNATURE_EXPLICIT_FILES;
-                self.files(files, &mut plan, eager_signature, true, pool, output)?;
+                self.files(
+                    files,
+                    &mut plan,
+                    ScanWindow {
+                        eager_signature,
+                        complete: true,
+                        training: None,
+                    },
+                    pool,
+                    output,
+                )?;
             }
         }
         Ok(())
@@ -213,8 +226,27 @@ impl Search<'_> {
     ) -> Result<(), Fault> {
         let mut start = prefix.to_owned();
         let mut plan = ReadPlan::new(false);
+        let query = self
+            .group_query
+            .get_or_init(|| groups::Query::new(self.needle));
         loop {
             output.check()?;
+            let missing = match self
+                .cache
+                .groups
+                .lookup(view, prefix, &start, query, || self.slice_query())
+            {
+                groups::Lookup::Missing => true,
+                groups::Lookup::Possible => false,
+                groups::Lookup::Excluded(next) => {
+                    plan.record_excluded_group();
+                    let Some(next) = next else {
+                        return Ok(());
+                    };
+                    start = next;
+                    continue;
+                }
+            };
             let entries = view.scan_prefix(&start, prefix, WINDOW)?;
             let files = entries.iter().filter_map(|(path, entry)| match entry {
                 Entry::File { blob, .. } => Some((path.as_str(), blob)),
@@ -222,19 +254,38 @@ impl Search<'_> {
             });
             let single_file =
                 start == prefix && entries.len() < WINDOW && files.clone().nth(1).is_none();
+            let complete = entries.len() < WINDOW;
+            let training = if missing && files.clone().nth(groups::MIN_FILES - 1).is_some() {
+                let bytes = files
+                    .clone()
+                    .fold(0u64, |bytes, (_, blob)| bytes.saturating_add(blob.size()));
+                self.cache.groups.train(bytes)
+            } else {
+                None
+            };
             self.files(
                 files,
                 &mut plan,
-                single_file,
-                entries.len() < WINDOW,
+                ScanWindow {
+                    eager_signature: single_file,
+                    complete,
+                    training: training.as_ref(),
+                },
                 pool,
                 output,
             )?;
-            if entries.len() < WINDOW {
-                return Ok(());
+            let next = (!complete).then(|| {
+                let last = entries.into_keys().next_back().expect("full scan window");
+                exclusive_start(last)
+            });
+            if let Some(training) = training {
+                output.check()?;
+                training.publish(view, prefix, &start, next.clone(), &self.cache.slices);
             }
-            let last = entries.into_keys().next_back().expect("full scan window");
-            start = exclusive_start(last);
+            let Some(next) = next else {
+                return Ok(());
+            };
+            start = next;
         }
     }
 
@@ -242,8 +293,7 @@ impl Search<'_> {
         &'env self,
         mut files: impl Iterator<Item = (&'file str, &'file Blob)> + Clone,
         plan: &mut ReadPlan,
-        eager_signature: bool,
-        complete: bool,
+        window: ScanWindow<'_>,
         pool: &mut Pool<'_, 'env>,
         output: &mut dyn Output,
     ) -> Result<(), Fault> {
@@ -251,7 +301,7 @@ impl Search<'_> {
         let mut first_candidate = true;
         while let Some((path, blob)) = files.next() {
             output.check()?;
-            let mut candidate = match self.prepare(path, blob, &mut batch, eager_signature) {
+            let mut candidate = match self.prepare(path, blob, &mut batch, &window) {
                 Ok(Prepared::Decided(found)) => {
                     plan.record_no_read();
                     batch.decided(path, found, output)?;
@@ -269,7 +319,7 @@ impl Search<'_> {
             };
             let leading = std::mem::take(&mut first_candidate);
             let span = candidate.parallel_span();
-            candidate.exact = self.exact_read(plan, leading, span, files.clone(), complete);
+            candidate.exact = self.exact_read(plan, leading, span, files.clone(), window.complete);
             if let Some(span) = span
                 && pool.available()
             {
@@ -355,12 +405,18 @@ impl Search<'_> {
         path: &'file str,
         blob: &Blob,
         batch: &mut Batch<'file>,
-        eager_signature: bool,
+        window: &ScanWindow<'_>,
     ) -> Result<Prepared, Fault> {
         let read = ReadView::new(blob)?;
         let content = Content::new(blob)?;
+        if let Some(training) = window.training {
+            training.record(content);
+        }
         if let Some(found) = self.cache.get(&self.query, &content) {
             validate_local(blob)?;
+            if let Some(training) = window.training {
+                training.require(content);
+            }
             return Ok(Prepared::Decided(found));
         }
         if batch.reuse(path, blob, content)? {
@@ -374,6 +430,9 @@ impl Search<'_> {
         let (build_summary, reuse) = match summary {
             SummaryCheck::Decided(found) => {
                 validate_local(blob)?;
+                if let Some(training) = window.training {
+                    training.require(content);
+                }
                 self.cache.insert(&self.query, content, found);
                 return Ok(Prepared::Decided(found));
             }
@@ -382,22 +441,22 @@ impl Search<'_> {
             SummaryCheck::Build => (true, false),
         };
         Ok(Prepared::Verify(Candidate {
-            blob: blob.clone(),
             read,
             content,
             build_summary,
-            build_signature: eager_signature || reuse,
+            build_signature: window.eager_signature || reuse,
+            group: window.training.and_then(|training| training.file(content)),
             exact: false,
         }))
     }
 
     fn verify(
         &self,
-        candidate: Candidate,
+        mut candidate: Candidate,
         mut check: impl FnMut() -> Result<(), Fault>,
     ) -> Result<Verified, Fault> {
-        let blob = &candidate.blob;
         let read = &candidate.read;
+        let blob = read.blob();
         if matches!(blob, Blob::Chunks { .. }) {
             check()?;
             let mut validated_local = false;
@@ -417,6 +476,9 @@ impl Search<'_> {
                     validate_local(blob)?;
                 }
                 check()?;
+                if let Some(file) = candidate.group.take() {
+                    file.abandon();
+                }
                 return Ok(Verified {
                     found,
                     read: validated_local,
@@ -425,7 +487,8 @@ impl Search<'_> {
             }
         }
 
-        let mut builders = self.builders_for(&candidate);
+        let group = candidate.group.take();
+        let mut builders = self.builders_for(&candidate, group);
         let mut offset = 0;
         let mut matched = 0;
         let mut found = false;
@@ -452,12 +515,13 @@ impl Search<'_> {
         })
     }
 
-    fn verify_stored(&self, candidate: Candidate, bytes: &[u8]) -> Result<Verified, Fault> {
+    fn verify_stored(&self, mut candidate: Candidate, bytes: &[u8]) -> Result<Verified, Fault> {
         let Some(span) = candidate.parallel_span() else {
             return Err(Fault::Io);
         };
         verify_size(span.size, bytes.len())?;
-        let mut builders = self.builders_for(&candidate);
+        let group = candidate.group.take();
+        let mut builders = self.builders_for(&candidate, group);
         builders.extend(bytes);
         let mut matched = 0;
         Ok(Verified {
@@ -467,13 +531,13 @@ impl Search<'_> {
         })
     }
 
-    fn builders_for(&self, candidate: &Candidate) -> Builders {
+    fn builders_for(&self, candidate: &Candidate, group: Option<groups::File>) -> Builders {
+        let blob = candidate.read.blob();
         let mut builders = Builders {
-            summary: candidate
-                .build_summary
-                .then(|| Builder::new(candidate.blob.size())),
+            summary: candidate.build_summary.then(|| Builder::new(blob.size())),
             signature: None,
-            leaves: self.cache.leaves.builder(&candidate.blob),
+            group: group.map(|file| file.builder(candidate.content)),
+            leaves: self.cache.leaves.builder(blob),
         };
         if candidate.build_signature {
             builders.signature = self.cache.slices.builder(candidate.content);
@@ -517,9 +581,19 @@ impl ReadPlan {
         self.decided = self.decided.saturating_add(1);
     }
 
+    fn record_excluded_group(&mut self) {
+        self.decided = self.decided.max(SPARSE_DECISIONS);
+    }
+
     fn record_read(&mut self) {
         self.decided = 0;
     }
+}
+
+struct ScanWindow<'a> {
+    eager_signature: bool,
+    complete: bool,
+    training: Option<&'a groups::Training<'a>>,
 }
 
 enum Prepared {
@@ -529,17 +603,17 @@ enum Prepared {
 }
 
 struct Candidate {
-    blob: Blob,
     read: ReadView,
     content: Content,
     build_summary: bool,
     build_signature: bool,
+    group: Option<groups::File>,
     exact: bool,
 }
 
 impl Candidate {
     fn parallel_span(&self) -> Option<Span> {
-        match self.blob {
+        match *self.read.blob() {
             Blob::Stored(span) if (1..=MAX_IO as u64).contains(&span.size) => Some(span),
             _ => None,
         }
@@ -555,6 +629,7 @@ struct Verified {
 struct Builders {
     summary: Option<Builder>,
     signature: Option<slices::Builder>,
+    group: Option<groups::Builder>,
     leaves: Option<leaves::Builder>,
 }
 
@@ -566,12 +641,18 @@ impl Builders {
         if let Some(signature) = &mut self.signature {
             signature.extend(bytes);
         }
+        if let Some(group) = &mut self.group {
+            group.extend(bytes);
+        }
         if let Some(leaves) = &mut self.leaves {
             leaves.extend(bytes);
         }
     }
 
     fn finish(self) -> Built {
+        if let Some(group) = self.group {
+            group.finish();
+        }
         Built {
             summary: self.summary.map(Builder::finish),
             signature: self.signature.map(slices::Builder::finish),

@@ -79,7 +79,20 @@ impl SearchCache {
     pub(crate) fn flush(
         &self,
         index: Option<&dyn SearchIndex>,
+        progress: impl FnMut() -> Result<(), Fault>,
+    ) -> Result<(), Fault> {
+        self.flush_batches(index, progress, false)
+    }
+
+    pub(crate) fn flush_pending(&self, index: Option<&dyn SearchIndex>) {
+        let _ = self.flush_batches(index, || Ok(()), true);
+    }
+
+    fn flush_batches(
+        &self,
+        index: Option<&dyn SearchIndex>,
         mut progress: impl FnMut() -> Result<(), Fault>,
+        background: bool,
     ) -> Result<(), Fault> {
         let Some(index) = index else {
             return Ok(());
@@ -92,6 +105,9 @@ impl SearchCache {
             return Ok(());
         }
         let _flushing = Flushing(&self.flushing);
+        if background && self.background_append_failed.load(Ordering::Relaxed) {
+            return Ok(());
+        }
         let latest = self
             .summaries
             .lock()
@@ -100,7 +116,8 @@ impl SearchCache {
             .latest;
         let slice_generation = self.slices.generation();
         let mut batch = Vec::new();
-        loop {
+        let limit = if background { 1 } else { usize::MAX };
+        for _ in 0..limit {
             self.summaries
                 .lock()
                 .expect("search summaries lock")
@@ -119,12 +136,14 @@ impl SearchCache {
                 return Ok(());
             }
             if index.append(&batch).is_err() {
+                self.background_append_failed.store(true, Ordering::Relaxed);
                 return Ok(());
             }
             self.slices.mark_flushed(through);
             progress()?;
             batch.clear();
         }
+        Ok(())
     }
 }
 

@@ -1,7 +1,7 @@
 use std::ffi::OsStr;
 use std::io;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 #[cfg(target_os = "linux")]
@@ -11,25 +11,27 @@ use fuser::{
     OpenFlags, RenameFlags,
 };
 use nessa_storage_project::coordinated::{
-    Access, Attr, Client, Fault, Kind, MAX_IO, Request, Response,
+    Access, Attr, Client, Fault, HandleOperation, Kind, MAX_IO, Request, Response,
 };
 
+use self::queue::{Action, Queue};
 use super::{Attributes, BLOCK_SIZE, MountHost, native, prepare_mountpoint};
 
 mod filesystem;
+mod queue;
 #[cfg(test)]
 mod tests;
 
 pub(crate) fn mount_coordinated(client: Arc<dyn Client>, mountpoint: &Path) -> io::Result<()> {
     let mountpoint = prepare_mountpoint(mountpoint)?;
-    let fenced = Arc::new(Mutex::new(false));
+    let queue = Arc::new(Queue::default());
     let filesystem = Coordinated {
         client,
         attributes: native::Native.attributes(),
-        fenced: fenced.clone(),
+        queue: queue.clone(),
     };
     native::serve(filesystem, &mountpoint, &config(), || Ok(()))?;
-    if *fenced.lock().unwrap() {
+    if queue.fenced() {
         return Err(io::Error::from_raw_os_error(libc::EIO));
     }
     Ok(())
@@ -75,7 +77,7 @@ fn init_config(config: &mut KernelConfig) -> io::Result<()> {
 struct Coordinated {
     client: Arc<dyn Client>,
     attributes: Attributes,
-    fenced: Arc<Mutex<bool>>,
+    queue: Arc<Queue>,
 }
 
 impl Coordinated {
@@ -84,21 +86,20 @@ impl Coordinated {
         request: Request,
         project: impl FnOnce(Response) -> Option<T>,
     ) -> Result<T, Errno> {
-        let mut fenced = self.fenced.lock().unwrap();
-        if *fenced {
-            return Err(Errno::EIO);
-        }
-        match self.client.call(&request) {
-            Ok(response) if request.accepts(&response) => {
-                if let Some(value) = project(response) {
-                    return Ok(value);
-                }
-            }
-            Ok(_) | Err(Fault::Disconnected) => {}
-            Err(fault) => return Err(errno(fault)),
-        }
-        *fenced = true;
-        Err(Errno::EIO)
+        self.submit(Action::Request(request), project)
+    }
+
+    fn submit<T>(
+        &self,
+        action: Action,
+        project: impl FnOnce(Response) -> Option<T>,
+    ) -> Result<T, Errno> {
+        project(
+            self.queue
+                .call(self.client.as_ref(), action)
+                .map_err(errno)?,
+        )
+        .ok_or(Errno::EIO)
     }
 
     fn done(&self, request: Request) -> Result<(), Errno> {
@@ -177,11 +178,16 @@ impl Coordinated {
     }
 
     fn open(&self, ino: INodeNo, flags: OpenFlags) -> Result<FileHandle, Errno> {
-        self.opened(Request::Open {
-            ino: ino.0,
-            access: access(flags)?,
+        let access = access(flags)?;
+        let action = if read_only(access) {
+            Action::Handle(HandleOperation::Open { ino: ino.0 })
+        } else {
+            Action::Request(Request::Open { ino: ino.0, access })
+        };
+        self.submit(action, |response| match response {
+            Response::Opened { handle, .. } => Some(FileHandle(handle)),
+            _ => None,
         })
-        .map(|(_, handle)| handle)
     }
 
     fn opendir(&self, ino: INodeNo) -> Result<FileHandle, Errno> {
@@ -257,10 +263,22 @@ impl Coordinated {
     }
 
     fn flush(&self) -> Result<(), Errno> {
-        if *self.fenced.lock().unwrap() {
-            return Err(Errno::EIO);
+        self.submit(Action::Flush, |response| {
+            matches!(response, Response::Done).then_some(())
+        })
+    }
+
+    fn release(&self, ino: INodeNo, handle: FileHandle, flags: OpenFlags) -> Result<(), Errno> {
+        if access(flags).is_ok_and(read_only) {
+            return self.submit(
+                Action::Handle(HandleOperation::Close {
+                    ino: ino.0,
+                    handle: handle.0,
+                }),
+                |response| matches!(response, Response::Done).then_some(()),
+            );
         }
-        Ok(())
+        self.close(ino, handle)
     }
 
     fn close(&self, ino: INodeNo, handle: FileHandle) -> Result<(), Errno> {
@@ -419,6 +437,10 @@ fn access(flags: OpenFlags) -> Result<Access, Errno> {
         write,
         truncate: flags.0 & libc::O_TRUNC != 0,
     })
+}
+
+fn read_only(access: Access) -> bool {
+    access.read && !access.write && !access.truncate
 }
 
 fn executable(mode: u32) -> bool {

@@ -1,4 +1,6 @@
 mod cost;
+#[path = "groups/scenarios.rs"]
+mod group_scenarios;
 mod index;
 mod selective;
 

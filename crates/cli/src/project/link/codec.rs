@@ -3,7 +3,8 @@ use std::str;
 
 use nessa_storage_core::{MAX_FILENAME_BYTES, validate_filename};
 use nessa_storage_project::coordinated::{
-    Access, Attr, BrowseWindow, Fault, Kind, Lock, MAX_IO, Request, Response, Row, WINDOW,
+    Access, Attr, BrowseWindow, Fault, HandleOperation, Kind, Lock, MAX_HANDLE_BATCH, MAX_IO,
+    Request, Response, Row, WINDOW, valid_handle_batch,
 };
 
 const ID_BYTES: usize = size_of::<u64>();
@@ -16,7 +17,10 @@ const MAX_ROWS_FRAME: usize =
     HEADER_BYTES + LENGTH_BYTES + WINDOW * (ID_BYTES + 1 + LENGTH_BYTES + MAX_FILENAME_BYTES);
 const MAX_DIRECTORY_FRAME: usize = MAX_ROWS_FRAME + ATTR_BYTES + ID_BYTES + 1;
 const MAX_BROWSE_REQUEST: usize = 1 + ID_BYTES + LENGTH_BYTES + MAX_FILENAME_BYTES;
+const _: () = assert!(2 + MAX_HANDLE_BATCH * (1 + 2 * ID_BYTES) <= MAX_BROWSE_REQUEST);
+const _: () = assert!(MAX_HANDLE_BATCH <= u8::MAX as usize);
 const MAX_BROWSE_REPLY: usize = MAX_DIRECTORY_FRAME - ID_BYTES;
+const _: () = assert!(2 + MAX_HANDLE_BATCH * (2 + ATTR_BYTES + ID_BYTES) <= MAX_BROWSE_REPLY);
 const MAX_BROWSED_FRAME: usize = HEADER_BYTES + 1 + ID_BYTES + 1 + LENGTH_BYTES + MAX_BROWSE_REPLY;
 pub(super) const MAX_FRAME: usize = if MAX_WRITE_FRAME > MAX_BROWSED_FRAME {
     MAX_WRITE_FRAME
@@ -45,6 +49,7 @@ mod request_tag {
     pub(super) const READ: u8 = 18;
     pub(super) const YIELD_READ: u8 = 19;
     pub(super) const BROWSE: u8 = 20;
+    pub(super) const HANDLE_BATCH: u8 = 21;
 }
 
 mod response_tag {
@@ -58,6 +63,7 @@ mod response_tag {
     pub(super) const DATA: u8 = 136;
     pub(super) const DIRECTORY: u8 = 137;
     pub(super) const BROWSED: u8 = 138;
+    pub(super) const HANDLES: u8 = 139;
 }
 
 pub(super) fn encode_request(sequence: u64, value: &Request) -> io::Result<Vec<u8>> {
@@ -233,6 +239,23 @@ fn write_request(writer: &mut Writer, value: &Request) -> io::Result<()> {
         }
         Stat => writer.byte(request_tag::STAT),
         YieldRead => writer.byte(request_tag::YIELD_READ),
+        HandleBatch(operations) => {
+            writer.byte(request_tag::HANDLE_BATCH);
+            write_batch_count(writer, operations.len())?;
+            for operation in operations {
+                match operation {
+                    HandleOperation::Open { ino } => {
+                        writer.byte(request_tag::OPEN);
+                        writer.id(*ino)?;
+                    }
+                    HandleOperation::Close { ino, handle } => {
+                        writer.byte(request_tag::CLOSE);
+                        writer.id(*ino)?;
+                        writer.id(*handle)?;
+                    }
+                }
+            }
+        }
         Browse(..) => return Err(invalid_message()),
     }
     Ok(())
@@ -365,6 +388,22 @@ fn read_request(reader: &mut Reader<'_>, tag: u8) -> io::Result<Request> {
         },
         request_tag::STAT => Stat,
         request_tag::YIELD_READ => YieldRead,
+        request_tag::HANDLE_BATCH => {
+            let count = read_batch_count(reader)?;
+            let operations = (0..count)
+                .map(|_| {
+                    Ok(match reader.byte()? {
+                        request_tag::OPEN => HandleOperation::Open { ino: reader.id()? },
+                        request_tag::CLOSE => HandleOperation::Close {
+                            ino: reader.id()?,
+                            handle: reader.id()?,
+                        },
+                        _ => return Err(invalid_frame()),
+                    })
+                })
+                .collect::<io::Result<_>>()?;
+            HandleBatch(operations)
+        }
         _ => return Err(invalid_frame()),
     })
 }
@@ -448,6 +487,23 @@ fn write_response(writer: &mut Writer, value: &Response) -> io::Result<()> {
             writer.u64(*entries);
             writer.u64(*capacity);
         }
+        Handles(replies) => {
+            writer.byte(response_tag::HANDLES);
+            write_batch_count(writer, replies.len())?;
+            for (ordinal, reply) in replies.iter().enumerate() {
+                writer.byte(ordinal as u8);
+                match reply {
+                    Ok(response @ (Response::Done | Response::Opened { .. })) => {
+                        write_response(writer, response)?;
+                    }
+                    Err(fault) if *fault != Fault::Disconnected => {
+                        writer.byte(response_tag::FAULT);
+                        writer.byte(fault_tag(*fault));
+                    }
+                    _ => return Err(invalid_message()),
+                }
+            }
+        }
         Browsed { .. } => return Err(invalid_message()),
     }
     Ok(())
@@ -489,6 +545,7 @@ fn browse_reply(reply: &Response) -> bool {
             | Response::Opened { .. }
             | Response::Directory { .. }
             | Response::Rows(_)
+            | Response::Handles(_)
     )
 }
 
@@ -523,12 +580,53 @@ fn read_response(reader: &mut Reader<'_>, tag: u8) -> io::Result<Response> {
         }
         response_tag::WRITTEN => Written(reader.length(MAX_IO)? as u32),
         response_tag::ROWS => Rows(reader.rows()?),
+        response_tag::HANDLES => {
+            let count = read_batch_count(reader)?;
+            let replies = (0..count)
+                .map(|ordinal| {
+                    if reader.byte()? != ordinal {
+                        return Err(invalid_frame());
+                    }
+                    let tag = reader.byte()?;
+                    match tag {
+                        response_tag::DONE | response_tag::OPENED => {
+                            read_response(reader, tag).map(Ok)
+                        }
+                        response_tag::FAULT => {
+                            let fault = decode_fault(reader.byte()?)?;
+                            if fault == Fault::Disconnected {
+                                return Err(invalid_frame());
+                            }
+                            Ok(Err(fault))
+                        }
+                        _ => Err(invalid_frame()),
+                    }
+                })
+                .collect::<io::Result<_>>()?;
+            Handles(replies)
+        }
         response_tag::STAT => Stat {
             entries: reader.u64()?,
             capacity: reader.u64()?,
         },
         _ => return Err(invalid_frame()),
     })
+}
+
+fn write_batch_count(writer: &mut Writer, count: usize) -> io::Result<()> {
+    if !valid_handle_batch(count) {
+        return Err(invalid_message());
+    }
+    writer.byte(count as u8);
+    Ok(())
+}
+
+fn read_batch_count(reader: &mut Reader<'_>) -> io::Result<u8> {
+    let count = reader.byte()?;
+    if !valid_handle_batch(usize::from(count)) {
+        return Err(invalid_frame());
+    }
+    Ok(count)
 }
 
 fn dot_entry(name: &str) -> bool {

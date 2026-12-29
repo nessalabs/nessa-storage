@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use nessa_storage_core::identity::{IdentityError, Registry};
 
-use crate::{Entry, Workspace, local_blob};
+use crate::{Blob, Entry, Workspace, local_blob};
 
 use super::direct::{DirectRequest, Output, SearchCache, run_scan};
 use super::directory::Directory;
@@ -42,6 +42,10 @@ struct FenceOnPanic<'a>(&'a Coordinator);
 
 pub(super) enum Dispatch {
     Reply(Response),
+    Written {
+        count: u32,
+        content: Option<(Blob, u64)>,
+    },
     Read(SelectedRead),
 }
 
@@ -123,7 +127,10 @@ impl Coordinator {
     }
 
     pub fn publish_pending(&self) -> Result<(), Fault> {
-        self.publish_through(false)
+        self.publish_through(false)?;
+        self.search_cache
+            .flush_pending(self.workspace.search_index());
+        Ok(())
     }
 
     fn publish_through(&self, drain: bool) -> Result<(), Fault> {
@@ -235,7 +242,7 @@ impl Session {
         let workspace = &coordinator.workspace;
         drop(self.start_request()?);
         let blob = workspace.write_range(&local_blob(Vec::new()), 0, data)?;
-        let _ticket = coordinator.publication_ticket()?;
+        let ticket = coordinator.publication_ticket()?;
         output.check()?;
         let mut state = self.ready_state()?;
         if workspace.has_pending_attempt() {
@@ -252,6 +259,7 @@ impl Session {
             },
             || output.check(),
         )?;
+        let content = blob.clone();
         let edited = state.put(workspace, path, blob, target);
         state.ready(workspace)?;
         edited?;
@@ -259,6 +267,8 @@ impl Session {
             coordinator.state().disconnect(self.id);
             return Err(Fault::Disconnected);
         }
+        drop(ticket);
+        coordinator.search_cache.ingest(&content, 0, data);
         output.check()?;
         drop(self.ready_state()?);
         Ok(())
@@ -298,28 +308,9 @@ impl Client for Session {
         };
         let result = state.call(workspace, self.id, operation);
         state.ready(workspace)?;
-        match result? {
-            Dispatch::Reply(reply) if ticket.is_some() => {
-                let published = self.coordinator.publish_admitted(state, true);
-                if published.is_err() && synchronous_write {
-                    self.coordinator.state().disconnect(self.id);
-                    return Err(Fault::Disconnected);
-                }
-                published.map(|()| reply)
-            }
-            Dispatch::Reply(reply) if let Some(window) = browse => {
-                let delegated = state
-                    .leases
-                    .grant(self.id, GrantScope::Directory(window))
-                    .unwrap_or(false);
-                Ok(Response::Browsed {
-                    window,
-                    epoch: state.generation,
-                    delegated,
-                    reply: Box::new(reply),
-                })
-            }
-            Dispatch::Reply(reply) => Ok(reply),
+        let (reply, content) = match result? {
+            Dispatch::Reply(reply) => (reply, None),
+            Dispatch::Written { count, content } => (Response::Written(count), content),
             Dispatch::Read(read) => {
                 drop(state);
                 let result = {
@@ -329,9 +320,35 @@ impl Client for Session {
                 let mut state = self.coordinator.state();
                 state.ready(workspace)?;
                 state.registry.check_session(self.id)?;
-                result?.finish(&mut state)
+                return result?.finish(&mut state);
             }
+        };
+        if ticket.is_some() {
+            let published = self.coordinator.publish_admitted(state, true);
+            if published.is_err() && synchronous_write {
+                self.coordinator.state().disconnect(self.id);
+                return Err(Fault::Disconnected);
+            }
+            published?;
+        } else if let Some(window) = browse {
+            let delegated = state
+                .leases
+                .grant(self.id, GrantScope::Directory(window))
+                .unwrap_or(false);
+            return Ok(Response::Browsed {
+                window,
+                epoch: state.generation,
+                delegated,
+                reply: Box::new(reply),
+            });
+        } else {
+            drop(state);
         }
+        drop(ticket);
+        if let (Some((blob, offset)), Request::Write { data, .. }) = (content, operation) {
+            self.coordinator.search_cache.ingest(&blob, offset, data);
+        }
+        Ok(reply)
     }
 
     fn direct(&self, request: &DirectRequest, output: &mut dyn Output) -> Result<(), Fault> {
@@ -553,6 +570,7 @@ impl State {
             | Request::Remove { .. }
             | Request::Rename { .. } => (false, None),
             Request::Browse(..)
+            | Request::HandleBatch(..)
             | Request::Lookup { .. }
             | Request::Forget { .. }
             | Request::Attr { .. }
@@ -623,6 +641,23 @@ impl State {
     ) -> Result<Dispatch, Fault> {
         let reply = match *request {
             Request::Browse(..) => Err(Fault::Invalid),
+            Request::HandleBatch(ref operations) => {
+                if !super::valid_handle_batch(operations.len()) {
+                    return Err(Fault::Invalid);
+                }
+                let mut replies = Vec::with_capacity(operations.len());
+                for operation in operations {
+                    let result = self.call(workspace, session, &operation.request());
+                    self.ready(workspace)?;
+                    match result {
+                        Ok(Dispatch::Reply(reply)) => replies.push(Ok(reply)),
+                        Err(Fault::Disconnected) => return Err(Fault::Disconnected),
+                        Err(fault) => replies.push(Err(fault)),
+                        Ok(_) => unreachable!("handle operations return immediate replies"),
+                    }
+                }
+                Ok(Response::Handles(replies))
+            }
             Request::Lookup { parent, ref name } => self.lookup(workspace, session, parent, name),
             Request::Forget { ino, count } => {
                 self.registry.forget(session, ino, count)?;
@@ -673,7 +708,7 @@ impl State {
                 ref data,
                 append,
                 ..
-            } => self.write(workspace, (session, ino, handle), offset, data, append),
+            } => return self.write(workspace, (session, ino, handle), offset, data, append),
             Request::SetAttr {
                 ino,
                 handle,

@@ -221,12 +221,12 @@ impl Filesystem for Coordinated {
         _: &Request,
         ino: INodeNo,
         handle: FileHandle,
-        _: OpenFlags,
+        flags: OpenFlags,
         _: Option<LockOwner>,
         _: bool,
         reply: ReplyEmpty,
     ) {
-        empty(reply, self.close(ino, handle));
+        empty(reply, self.release(ino, handle, flags));
     }
 
     fn fsync(&self, _: &Request, ino: INodeNo, handle: FileHandle, _: bool, reply: ReplyEmpty) {

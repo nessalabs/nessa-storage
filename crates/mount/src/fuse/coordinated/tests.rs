@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::sync::Mutex;
 use std::time::UNIX_EPOCH;
 
 use nessa_storage_core::identity::INODE_HINT_BIT;
@@ -32,7 +33,7 @@ fn mount(exchanges: impl IntoIterator<Item = Exchange>) -> (Coordinated, Arc<Scr
             uid: 100,
             gid: 101,
         },
-        fenced: Arc::default(),
+        queue: Arc::default(),
     };
     (fs, script)
 }
@@ -624,7 +625,7 @@ fn linux_kernel_flock_follows_the_open_file_description() {
     let fs = Coordinated {
         client: locks.clone(),
         attributes: native::Native.attributes(),
-        fenced: Arc::default(),
+        queue: Arc::default(),
     };
     let mount = fuser::spawn_mount(fs, mountpoint.path(), &config()).unwrap();
     let path = mountpoint.path().join("item");
@@ -703,7 +704,7 @@ fn linux_kernel_write_follows_current_append_flag() {
     let fs = Coordinated {
         client: writes.clone(),
         attributes: native::Native.attributes(),
-        fenced: Arc::default(),
+        queue: Arc::default(),
     };
     let mount = fuser::spawn_mount(fs, mountpoint.path(), &config()).unwrap();
     let path = mountpoint.path().join("item");

@@ -1034,3 +1034,70 @@ fn spec_browse_003_invalid() {
     invalid_flag[HEADER_BYTES + ID_BYTES + 1] = 2;
     assert!(decode_response(&invalid_flag).is_err());
 }
+
+#[test]
+fn handle_batches_reject_out_of_range_counts_and_nested_payloads() {
+    let operation = HandleOperation::Open { ino: 3 };
+    for count in [0, 1, MAX_HANDLE_BATCH + 1] {
+        let request = Request::HandleBatch(vec![operation; count]);
+        let response = Response::Handles(vec![Ok(Response::Done); count]);
+        assert!(encode_request(ID, &request).is_err());
+        assert!(encode_response(ID, &Ok(response)).is_err());
+
+        let mut request = Writer::new(ID).unwrap();
+        request.byte(request_tag::HANDLE_BATCH);
+        request.byte(count as u8);
+        for _ in 0..count {
+            request.byte(request_tag::OPEN);
+            request.id(3).unwrap();
+        }
+        assert!(decode_request(&request.0).is_err());
+
+        let mut response = Writer::new(ID).unwrap();
+        response.byte(response_tag::HANDLES);
+        response.byte(count as u8);
+        for ordinal in 0..count {
+            response.byte(ordinal as u8);
+            response.byte(response_tag::DONE);
+        }
+        assert!(decode_response(&response.0).is_err());
+    }
+
+    let request = Request::HandleBatch(vec![operation; 2]);
+    let mut request = encode_request(ID, &request).unwrap();
+    for tag in [
+        request_tag::HANDLE_BATCH,
+        request_tag::WRITE,
+        request_tag::BROWSE,
+    ] {
+        request[HEADER_BYTES + 1] = tag;
+        assert!(decode_request(&request).is_err());
+    }
+
+    for member in [Ok(Response::Handles(Vec::new())), Err(Fault::Disconnected)] {
+        let response = Response::Handles(vec![Ok(Response::Done), member]);
+        assert!(encode_response(ID, &Ok(response)).is_err());
+    }
+
+    let mut response = Writer::new(ID).unwrap();
+    response.byte(response_tag::HANDLES);
+    response.byte(2);
+    response.byte(0);
+    response.byte(response_tag::DONE);
+    response.byte(1);
+    response.byte(response_tag::FAULT);
+    response.byte(fault_tag(Fault::Disconnected));
+    assert!(decode_response(&response.0).is_err());
+}
+
+#[test]
+fn handle_batch_rejects_reordered_error_slots() {
+    let response = Ok(Response::Handles(vec![
+        Err(Fault::Stale),
+        Err(Fault::BadHandle),
+    ]));
+    let mut body = encode_response(ID, &response).unwrap();
+    assert_eq!(decode_response(&body).unwrap(), (ID, response));
+    body[HEADER_BYTES + 1..].rotate_left(3);
+    assert!(decode_response(&body).is_err());
+}

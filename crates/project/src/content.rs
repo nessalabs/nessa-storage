@@ -75,6 +75,10 @@ impl ReadView {
         Ok(Self { blob: blob.clone() })
     }
 
+    pub(crate) fn blob(&self) -> &Blob {
+        &self.blob
+    }
+
     /// Reads a byte range up to EOF, verifying every leaf it touches.
     pub fn read_range(&self, store: &dyn Store, offset: u64, length: usize) -> io::Result<Vec<u8>> {
         read_checked_range(store, &self.blob, offset, length, ReadMode::Adaptive)

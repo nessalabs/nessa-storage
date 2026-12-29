@@ -20,6 +20,7 @@ pub use engine::{Coordinator, Session};
 
 pub const MAX_IO: usize = 1_048_576;
 pub const WINDOW: usize = 256;
+pub const MAX_HANDLE_BATCH: usize = 4;
 pub const CLIENT_WINDOW: Duration = Duration::from_millis(80);
 pub const SERVER_WINDOW: Duration = BrowseWindow::Short.server_window();
 pub const MAX_SERVER_WINDOW: Duration = BrowseWindow::Long.server_window();
@@ -57,6 +58,24 @@ pub trait LeaseClock: Send + Sync {
 
 pub trait Client: Send + Sync {
     fn call(&self, request: &Request) -> Result<Response, Fault>;
+
+    fn call_handles(
+        &self,
+        operations: &[HandleOperation],
+    ) -> Result<Vec<Result<Response, Fault>>, Fault> {
+        if !valid_handle_batch(operations.len()) {
+            return Err(Fault::Invalid);
+        }
+        let request = Request::HandleBatch(operations.to_vec());
+        let response = self.call(&request)?;
+        if !request.accepts(&response) {
+            return Err(Fault::Disconnected);
+        }
+        match response {
+            Response::Handles(replies) => Ok(replies),
+            _ => Err(Fault::Disconnected),
+        }
+    }
 
     fn direct(&self, _request: &DirectRequest, _output: &mut dyn Output) -> Result<(), Fault> {
         Err(Fault::Unsupported)
@@ -116,6 +135,91 @@ pub enum Fault {
     Unsupported,
     Io,
     Disconnected,
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum HandleOperation {
+    Open { ino: u64 },
+    Close { ino: u64, handle: u64 },
+}
+
+impl HandleOperation {
+    pub fn request(self) -> Request {
+        match self {
+            Self::Open { ino } => Request::Open {
+                ino,
+                access: Access {
+                    read: true,
+                    write: false,
+                    truncate: false,
+                },
+            },
+            Self::Close { ino, handle } => Request::Close { ino, handle },
+        }
+    }
+}
+
+pub fn valid_handle_batch(len: usize) -> bool {
+    (2..=MAX_HANDLE_BATCH).contains(&len)
+}
+
+fn accepts_handles(operations: &[HandleOperation], replies: &[Result<Response, Fault>]) -> bool {
+    if !valid_handle_batch(operations.len()) || operations.len() != replies.len() {
+        return false;
+    }
+    let mut last_open = None;
+    let mut allocated = 0;
+    for (index, (operation, reply)) in operations.iter().zip(replies).enumerate() {
+        let Ok(reply) = reply else {
+            if *reply == Err(Fault::Disconnected) {
+                return false;
+            }
+            continue;
+        };
+        if !operation.request().accepts(reply) {
+            return false;
+        }
+        let earlier = &replies[..index];
+        match (operation, reply) {
+            (_, Response::Opened { attr, handle }) => {
+                if *handle <= allocated
+                    || earlier.iter().any(|before| {
+                        matches!(before, Ok(Response::Opened { attr: previous, .. })
+                        if previous.ino == attr.ino && previous != attr)
+                    })
+                {
+                    return false;
+                }
+                allocated = *handle;
+                last_open = Some(*handle);
+            }
+            (HandleOperation::Close { ino, handle }, Response::Done) => {
+                if last_open.is_some_and(|latest| *handle > latest)
+                    || operations[..index]
+                        .iter()
+                        .zip(earlier)
+                        .any(|(before, result)| match (before, result) {
+                            (
+                                _,
+                                Ok(Response::Opened {
+                                    attr,
+                                    handle: opened,
+                                }),
+                            ) => opened == handle && attr.ino != *ino,
+                            (HandleOperation::Close { handle: closed, .. }, Ok(Response::Done)) => {
+                                closed == handle
+                            }
+                            _ => false,
+                        })
+                {
+                    return false;
+                }
+                allocated = allocated.max(*handle);
+            }
+            _ => return false,
+        }
+    }
+    true
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -205,6 +309,7 @@ pub enum Request {
     Stat,
     YieldRead,
     Browse(BrowseWindow, Box<Request>),
+    HandleBatch(Vec<HandleOperation>),
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -239,6 +344,7 @@ pub enum Response {
         entries: u64,
         capacity: u64,
     },
+    Handles(Vec<Result<Response, Fault>>),
     Browsed {
         window: BrowseWindow,
         epoch: u64,
@@ -266,6 +372,21 @@ impl Response {
         }
     }
 
+    fn within_epoch(&self, epoch: u64) -> bool {
+        match self {
+            Self::Handles(replies) => replies.iter().all(|reply| {
+                reply
+                    .as_ref()
+                    .ok()
+                    .and_then(Self::attributes)
+                    .is_none_or(|attr| attr.generation <= epoch)
+            }),
+            _ => self
+                .attributes()
+                .is_none_or(|attr| attr.generation <= epoch),
+        }
+    }
+
     fn attributes(&self) -> Option<&Attr> {
         match self {
             Self::Attr(attr) | Self::Opened { attr, .. } | Self::Directory { attr, .. } => {
@@ -278,6 +399,9 @@ impl Response {
 
 impl Request {
     pub fn browsable(&self) -> bool {
+        if let Self::HandleBatch(operations) = self {
+            return valid_handle_batch(operations.len());
+        }
         matches!(
             self,
             Self::Lookup { .. }
@@ -313,9 +437,7 @@ impl Request {
             ) => {
                 window == expected
                     && request.browsable()
-                    && reply
-                        .attributes()
-                        .is_none_or(|attr| attr.generation <= *epoch)
+                    && reply.within_epoch(*epoch)
                     && request.accepts(reply)
             }
             (_, Response::Opened { handle: 0, .. } | Response::Directory { handle: 0, .. }) => {
@@ -331,6 +453,9 @@ impl Request {
                 Response::Done,
             ) => true,
             (Close { ino, handle }, Response::Done) => real_ino(*ino) && *handle != 0,
+            (HandleBatch(operations), Response::Handles(replies)) => {
+                accepts_handles(operations, replies)
+            }
             (Lookup { parent, name }, Response::Attr(attr)) => {
                 real_ino(*parent)
                     && attr.linked

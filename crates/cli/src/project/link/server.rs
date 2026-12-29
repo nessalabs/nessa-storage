@@ -292,7 +292,9 @@ pub(super) fn serve_session(
             continue;
         }
         let (sequence, request) = codec::decode_request(&body)?;
-        let span = audit.map(|audit| audit.start_mount(&request)).transpose()?;
+        let span = audit
+            .map(|audit| audit.start_mount_request(&request))
+            .transpose()?;
         if sequence != expected {
             let error = io::Error::new(
                 ErrorKind::InvalidData,
@@ -307,10 +309,7 @@ pub(super) fn serve_session(
         let delivery = codec::encode_response(sequence, &response)
             .and_then(|body| frame::write_frame(stream, &body, Instant::now() + FRAME_TIMEOUT));
         if let Some(span) = span {
-            span.finish(
-                Some(response.as_ref().map(|_| ()).map_err(|fault| *fault)),
-                delivery.as_ref().map(|_| ()),
-            );
+            span.finish(Some(&response), delivery.as_ref().map(|_| ()));
         }
         delivery?;
         let Some(next) = expected.checked_add(1) else {

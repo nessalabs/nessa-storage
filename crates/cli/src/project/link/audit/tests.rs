@@ -1,7 +1,7 @@
 use std::{net::Shutdown, os::unix::net::UnixStream, sync::atomic::AtomicBool};
 
 use nessa_storage_project::coordinated::{
-    Access, BrowseWindow, Client, Lock, Response, direct::Output,
+    Access, Attr, BrowseWindow, Client, HandleOperation, Kind, Lock, direct::Output,
 };
 use serde_json::Value;
 
@@ -618,5 +618,59 @@ fn spec_trace_001_volume() {
             records.recv_timeout(TIMEOUT),
             Err(mpsc::RecvTimeoutError::Disconnected)
         ));
+    }
+}
+
+#[test]
+fn handle_batch_audit_records_each_operation_and_fault() {
+    for trace_all in [false, true] {
+        let (audit, records) = captured(25, trace_all);
+        let session = audit.session().unwrap();
+        let request = Request::Browse(
+            BrowseWindow::Short,
+            Box::new(Request::HandleBatch(vec![
+                HandleOperation::Open { ino: 2 },
+                HandleOperation::Close { ino: 3, handle: 4 },
+            ])),
+        );
+        let attr = Attr {
+            ino: 2,
+            kind: Kind::File,
+            size: 0,
+            executable: false,
+            linked: true,
+            generation: 1,
+        };
+        let reply = Ok(Response::Browsed {
+            window: BrowseWindow::Short,
+            epoch: 1,
+            delegated: false,
+            reply: Box::new(Response::Handles(vec![
+                Ok(Response::Opened { attr, handle: 5 }),
+                Err(Fault::BadHandle),
+            ])),
+        });
+        session
+            .start_mount_request(&request)
+            .unwrap()
+            .finish(Some(&reply), Ok(()));
+        drop(audit);
+
+        if trace_all {
+            let open = receive(&records);
+            let close = receive(&records);
+            let finished = receive(&records);
+            assert_eq!(open["operation"], "open");
+            assert_eq!(close["operation"], "close");
+            assert_eq!(finished["request_id"], open["request_id"]);
+            assert_eq!(finished["outcome"], "succeeded");
+            assert_ne!(close["request_id"], open["request_id"]);
+        }
+        let finished = receive(&records);
+        assert_eq!(finished["operation"], "close");
+        assert_eq!(finished["outcome"], "fault");
+        assert_eq!(finished["fault"], "bad_handle");
+        assert_eq!(finished["delivery"], "delivered");
+        assert!(records.recv_timeout(TIMEOUT).is_err());
     }
 }
