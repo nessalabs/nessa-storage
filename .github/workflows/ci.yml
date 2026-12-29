@@ -84,5 +84,59 @@ jobs:
           PKG_CONFIG_PATH: /usr/local/lib/pkgconfig
         run: |
           pkg-config --modversion fuse
+          cargo +stable test --release --locked -p nessa-storage-mount --lib
           cargo +stable build --release --locked -p nessa-storage
           ./apps/macos/package.sh
+      - name: Archive and verify the signed app
+        id: archive
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        shell: bash
+        run: |
+          bundle_name='Nessa Storage.app'
+          bundle="$GITHUB_WORKSPACE/target/macos/$bundle_name"
+          (
+            test ! -L "$bundle"
+            cd "$bundle"
+            test -z "$(find . ! -type d ! -type f -print)"
+            diff -u <(printf '%s\n' \
+              . \
+              ./Contents \
+              ./Contents/Info.plist \
+              ./Contents/MacOS \
+              ./Contents/MacOS/NessaStorage \
+              ./Contents/MacOS/nessa-storage \
+              ./Contents/_CodeSignature \
+              ./Contents/_CodeSignature/CodeResources | LC_ALL=C sort) \
+              <(find . -print | LC_ALL=C sort)
+            test -f Contents/Info.plist
+            test -f Contents/_CodeSignature/CodeResources
+            test -f Contents/MacOS/NessaStorage
+            test -x Contents/MacOS/NessaStorage
+            test -f Contents/MacOS/nessa-storage
+            test -x Contents/MacOS/nessa-storage
+          )
+
+          output_dir=$(mktemp -d "$RUNNER_TEMP/nessa-storage.XXXXXXXX")
+          verification_dir=$(mktemp -d "$RUNNER_TEMP/nessa-storage-verify.XXXXXXXX")
+          trap 'rm -rf -- "$verification_dir"' EXIT
+          archive="Nessa-Storage-macOS-$RUNNER_ARCH.zip"
+          cd "$output_dir"
+          ditto -c -k --keepParent --norsrc --noextattr --noacl --noqtn "$bundle" "$archive"
+          ditto -x -k --norsrc --noextattr --noacl --noqtn "$archive" "$verification_dir"
+          extracted_bundle="$verification_dir/$bundle_name"
+          test -x "$extracted_bundle/Contents/MacOS/NessaStorage"
+          test -x "$extracted_bundle/Contents/MacOS/nessa-storage"
+          codesign --verify --deep --strict "$extracted_bundle"
+          shasum -a 256 "$archive" > "$archive.sha256"
+          printf 'path=%s\n' "$output_dir/$archive" >> "$GITHUB_OUTPUT"
+      - name: Upload the macOS download
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Nessa-Storage-macOS-${{ runner.arch }}-${{ github.sha }}
+          path: |
+            ${{ steps.archive.outputs.path }}
+            ${{ steps.archive.outputs.path }}.sha256
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
