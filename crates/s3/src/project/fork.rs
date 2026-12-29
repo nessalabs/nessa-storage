@@ -8,7 +8,8 @@ use nessa_storage_core::ObjectLocation;
 use nessa_storage_records::RevisionIndex;
 
 use super::{
-    REVISION_PREFIX, S3Project, missing_revision, validate_project_location, validate_revision_key,
+    ProjectCacheBudget, REVISION_PREFIX, S3Project, missing_revision, validate_project_location,
+    validate_revision_key,
 };
 use crate::aws::{AwsTransport, S3Settings};
 
@@ -65,17 +66,28 @@ impl Fork {
 impl S3Project {
     /// Opens the fork after checking the parent revision's immutable index.
     pub fn open_fork(fork: &Fork, settings: &S3Settings) -> io::Result<Self> {
+        Self::open_fork_with_cache_budget(fork, settings, ProjectCacheBudget::default())
+    }
+
+    /// Opens a fork with the supplied read cache budget.
+    pub fn open_fork_with_cache_budget(
+        fork: &Fork,
+        settings: &S3Settings,
+        budget: ProjectCacheBudget,
+    ) -> io::Result<Self> {
         Self::open_fork_with_transport(
             fork,
             AwsTransport::from_settings(settings, fork.location().bucket())?,
+            budget,
         )
     }
 
     pub(crate) fn open_fork_with_transport(
         fork: &Fork,
         transport: AwsTransport,
+        budget: ProjectCacheBudget,
     ) -> io::Result<Self> {
-        let mut project = Self::with_transport(fork.location(), transport);
+        let mut project = Self::with_transport(fork.location(), transport, budget);
         project.history = Some(fork.history.clone());
         let base = fork.history.base.get();
         let record = project.load_index(base)?.ok_or_else(missing_revision)?;

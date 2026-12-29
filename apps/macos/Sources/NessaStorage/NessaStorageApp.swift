@@ -20,6 +20,10 @@ struct NessaStorageApp: App {
 final class LauncherDelegate: NSObject, NSApplicationDelegate {
     let mount = MountPresentation(controller: MountController(effects: MacLauncherEffects()))
 
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        mount.controller.restoreRememberedProject()
+    }
+
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         switch mount.controller.prepareToQuit() {
         case .now: .terminateNow
@@ -30,80 +34,110 @@ final class LauncherDelegate: NSObject, NSApplicationDelegate {
 
 @MainActor
 private struct LauncherView: View {
+    private enum Mode {
+        case project, video
+    }
+
     let mount: MountPresentation
-    @State private var object = ""
+    @State private var mode = Mode.project
+
+    private var activeMode: Mode? {
+        guard mount.isActive else { return nil }
+        return mount.state.isProject ? .project : .video
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 24) {
-            VStack(alignment: .leading, spacing: 12) {
-                Image(systemName: "play.rectangle.on.rectangle")
-                    .font(.system(size: 24, weight: .medium))
-                    .foregroundStyle(Color.accentColor)
-                    .accessibilityHidden(true)
-                Text("Open a cloud video")
-                    .font(.title.weight(.semibold))
-                Text("Mount one S3 video as a read-only drive and play it from Finder.")
+        VStack(alignment: .leading, spacing: 18) {
+            Picker("Mount type", selection: Binding(get: { activeMode ?? mode }, set: { mode = $0 })) {
+                Text("Project").tag(Mode.project)
+                Text("Single Video").tag(Mode.video)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .frame(width: 236)
+            .frame(maxWidth: .infinity)
+            .disabled(mount.isActive)
+
+            Divider()
+
+            switch activeMode ?? mode {
+            case .project:
+                ProjectMountView(mount: mount)
+            case .video:
+                VideoMountView(mount: mount)
+            }
+        }
+        .padding(24)
+        .frame(width: 558)
+        .onChange(of: activeMode, initial: true) { _, activeMode in
+            if let activeMode { mode = activeMode }
+        }
+    }
+}
+
+struct MountHeader: View {
+    let title: String
+    let detail: String
+    let symbol: String
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 12) {
+            Image(systemName: symbol)
+                .font(.system(size: 22, weight: .medium))
+                .foregroundStyle(Color.accentColor)
+                .frame(width: 43, height: 43)
+                .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
+                .accessibilityHidden(true)
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text(title)
+                    .font(.title2.weight(.semibold))
+                    .lineLimit(2)
+                    .truncationMode(.middle)
+                    .accessibilityAddTraits(.isHeader)
+                Text(detail)
+                    .font(.callout)
                     .foregroundStyle(.secondary)
+                    .lineLimit(2)
+                    .truncationMode(.middle)
                     .fixedSize(horizontal: false, vertical: true)
             }
+        }
+    }
+}
 
-            VStack(alignment: .leading, spacing: 8) {
-                Text("S3 object")
-                    .font(.callout.weight(.semibold))
-                    .accessibilityHidden(true)
-                TextField("S3 object", text: $object, prompt: Text("s3://bucket/path/clip.mov"))
-                    .labelsHidden()
-                    .textFieldStyle(.roundedBorder)
-                    .font(.system(.body, design: .monospaced))
-                    .disabled(mount.isActive)
-                    .onSubmit(startMount)
-            }
+struct MountNoticeView: View {
+    let notice: MountNotice
 
-            HStack(alignment: .top, spacing: 8) {
-                if mount.isPending {
-                    ProgressView()
-                        .controlSize(.small)
-                        .accessibilityHidden(true)
-                } else {
-                    Image(systemName: mount.symbol)
-                        .foregroundStyle(mount.state.phase == .failed ? Color.orange : Color.secondary)
-                        .accessibilityHidden(true)
+    var body: some View {
+        HStack(alignment: .top, spacing: 9) {
+            Group {
+                switch notice.tone {
+                case .waiting:
+                    ProgressView().controlSize(.small)
+                case .info:
+                    Image(systemName: "info.circle").foregroundStyle(.secondary)
+                case .success:
+                    Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+                case .warning:
+                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
                 }
+            }
+            .frame(width: 18)
+            .accessibilityHidden(true)
 
-                Text(mount.message)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(notice.title)
+                    .font(.callout.weight(.semibold))
+                Text(notice.detail)
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            .frame(minHeight: 34, alignment: .topLeading)
-
-            HStack {
-                Spacer()
-                switch mount.state.phase {
-                case .idle, .failed:
-                    Button("Mount Video", action: startMount)
-                        .buttonStyle(.borderedProminent)
-                        .keyboardShortcut(.defaultAction)
-                        .disabled(object.isEmpty)
-                case .mounting:
-                    Button("Cancel", action: mount.controller.unmount)
-                case .mounted:
-                    Button("Unmount", action: mount.controller.unmount)
-                    Button("Open in Finder", action: mount.controller.openInFinder)
-                        .buttonStyle(.borderedProminent)
-                        .keyboardShortcut(.defaultAction)
-                case .unmounting:
-                    Button("Unmounting…") {}
-                        .disabled(true)
-                }
-            }
-            .controlSize(.large)
         }
-        .padding(28)
-        .frame(width: 510)
-    }
-
-    private func startMount() {
-        mount.controller.start(object: object)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(12)
+        .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 8))
+        .accessibilityElement(children: .combine)
     }
 }

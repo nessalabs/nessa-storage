@@ -5,7 +5,7 @@ use super::{
     RetryConfig, S3Object, S3Project, SdkBody, SharedHttpConnector, Store, TEST_TIMEOUT,
     http_client_fn, response,
 };
-use crate::S3Settings;
+use crate::{ProjectCacheBudget, S3Settings};
 
 const RAILWAY: &str = "https://t3.storageapi.dev";
 const R2: &str = "https://123456789abcdef0000fedcba9876543.r2.cloudflarestorage.com";
@@ -114,7 +114,7 @@ fn check_requests(
     assert_eq!(object.read_range(1, 3).unwrap(), b"xy");
 
     let project = format!("s3://{bucket}/project").parse().unwrap();
-    let project = S3Project::with_transport(&project, transport());
+    let project = S3Project::with_transport(&project, transport(), ProjectCacheBudget::default());
     assert_eq!(project.latest().unwrap().revision, 0);
     project.claim(None).unwrap();
 }

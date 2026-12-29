@@ -1,33 +1,40 @@
 use std::{
     fmt::Write,
-    io,
+    io::{self, Write as IoWrite},
     path::{Path, PathBuf},
     sync::Arc,
-    time::Duration,
 };
 
 use nessa_storage_core::ObjectLocation;
 use nessa_storage_journal::FileJournal;
 use nessa_storage_mount::{
-    CoordinatedWorkers, mount_coordinated_with_workers, mount_project, mount_snapshot,
-    prepare_mountpoint,
+    CoordinatedWorkers, ProjectFinalSyncFailure, ProjectMountOptions,
+    mount_coordinated_with_workers, mount_project, mount_snapshot, prepare_mountpoint,
 };
 use nessa_storage_project::coordinated::{Coordinator, LeaseClock};
 use nessa_storage_project::{Journal, PublishedView, Store, Workspace, digest};
-use nessa_storage_s3::{S3Project, S3Settings};
+use nessa_storage_s3::{ProjectCacheBudget, S3Project, S3Settings};
 use serde_json::json;
 
-use super::{Effects, Listener, ProjectLocation, clock, link};
+use super::{Effects, Listener, MountOptions, ProjectLocation, clock, link};
 use crate::S3Opener;
 
 pub(crate) struct Native<'a>(pub(crate) &'a S3Opener);
 
 impl Effects for Native<'_> {
-    fn open_store(&self, location: &ProjectLocation) -> io::Result<Arc<dyn Store>> {
+    fn open_store(
+        &self,
+        location: &ProjectLocation,
+        budget: ProjectCacheBudget,
+    ) -> io::Result<Arc<dyn Store>> {
         let settings = self.0.settings()?;
         let store = match location {
-            ProjectLocation::Main(location) => S3Project::open(location, settings)?,
-            ProjectLocation::Fork(fork) => S3Project::open_fork(fork, settings)?,
+            ProjectLocation::Main(location) => {
+                S3Project::open_with_cache_budget(location, settings, budget)?
+            }
+            ProjectLocation::Fork(fork) => {
+                S3Project::open_fork_with_cache_budget(fork, settings, budget)?
+            }
         };
         Ok(Arc::new(store))
     }
@@ -64,9 +71,44 @@ impl Effects for Native<'_> {
         &self,
         workspace: Arc<Workspace>,
         mountpoint: &Path,
-        poll: Duration,
+        options: MountOptions,
     ) -> io::Result<()> {
-        mount_project(workspace, mountpoint, poll)
+        let MountOptions {
+            poll,
+            sync_events,
+            backend,
+        } = options;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let reporter = sync_events
+            .then(super::sync_events::Reporter::stdout)
+            .transpose()?;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let events = reporter.as_ref().map(super::sync_events::Reporter::sink);
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let events = None;
+        let options = ProjectMountOptions {
+            poll,
+            events,
+            backend,
+        };
+        mount_project(workspace, mountpoint, options).map_err(|error| {
+            if sync_events {
+                error
+            } else {
+                match error.downcast::<ProjectFinalSyncFailure>() {
+                    Ok(error) => {
+                        let (sync, session) = error.into_parts();
+                        if let Some(session) = session {
+                            let _ = writeln!(io::stderr(), "Final project sync failed: {sync}");
+                            session
+                        } else {
+                            sync
+                        }
+                    }
+                    Err(error) => error,
+                }
+            }
+        })
     }
 
     fn mount_snapshot(&self, published: PublishedView, mountpoint: &Path) -> io::Result<()> {

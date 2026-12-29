@@ -201,6 +201,7 @@ pub(super) fn gated_responses(
     let project = S3Project::with_transport(
         &location,
         transport(SharedHttpConnector::new(connector), GATE_TIMEOUT),
+        crate::ProjectCacheBudget::default(),
     );
     GatedProject {
         project,

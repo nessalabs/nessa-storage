@@ -18,4 +18,8 @@ package.targets.append(.executableTarget(
     name: "NessaStorage",
     dependencies: ["NessaStorageApplication", "NessaStorageDomain"]
 ))
+package.targets.append(.testTarget(
+    name: "NessaStorageMacTests",
+    dependencies: ["NessaStorage", "NessaStorageDomain"]
+))
 #endif

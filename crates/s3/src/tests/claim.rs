@@ -8,6 +8,8 @@ use super::{
     S3Project, SdkBody, SharedHttpConnector, Store, TEST_TIMEOUT, io, response, transport,
 };
 
+use crate::ProjectCacheBudget;
+
 #[derive(Debug, Default)]
 struct ClaimState {
     stored: Option<Vec<u8>>,
@@ -64,7 +66,11 @@ impl HttpConnector for ClaimConnector {
 fn project(state: &Arc<Mutex<ClaimState>>) -> S3Project {
     let location = "s3://test-bucket/test-key".parse().unwrap();
     let connector = SharedHttpConnector::new(ClaimConnector(state.clone()));
-    S3Project::with_transport(&location, transport(connector, TEST_TIMEOUT))
+    S3Project::with_transport(
+        &location,
+        transport(connector, TEST_TIMEOUT),
+        ProjectCacheBudget::default(),
+    )
 }
 
 #[test]

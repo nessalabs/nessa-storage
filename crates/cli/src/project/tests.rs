@@ -264,9 +264,12 @@ impl LeaseClock for FakeClock {
 struct Fixture {
     store: Arc<ProjectStore>,
     store_locations: RefCell<Vec<ObjectLocation>>,
+    store_budgets: RefCell<Vec<ProjectCacheBudget>>,
     journal_attempts: RefCell<Vec<(ObjectLocation, String, PathBuf, PathBuf)>>,
-    mount_attempts: RefCell<Vec<(PathBuf, Duration, u64)>>,
+    mount_attempts: RefCell<Vec<(PathBuf, u64, MountOptions)>>,
     refuse_journal: bool,
+    open_store_error: Option<ErrorKind>,
+    mount_error: Option<ErrorKind>,
     refuse_recovery: bool,
     missing_fork_base: bool,
     refuse_bind: bool,
@@ -276,7 +279,12 @@ struct Fixture {
 }
 
 impl Effects for Fixture {
-    fn open_store(&self, location: &ProjectLocation) -> io::Result<Arc<dyn Store>> {
+    fn open_store(
+        &self,
+        location: &ProjectLocation,
+        budget: ProjectCacheBudget,
+    ) -> io::Result<Arc<dyn Store>> {
+        self.store_budgets.borrow_mut().push(budget);
         match location {
             ProjectLocation::Main(location) => {
                 self.store_locations.borrow_mut().push(location.clone());
@@ -291,6 +299,9 @@ impl Effects for Fixture {
                     return Err(ErrorKind::NotFound.into());
                 }
             }
+        }
+        if let Some(kind) = self.open_store_error {
+            return Err(kind.into());
         }
         if self.paged {
             Ok(Arc::new(PagedStore(self.store.clone())))
@@ -356,12 +367,14 @@ impl Effects for Fixture {
         &self,
         workspace: Arc<Workspace>,
         mountpoint: &Path,
-        poll: Duration,
+        options: MountOptions,
     ) -> io::Result<()> {
-        self.mount_attempts
-            .borrow_mut()
-            .push((mountpoint.to_owned(), poll, workspace.revision()));
-        Ok(())
+        self.mount_attempts.borrow_mut().push((
+            mountpoint.to_owned(),
+            workspace.revision(),
+            options,
+        ));
+        self.mount_error.map_or(Ok(()), |kind| Err(kind.into()))
     }
 
     fn mount_snapshot(&self, published: PublishedView, mountpoint: &Path) -> io::Result<()> {
@@ -551,6 +564,7 @@ impl Fixture {
     fn assert_no_effects(&self) {
         assert!(self.store.requests.lock().unwrap().is_empty());
         assert!(self.store_locations.borrow().is_empty());
+        assert!(self.store_budgets.borrow().is_empty());
         assert!(self.journal_attempts.borrow().is_empty());
         assert!(self.mount_attempts.borrow().is_empty());
     }
@@ -962,7 +976,15 @@ fn project_mount_requires_agent_and_journal_and_rejects_short_poll_intervals() {
     );
     assert_eq!(
         *fixture.mount_attempts.borrow(),
-        [("/mount".into(), Duration::from_millis(100), 0)]
+        [(
+            "/mount".into(),
+            0,
+            MountOptions {
+                poll: Duration::from_millis(100),
+                sync_events: false,
+                backend: ProjectMountBackend::Default
+            }
+        )]
     );
     assert_eq!(
         *fixture.store.requests.lock().unwrap(),
@@ -976,7 +998,15 @@ fn project_mount_requires_agent_and_journal_and_rejects_short_poll_intervals() {
     result.unwrap();
     assert_eq!(
         *fixture.mount_attempts.borrow(),
-        [("/mount".into(), Duration::from_millis(10), 2)]
+        [(
+            "/mount".into(),
+            2,
+            MountOptions {
+                poll: Duration::from_millis(10),
+                sync_events: false,
+                backend: ProjectMountBackend::Default
+            }
+        )]
     );
 }
 
@@ -1131,6 +1161,68 @@ fn project_mount_stops_after_claim_failure() {
 }
 
 #[test]
+fn spec_budget_001_default() {
+    let fixture = Fixture::default();
+    fixture.run(MOUNT_ARGS).0.unwrap();
+    assert_eq!(fixture.store_budgets.borrow()[0].to_string(), "48");
+}
+
+#[test]
+fn spec_budget_001_boundaries() {
+    for budget in ["0", "1024"] {
+        let fixture = Fixture::default();
+        fixture
+            .run(&[MOUNT_ARGS, &["--cache-mib", budget]].concat())
+            .0
+            .unwrap();
+        assert_eq!(fixture.store_budgets.borrow()[0].to_string(), budget);
+    }
+}
+
+#[test]
+fn spec_budget_001_refusal() {
+    for budget in ["-1", "1025", "65536", "1.5", "many"] {
+        assert!(parse(&[MOUNT_ARGS, &["--cache-mib", budget]].concat()).is_err());
+    }
+}
+
+#[test]
+fn spec_budget_002_main() {
+    let fixture = Fixture::default();
+    fixture
+        .run(&[MOUNT_ARGS, &["--cache-mib", "81"]].concat())
+        .0
+        .unwrap();
+    assert_eq!(*fixture.store_locations.borrow(), [URI.parse().unwrap()]);
+    assert_eq!(fixture.store_budgets.borrow()[0].to_string(), "81");
+}
+
+#[test]
+fn spec_budget_002_fork() {
+    let fixture = Fixture::default();
+    fixture
+        .run(
+            &[
+                MOUNT_ARGS,
+                &["--fork", "build", "--from", "2", "--cache-mib", "1"],
+            ]
+            .concat(),
+        )
+        .0
+        .unwrap();
+    let opened = Fork::new(&URI.parse().unwrap(), "build", NonZeroU64::new(2).unwrap()).unwrap();
+    assert!(
+        fixture
+            .store
+            .requests
+            .lock()
+            .unwrap()
+            .contains(&Request::OpenFork(opened))
+    );
+    assert_eq!(fixture.store_budgets.borrow()[0].to_string(), "1");
+}
+
+#[test]
 fn spec_parallel_008_default() {
     let fixture = Fixture::default();
     let (result, stdout) = fixture.run(&["attach", SOCKET, "/mount"]);
@@ -1249,4 +1341,168 @@ fn spec_parallel_008_invalid() {
     for workers in invalid {
         assert!(parse(&["attach", SOCKET, "/mount", "--workers", workers]).is_err());
     }
+}
+
+#[test]
+fn spec_reconnect_001_optional() {
+    for (enabled, extra) in [(false, &[][..]), (true, &["--sync-events"][..])] {
+        let fixture = Fixture::default();
+        let mut args = MOUNT_ARGS.to_vec();
+        args.extend_from_slice(extra);
+        let (result, stdout) = fixture.run(&args);
+        result.unwrap();
+        assert!(stdout.is_empty());
+        assert_eq!(
+            *fixture.mount_attempts.borrow(),
+            [(
+                "/mount".into(),
+                0,
+                MountOptions {
+                    poll: Duration::from_millis(100),
+                    sync_events: enabled,
+                    backend: ProjectMountBackend::Default
+                }
+            )]
+        );
+    }
+    let mut args = SERVE_ARGS.to_vec();
+    args.push("--sync-events");
+    assert!(Cli::try_parse_from(["nessa-storage", "project"].into_iter().chain(args)).is_err());
+}
+
+#[test]
+fn spec_reconnect_009_platform() {
+    let mut args = MOUNT_ARGS.to_vec();
+    args.extend_from_slice(&["--fskit", "--sync-events"]);
+    #[cfg(target_os = "macos")]
+    {
+        let fixture = Fixture::default();
+        let (result, stdout) = fixture.run(&args);
+        result.unwrap();
+        assert!(stdout.is_empty());
+        assert_eq!(
+            *fixture.mount_attempts.borrow(),
+            [(
+                "/mount".into(),
+                0,
+                MountOptions {
+                    poll: Duration::from_millis(100),
+                    sync_events: true,
+                    backend: ProjectMountBackend::FsKit,
+                }
+            )],
+        );
+    }
+    #[cfg(not(target_os = "macos"))]
+    assert!(Cli::try_parse_from(["nessa-storage", "project"].into_iter().chain(args)).is_err());
+
+    let mut args = SERVE_ARGS.to_vec();
+    args.push("--fskit");
+    assert!(Cli::try_parse_from(["nessa-storage", "project"].into_iter().chain(args)).is_err());
+}
+
+#[test]
+fn spec_reconnect_006_exit() {
+    for session in [None, Some(io::ErrorKind::BrokenPipe.into())] {
+        let failure = io::Error::new(
+            ErrorKind::PermissionDenied,
+            ProjectFinalSyncFailure::new(ErrorKind::PermissionDenied.into(), session),
+        );
+        let mut stderr = Vec::new();
+        assert_eq!(exit(Err(failure), &mut stderr), ExitCode::from(3));
+        assert!(
+            String::from_utf8(stderr)
+                .unwrap()
+                .contains("final project sync failed")
+        );
+    }
+    assert_eq!(
+        exit(
+            Err(io::ErrorKind::ConnectionRefused.into()),
+            &mut Vec::new()
+        ),
+        ExitCode::FAILURE,
+    );
+}
+
+#[test]
+fn spec_reconnect_007_permanent() {
+    let mut args = MOUNT_ARGS.to_vec();
+    args.push("--sync-events");
+    for kind in [
+        ErrorKind::Unsupported,
+        ErrorKind::InvalidInput,
+        ErrorKind::PermissionDenied,
+        ErrorKind::AlreadyExists,
+        ErrorKind::InvalidData,
+        ErrorKind::NotFound,
+        ErrorKind::DirectoryNotEmpty,
+        ErrorKind::NotADirectory,
+    ] {
+        let fixture = Fixture {
+            open_store_error: Some(kind),
+            ..Fixture::default()
+        };
+        let (result, stdout) = fixture.run(&args);
+        assert!(stdout.is_empty());
+        assert!(fixture.mount_attempts.borrow().is_empty());
+        let error = result.unwrap_err();
+        assert_eq!(error.kind(), kind);
+        assert_eq!(exit(Err(error), &mut Vec::new()), ExitCode::from(4));
+    }
+
+    let fixture = Fixture {
+        store: Arc::new(ProjectStore {
+            refuse_claim: true,
+            ..ProjectStore::default()
+        }),
+        ..Fixture::default()
+    };
+    let (result, stdout) = fixture.run(&args);
+    assert!(stdout.is_empty());
+    assert!(fixture.mount_attempts.borrow().is_empty());
+    assert_eq!(exit(result, &mut Vec::new()), ExitCode::from(4));
+}
+
+#[test]
+fn spec_reconnect_007_transient() {
+    let mut args = MOUNT_ARGS.to_vec();
+    args.push("--sync-events");
+    for kind in [
+        ErrorKind::TimedOut,
+        ErrorKind::ConnectionRefused,
+        ErrorKind::Other,
+    ] {
+        let fixture = Fixture {
+            open_store_error: Some(kind),
+            ..Fixture::default()
+        };
+        let (result, stdout) = fixture.run(&args);
+        assert!(stdout.is_empty());
+        assert!(fixture.mount_attempts.borrow().is_empty());
+        let error = result.unwrap_err();
+        assert_eq!(error.kind(), kind);
+        assert_eq!(exit(Err(error), &mut Vec::new()), ExitCode::FAILURE);
+    }
+}
+
+#[test]
+fn spec_reconnect_007_legacy() {
+    let fixture = Fixture {
+        open_store_error: Some(ErrorKind::PermissionDenied),
+        ..Fixture::default()
+    };
+    let (result, _) = fixture.run(MOUNT_ARGS);
+    assert_eq!(exit(result, &mut Vec::new()), ExitCode::FAILURE);
+    let (result, _) = fixture.run(&["snapshot", URI, "/mount", "--revision", "1"]);
+    assert_eq!(exit(result, &mut Vec::new()), ExitCode::FAILURE);
+
+    let fixture = Fixture {
+        mount_error: Some(ErrorKind::PermissionDenied),
+        ..Fixture::default()
+    };
+    let mut args = MOUNT_ARGS.to_vec();
+    args.push("--sync-events");
+    let (result, _) = fixture.run(&args);
+    assert_eq!(exit(result, &mut Vec::new()), ExitCode::FAILURE);
 }

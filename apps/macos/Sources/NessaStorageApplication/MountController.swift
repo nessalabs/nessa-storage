@@ -9,21 +9,37 @@ package final class MountController {
 
     @MainActor
     private final class Session {
+        let launch: MountLaunch
         let directory: URL
         let mountProcess: any LauncherProcess
         var unmountProcess: (any LauncherProcess)?
-        var sentTermination = false
+        var hasMounted = false
+        var mayReconnect = true
+        var backoff: Int
+        private var sentTermination = false
 
-        init(directory: URL, mountProcess: any LauncherProcess) {
+        init(launch: MountLaunch, directory: URL, process: any LauncherProcess, backoff: Int) {
+            self.launch = launch
             self.directory = directory
-            self.mountProcess = mountProcess
+            mountProcess = process
+            self.backoff = backoff
         }
 
-        func stopMountProcess() {
-            guard mountProcess.state == .running, !sentTermination else { return }
+        func stopOpeningMount() {
+            guard !sentTermination, mountProcess.state == .running else { return }
+            if launch.project != nil {
+                guard !hasMounted, !mountProcess.projectAttached, mountProcess.projectSyncStatus == nil,
+                      !mountProcess.projectConflictDetected else { return }
+            }
             sentTermination = true
             mountProcess.terminate()
         }
+    }
+
+    private struct Reconnect {
+        let launch: MountLaunch
+        let due: TimeInterval
+        let backoff: Int
     }
 
     package private(set) var state = MountState()
@@ -31,64 +47,172 @@ package final class MountController {
 
     private let effects: any LauncherEffects
     private var session: Session?
+    private var reconnect: Reconnect?
     private var poll: (any MountPoll)?
+    private var pollGeneration: UInt64 = 0
     private var quitDeadline: TimeInterval?
+    private var checkedRememberedProject = false
+    private var isStarting = false
 
     package init(effects: any LauncherEffects) {
         self.effects = effects
     }
 
     package func start(object: String) {
-        guard session == nil, !object.isEmpty else { return }
+        guard canStart, !object.isEmpty else { return }
+        isStarting = true
+        defer { isStarting = false }
+        apply(.selection(nil))
         guard !object.utf8.contains(0) else {
-            apply(.argumentUnrepresentable)
+            apply(.launchRefused(.argumentUnrepresentable))
             return
         }
+        launch(.video(object: object))
+    }
 
-        let directory: URL
+    @discardableResult
+    package func startProject(
+        provider: ProjectProvider,
+        bucket: String,
+        prefix: String,
+        cacheMiB: String,
+        accessKeyID: String,
+        secretAccessKey: String,
+        reconnectOnLaunch: Bool
+    ) -> Bool {
+        guard canStart else { return false }
+        isStarting = true
+        defer { isStarting = false }
+        let profile: ProjectProfile
         do {
-            directory = try effects.makeMountDirectory()
+            profile = try ProjectProfile(
+                provider: provider, bucket: bucket, prefix: prefix, cacheMiB: cacheMiB,
+                accessKeyID: accessKeyID, secretAccessKey: secretAccessKey
+            )
+        } catch let error as ProjectProfileError {
+            apply(.launchRefused(.invalidProject(error)))
+            return false
         } catch {
-            apply(.directoryUnavailable)
-            return
+            apply(.launchRefused(.launchFailed))
+            return false
         }
 
-        let process: any LauncherProcess
+        checkedRememberedProject = true
+        if reconnectOnLaunch {
+            do {
+                try effects.storeRememberedProject(profile)
+                apply(.profilePersistence(hasRememberedProject: true, failure: nil))
+            } catch {
+                apply(.profilePersistence(hasRememberedProject: state.hasRememberedProject, failure: .saveFailed))
+            }
+        } else {
+            removeRememberedProject()
+        }
+        startProject(profile)
+        return true
+    }
+
+    package func restoreRememberedProject() {
+        guard canStart, !checkedRememberedProject else { return }
+        isStarting = true
+        defer { isStarting = false }
+        checkedRememberedProject = true
         do {
-            process = try effects.startMount(object: object, at: directory)
+            let profile = try effects.loadRememberedProject()
+            apply(.profilePersistence(hasRememberedProject: profile != nil, failure: nil))
+            if let profile { startProject(profile) }
         } catch {
-            effects.removeEmptyDirectory(directory)
-            apply(error is MissingMountExecutable ? .executableMissing : .launchFailed)
-            return
+            apply(.profilePersistence(hasRememberedProject: false, failure: .loadFailed))
         }
+    }
 
-        session = Session(directory: directory, mountProcess: process)
-        apply(.launched)
-        poll = effects.schedulePoll { [weak self] in self?.refresh() }
+    package func forgetRememberedProject() {
+        guard canStart else { return }
+        checkedRememberedProject = true
+        removeRememberedProject()
+    }
+
+    package func retryNow() {
+        guard !isStarting, session == nil, let reconnect else { return }
+        isStarting = true
+        defer { isStarting = false }
+        self.reconnect = nil
+        launch(reconnect.launch, backoff: reconnect.backoff)
     }
 
     package func openInFinder() {
-        guard state.phase == .mounted, let session, effects.isMounted(session.directory) == true else {
+        guard state.phase == .mounted, let session, session.mountProcess.state == .running,
+              effects.isMounted(session.directory) == true else {
             refresh()
             return
         }
-        if !effects.openInFinder(session.directory) {
-            apply(.finderFailed)
-        }
+        apply(effects.openInFinder(session.directory) ? .finderOpened : .finderFailed)
     }
 
     package func unmount() {
+        if state.isProject, session != nil || reconnect != nil {
+            removeRememberedProject()
+        }
+        if reconnect != nil { cancelReconnect() }
+        session?.mayReconnect = false
         apply(.unmountRequested)
         if state.phase == .unmounting { refresh() }
     }
 
     package func prepareToQuit() -> QuitDisposition {
+        if reconnect != nil { cancelReconnect() }
         guard session != nil else { return .now }
         if quitDeadline == nil {
             quitDeadline = effects.uptime + 12
             apply(.unmountRequested)
         }
         return .afterUnmount
+    }
+
+    private var canStart: Bool { !isStarting && session == nil && reconnect == nil }
+
+    private func startProject(_ profile: ProjectProfile) {
+        apply(.selection(profile.summary))
+        do {
+            let journal = try effects.projectJournal(for: profile)
+            launch(.project(profile: profile, journal: journal))
+        } catch {
+            apply(.launchRefused(.journalUnavailable))
+        }
+    }
+
+    private func removeRememberedProject() {
+        do {
+            try effects.removeRememberedProject()
+            apply(.profilePersistence(hasRememberedProject: false, failure: nil))
+        } catch {
+            apply(.profilePersistence(hasRememberedProject: state.hasRememberedProject, failure: .removeFailed))
+        }
+    }
+
+    private func launch(_ launch: MountLaunch, backoff: Int = 0) {
+        let directory: URL
+        do {
+            directory = try effects.makeMountDirectory(for: launch)
+        } catch {
+            stopPolling()
+            apply(.launchRefused(error is MountDirectoryOccupied ? .mountDirectoryOccupied : .directoryUnavailable))
+            return
+        }
+
+        let process: any LauncherProcess
+        do {
+            process = try effects.startMount(launch, at: directory)
+        } catch {
+            effects.releaseMountDirectory(directory)
+            stopPolling()
+            apply(.launchRefused(error is MissingMountExecutable ? .executableMissing : .launchFailed))
+            return
+        }
+
+        session = Session(launch: launch, directory: directory, process: process, backoff: backoff)
+        startPolling()
+        apply(.launched)
     }
 
     private func refresh() {
@@ -99,7 +223,27 @@ package final class MountController {
             }
         }
 
-        guard let session, let mounted = effects.isMounted(session.directory) else { return }
+        if let reconnect, effects.uptime >= reconnect.due {
+            retryNow()
+        }
+
+        guard let session else { return }
+        let process = session.mountProcess.state
+        if session.mountProcess.projectConflictDetected { apply(.projectConflictReported) }
+        if session.launch.project != nil, case .exited = process,
+           effects.projectMountOccupied(at: session.directory) {
+            effects.releaseMountDirectory(session.directory)
+            self.session = nil
+            stopPolling()
+            apply(.projectPathOccupied(finalSyncFailed: session.mountProcess.projectFinalSyncFailed))
+            replyToQuit(allowed: false)
+            return
+        }
+        guard let mounted = effects.isMounted(session.directory) else {
+            if case .exited = process { apply(.processExitedWithoutObservation) }
+            return
+        }
+        if mounted { session.hasMounted = true }
 
         if let command = session.unmountProcess {
             guard command.state != .running else { return }
@@ -110,20 +254,66 @@ package final class MountController {
             }
         }
 
-        switch apply(.observed(mounted: mounted, process: session.mountProcess.state)) {
+        let action = apply(.observed(
+            mounted: mounted, process: process,
+            finalSyncFailed: session.mountProcess.projectFinalSyncFailed
+        ))
+        if state.status == .detached { session.mayReconnect = false }
+        if mounted, process == .running {
+            let sync = session.mountProcess.projectSyncStatus
+            apply(.syncReported(sync))
+            if sync == .connected { session.backoff = 0 }
+        }
+
+        switch action {
         case .startUnmount:
             startUnmount(session)
         case .stopMountProcess:
-            session.stopMountProcess()
+            session.stopOpeningMount()
         case .releaseSession:
-            effects.removeEmptyDirectory(session.directory)
-            self.session = nil
-            poll?.invalidate()
-            poll = nil
-            replyToQuit(allowed: true)
+            releaseSession(session, process: process)
         case nil:
             break
         }
+    }
+
+    private func releaseSession(_ session: Session, process: LauncherProcessState) {
+        effects.releaseMountDirectory(session.directory)
+        self.session = nil
+        if session.launch.project != nil, session.mayReconnect, process == .exited(success: false),
+           !session.mountProcess.projectStartupRefused,
+           state.status == .disconnected || state.status == .mountFailed {
+            let delay = TimeInterval(1 << session.backoff)
+            reconnect = Reconnect(
+                launch: session.launch, due: effects.uptime + delay, backoff: min(4, session.backoff + 1)
+            )
+            apply(.reconnectScheduled)
+        } else {
+            stopPolling()
+        }
+        let cleanProjectExit = state.status != .finalSyncFailed && state.status != .projectExitUncertain
+        replyToQuit(allowed: cleanProjectExit)
+    }
+
+    private func cancelReconnect() {
+        reconnect = nil
+        stopPolling()
+        apply(.reconnectCancelled)
+    }
+
+    private func startPolling() {
+        guard poll == nil else { return }
+        let generation = pollGeneration
+        poll = effects.schedulePoll { [weak self] in
+            guard let self, self.pollGeneration == generation else { return }
+            self.refresh()
+        }
+    }
+
+    private func stopPolling() {
+        pollGeneration &+= 1
+        poll?.invalidate()
+        poll = nil
     }
 
     @discardableResult

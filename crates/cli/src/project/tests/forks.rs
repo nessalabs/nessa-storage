@@ -33,7 +33,15 @@ fn spec_fork_002_mount() {
     );
     assert_eq!(
         *fixture.mount_attempts.borrow(),
-        [("/mount".into(), Duration::from_millis(100), 2)],
+        [(
+            "/mount".into(),
+            2,
+            MountOptions {
+                poll: Duration::from_millis(100),
+                sync_events: false,
+                backend: ProjectMountBackend::Default,
+            },
+        )],
     );
 
     let fixture = Fixture::with_history();

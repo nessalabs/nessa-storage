@@ -102,7 +102,7 @@ impl Project {
         let mut state = self.state.lock().unwrap();
         let group = std::mem::take(&mut queue.queue.lock().unwrap().pending);
         queue.changed.notify_all();
-        let outcomes =
+        let (outcomes, conflicts) =
             state.stage_flushes(&self.workspace, group.iter().map(|request| request.key));
         drop(state);
         let mut waiting = queue.queue.lock().unwrap();
@@ -111,5 +111,7 @@ impl Project {
         }
         waiting.active = false;
         queue.changed.notify_all();
+        drop(waiting);
+        self.report_conflicts(conflicts);
     }
 }

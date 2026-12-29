@@ -295,16 +295,18 @@ impl S3Project {
 
     pub(super) fn read_span(&self, span: Span, mode: ReadMode) -> io::Result<Arc<[u8]>> {
         let end = span_end(span)?;
-        let adaptive = mode == ReadMode::Adaptive;
-        let (hit, read_ahead) = {
+        let (hit, read_ahead, window_capacity) = {
             let mut cache = self.cache.lock().expect("project cache");
             let hit = cache.get(span);
-            let read_ahead = if adaptive {
-                cache.observe_read(span)
+            let (read_ahead, window_capacity) = if mode == ReadMode::Adaptive {
+                (
+                    cache.observe_read(span),
+                    cache.available_window_bytes() as u64,
+                )
             } else {
-                0
+                (0, 0)
             };
-            (hit, read_ahead)
+            (hit, read_ahead, window_capacity)
         };
         if let Some(bytes) = self.cached_span(span, hit)? {
             return Ok(bytes);
@@ -319,12 +321,11 @@ impl S3Project {
                 CHUNK_BYTES as u64,
                 false,
             )
-        } else if adaptive && let Some(offset) = small_window_start(span, end) {
-            (
-                offset..(offset + SMALL_WINDOW_BYTES).min(origin.payload_size),
-                SMALL_WINDOW_BYTES,
-                true,
-            )
+        } else if let Some(window) = small_window_start(span, end)
+            .map(|start| start..(start + SMALL_WINDOW_BYTES).min(origin.payload_size))
+            .filter(|range| range.end - range.start <= window_capacity)
+        {
+            (window, SMALL_WINDOW_BYTES, true)
         } else {
             (span.offset..end, span.size, false)
         };

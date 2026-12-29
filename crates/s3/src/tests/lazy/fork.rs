@@ -6,7 +6,9 @@ use std::{
 };
 
 use nessa_storage_core::ObjectLocation;
-use nessa_storage_project::{IndexPublish, ProjectRoot, Publish, Snapshot, Store, Tree};
+use nessa_storage_project::{
+    Entry, IndexPublish, ProjectRoot, Publish, Snapshot, Store, Tree, read_range,
+};
 use nessa_storage_records::encode;
 
 use super::{
@@ -14,7 +16,7 @@ use super::{
     StoredConnector, TEST_TIMEOUT, file_bytes, index, local_file, paged_path, paged_revision,
     sparse_edit, stored_root, stored_span, transport,
 };
-use crate::{Fork, validate_project_location};
+use crate::{Fork, ProjectCacheBudget, validate_project_location};
 
 #[derive(Clone, Debug)]
 struct NamespacedStore(Vec<StoredConnector>);
@@ -32,7 +34,8 @@ impl HttpConnector for NamespacedStore {
 impl NamespacedStore {
     fn open(&self, fork: &Fork) -> io::Result<Arc<S3Project>> {
         let transport = transport(SharedHttpConnector::new(self.clone()), TEST_TIMEOUT);
-        S3Project::open_fork_with_transport(fork, transport).map(Arc::new)
+        S3Project::open_fork_with_transport(fork, transport, ProjectCacheBudget::default())
+            .map(Arc::new)
     }
 }
 
@@ -51,6 +54,44 @@ fn flat(revision: u64, contents: &[u8]) -> Snapshot {
         author: "alice".into(),
         tree: Tree::from([("file".into(), local_file(contents.to_vec()))]),
     }
+}
+
+#[test]
+fn spec_budget_005_inherited() {
+    let (record, stored, _) = paged_revision();
+    let later = encode(&flat(2, b"new parent revision")).unwrap().0;
+    let parent = StoredConnector::at("test-key", BTreeMap::from([(1, record), (2, later)]));
+    let fork = fork("build", 1);
+    let branch = StoredConnector::at(fork.location().key(), BTreeMap::new());
+    let fixture = NamespacedStore(vec![parent.clone(), branch.clone()]);
+    let transport = transport(SharedHttpConnector::new(fixture), TEST_TIMEOUT);
+    let candidate =
+        S3Project::open_fork_with_transport(&fork, transport, "0".parse().unwrap()).unwrap();
+    let project = Arc::new(candidate);
+    let pinned = index(project.clone(), None);
+    assert_eq!(pinned.revision(), 1);
+
+    let path = paged_path(0);
+    let entry = pinned.get(&path).unwrap().unwrap();
+    assert_eq!(&entry, &stored.tree[&path]);
+    let Entry::File { blob, .. } = entry else {
+        panic!("expected an inherited file");
+    };
+    for _ in 0..2 {
+        assert_eq!(read_range(&*project, &blob, 2, 4).unwrap(), b"stor");
+    }
+
+    let span = stored_span(&stored, &path);
+    let payload = span.offset as usize..(span.offset + span.size) as usize;
+    assert!(matches!(
+        parent.storage.lock().unwrap().requests.as_slice(),
+        [Request::Suffix(1), Request::Suffix(1), Request::Range(1, _), Request::Range(1, first), Request::Range(1, second)]
+            if *first == payload && *second == payload
+    ));
+    assert!(matches!(
+        branch.storage.lock().unwrap().requests.as_slice(),
+        [Request::List]
+    ));
 }
 
 #[test]

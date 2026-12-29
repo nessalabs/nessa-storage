@@ -28,7 +28,9 @@ use nessa_storage_project::{
 use nessa_storage_reader::RangeSource;
 use nessa_storage_records::{PageRoot, encode, encode_revision, index_size};
 
-use crate::{S3Object, S3Project, aws::AwsTransport, validate_project_location};
+use crate::{
+    ProjectCacheBudget, S3Object, S3Project, aws::AwsTransport, validate_project_location,
+};
 
 const ETAG: &str = "\"fixture\"";
 const CONTENT_RANGE: &str = "bytes 2-4/8";
@@ -278,15 +280,30 @@ fn project(reply: HttpResponse) -> S3Project {
 fn project_requests(
     requests: impl IntoIterator<Item = ProjectGet>,
 ) -> (S3Project, Arc<AtomicUsize>) {
-    project_connector(
+    project_requests_with_cache_budget(requests, ProjectCacheBudget::default())
+}
+
+fn project_requests_with_cache_budget(
+    requests: impl IntoIterator<Item = ProjectGet>,
+    budget: ProjectCacheBudget,
+) -> (S3Project, Arc<AtomicUsize>) {
+    project_connector_with_cache_budget(
         requests
             .into_iter()
             .map(|get| ProjectRequest::Get(Box::new(get))),
+        budget,
     )
 }
 
 fn project_connector(
     requests: impl IntoIterator<Item = ProjectRequest>,
+) -> (S3Project, Arc<AtomicUsize>) {
+    project_connector_with_cache_budget(requests, ProjectCacheBudget::default())
+}
+
+fn project_connector_with_cache_budget(
+    requests: impl IntoIterator<Item = ProjectRequest>,
+    budget: ProjectCacheBudget,
 ) -> (S3Project, Arc<AtomicUsize>) {
     let calls = Arc::new(AtomicUsize::new(0));
     let connector = SharedHttpConnector::new(ProjectConnector {
@@ -295,7 +312,7 @@ fn project_connector(
     });
     let location = "s3://test-bucket/test-key".parse().unwrap();
     (
-        S3Project::with_transport(&location, transport(connector, TEST_TIMEOUT)),
+        S3Project::with_transport(&location, transport(connector, TEST_TIMEOUT), budget),
         calls,
     )
 }

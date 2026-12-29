@@ -13,6 +13,9 @@ APPLICATION = "NessaStorageApplication"
 EXECUTABLE = "NessaStorage"
 APPLICATION_TESTS = "NessaStorageTests"
 DOMAIN_TESTS = "NessaStorageDomainTests"
+MAC_TESTS = "NessaStorageMacTests"
+
+MAC_TARGETS = {EXECUTABLE, MAC_TESTS}
 
 TARGET_EDGES = {
     DOMAIN: set(),
@@ -20,6 +23,7 @@ TARGET_EDGES = {
     EXECUTABLE: {APPLICATION, DOMAIN},
     APPLICATION_TESTS: {APPLICATION, DOMAIN},
     DOMAIN_TESTS: {DOMAIN},
+    MAC_TESTS: {EXECUTABLE, DOMAIN},
 }
 
 IMPORTS = {
@@ -51,7 +55,7 @@ def main():
     targets = json.loads(manifest.stdout)["targets"]
     required = set(TARGET_EDGES)
     if sys.platform != "darwin":
-        required.remove(EXECUTABLE)
+        required -= MAC_TARGETS
     for name in sorted(required - {target["name"] for target in targets}):
         errors.append(f"Package.swift: required target {name} is missing")
 

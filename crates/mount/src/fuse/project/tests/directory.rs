@@ -148,6 +148,7 @@ fn paged_project(index: &Arc<IndexMemory>) -> Project {
             gid: 1000,
         },
         || SystemTime::UNIX_EPOCH,
+        None,
     )
 }
 

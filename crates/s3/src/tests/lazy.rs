@@ -7,12 +7,14 @@ use std::{
 use nessa_storage_project::{Blob, IndexPublish, Journal, ProjectIndex, ProjectRoot, Workspace};
 use nessa_storage_records::{PageDescriptor, RevisionIndex, decode_revision};
 
+use crate::ProjectCacheBudget;
+
 use super::{
     Entry, ErrorKind, HttpConnector, HttpConnectorFuture, HttpRequest, PageRoot, S3Project,
     SdkBody, SharedHttpConnector, Snapshot, Store, TEST_TIMEOUT, Tree, edit_paged_revision,
     encode_revision, index_size, local_file, paged_candidate, paged_get, paged_path,
-    paged_revision, project_range, project_requests, read_range, record_get, response, stored_span,
-    suffix_get, support::EncodedJournal, transport,
+    paged_revision, project_range, project_requests, project_requests_with_cache_budget,
+    read_range, record_get, response, stored_span, suffix_get, support::EncodedJournal, transport,
 };
 
 mod fork;
@@ -31,6 +33,29 @@ fn page_prefix(record: &[u8], page: &PageDescriptor) -> Range<usize> {
     let end = (start + page.size() as usize).min(record.len().saturating_sub(SUFFIX));
     assert!(start < end);
     start..end
+}
+
+#[test]
+fn spec_budget_005_disabled() {
+    let (record, stored, root) = paged_revision();
+    let first = page_prefix(&record, &root.pages()[0]);
+    let page_get = || {
+        paged_get(
+            1,
+            record_get(record.len(), first.start, &record[first.clone()]),
+        )
+    };
+    let (project, calls) = project_requests_with_cache_budget(
+        [paged_get(1, suffix_get(&record)), page_get(), page_get()],
+        "0".parse().unwrap(),
+    );
+
+    let pinned = index(Arc::new(project), Some(1));
+    let path = paged_path(0);
+    for requests in [2, 3] {
+        assert_eq!(pinned.get(&path).unwrap().as_ref(), stored.tree.get(&path));
+        assert_eq!(calls.load(Ordering::Relaxed), requests);
+    }
 }
 
 #[test]
@@ -195,6 +220,7 @@ impl StoredConnector {
         Arc::new(S3Project::with_transport(
             &location,
             transport(SharedHttpConnector::new(self.clone()), TEST_TIMEOUT),
+            ProjectCacheBudget::default(),
         ))
     }
 }

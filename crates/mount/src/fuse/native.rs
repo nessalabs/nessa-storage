@@ -11,6 +11,11 @@ use signal_hook::low_level::emulate_default_handler;
 
 use super::{Attributes, MountHost, SingleFile};
 
+#[cfg(target_os = "macos")]
+mod fskit;
+#[cfg(target_os = "macos")]
+pub(super) use fskit::serve as serve_fskit;
+
 pub(super) struct Native;
 
 impl MountHost for Native {

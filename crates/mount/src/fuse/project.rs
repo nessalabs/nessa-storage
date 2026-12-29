@@ -1,14 +1,16 @@
 use std::ffi::OsStr;
-use std::io;
+use std::io::{self, Write};
 use std::path::Path;
-use std::sync::{Arc, Mutex, mpsc};
-use std::thread;
-use std::time::{Duration, SystemTime};
+use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 
 use fuser::{Config, FileAttr, FileHandle, FileType, INodeNo, MountOption, OpenFlags};
 use nessa_storage_project::{Entry, ProjectView, Tree, Workspace, validate_path};
 
 use super::{Attributes, BLOCK_SIZE, MountHost, native, prepare_mountpoint};
+#[cfg(target_os = "macos")]
+use crate::ProjectMountBackend;
+use crate::{ProjectMountOptions, ProjectMountSetupFailure, SyncEvent, SyncEventSink};
 use flush::FlushQueue;
 use handles::{File, State};
 
@@ -17,6 +19,7 @@ mod filesystem;
 mod flush;
 mod handles;
 mod snapshot;
+mod sync;
 pub(crate) use snapshot::mount_snapshot;
 #[cfg(test)]
 mod tests;
@@ -24,11 +27,19 @@ mod tests;
 pub(crate) fn mount_project(
     workspace: Arc<Workspace>,
     mountpoint: &Path,
-    poll: Duration,
+    options: ProjectMountOptions,
 ) -> io::Result<()> {
     let mut host = native::Native;
-    let mountpoint = prepare_mountpoint(mountpoint)?;
-    let project = Project::new(workspace, host.attributes(), native::now);
+    let mountpoint = prepare_mountpoint(mountpoint).map_err(ProjectMountSetupFailure::wrap)?;
+    let project = Project::new(workspace, host.attributes(), native::now, options.events);
+    #[cfg(target_os = "macos")]
+    if options.backend == ProjectMountBackend::FsKit {
+        return project.serve(options.poll, |filesystem, attached| {
+            native::serve_fskit(filesystem, &mountpoint, &Config::default(), |volume| {
+                attached(Some(volume))
+            })
+        });
+    }
     let mut config = Config::default();
     config.mount_options = vec![
         MountOption::FSName("nessa-storage-project".into()),
@@ -38,12 +49,18 @@ pub(crate) fn mount_project(
         MountOption::NoSuid,
         MountOption::NoAtime,
     ];
+    #[cfg(target_os = "macos")]
+    {
+        config
+            .mount_options
+            .push(MountOption::CUSTOM("volname=Nessa Storage".into()));
+    }
     #[cfg(target_os = "linux")]
     {
         config.n_threads = Some(4);
     }
-    project.serve(poll, |filesystem, attached| {
-        native::serve(filesystem, &mountpoint, &config, attached)
+    project.serve(options.poll, |filesystem, attached| {
+        native::serve(filesystem, &mountpoint, &config, || attached(None))
     })
 }
 
@@ -54,16 +71,23 @@ struct Project {
     flushes: Arc<FlushQueue>,
     attributes: Attributes,
     clock: fn() -> SystemTime,
+    events: Option<SyncEventSink>,
 }
 
 impl Project {
-    fn new(workspace: Arc<Workspace>, attributes: Attributes, clock: fn() -> SystemTime) -> Self {
+    fn new(
+        workspace: Arc<Workspace>,
+        attributes: Attributes,
+        clock: fn() -> SystemTime,
+        events: Option<SyncEventSink>,
+    ) -> Self {
         Self {
             workspace,
             state: Arc::new(Mutex::new(State::new())),
             flushes: Arc::default(),
             attributes,
             clock,
+            events,
         }
     }
 
@@ -255,56 +279,6 @@ impl Project {
         })
     }
 
-    fn serve(
-        &self,
-        poll: Duration,
-        serve: impl FnOnce(Self, Box<dyn FnOnce() -> io::Result<()> + '_>) -> io::Result<()>,
-    ) -> io::Result<()> {
-        thread::scope(|scope| {
-            let (stop, stopped) = mpsc::channel();
-            let poll_project = self.clone();
-            let mut worker = None;
-            let mounted = serve(
-                self.clone(),
-                Box::new(|| {
-                    worker = Some(
-                        thread::Builder::new()
-                            .name("nessa-project-sync".into())
-                            .spawn_scoped(scope, move || poll_project.poll(stopped, poll))?,
-                    );
-                    Ok(())
-                }),
-            );
-            let Some(worker) = worker else {
-                return mounted;
-            };
-            let _ = stop.send(());
-            worker
-                .join()
-                .map_err(|_| io::Error::other("project sync thread panicked"))?;
-            let synced = self.sync(true);
-            if let Err(error) = &synced
-                && mounted.is_err()
-            {
-                eprintln!("Final project sync failed: {error}");
-            }
-            mounted.and(synced)
-        })
-    }
-
-    fn poll(&self, stopped: mpsc::Receiver<()>, interval: Duration) {
-        let mut previous_error = None;
-        while let Err(mpsc::RecvTimeoutError::Timeout) = stopped.recv_timeout(interval) {
-            let error = self.sync(false).err().map(|error| error.to_string());
-            if let Some(error) = &error
-                && previous_error.as_ref() != Some(error)
-            {
-                eprintln!("Project sync failed: {error}");
-            }
-            previous_error = error;
-        }
-    }
-
     fn sync(&self, closing: bool) -> io::Result<()> {
         let staged = self.stage_released(closing);
         let synced = self.sync_workspace();
@@ -316,20 +290,36 @@ impl Project {
     }
 
     fn sync_workspace(&self) -> io::Result<()> {
-        let result = self.workspace.sync_reporting_conflicts(|conflicts| {
-            for path in conflicts {
-                eprintln!("Project edit preserved at {path:?}");
-            }
-        });
+        let mut preserved = Vec::new();
+        let result = self
+            .workspace
+            .sync_reporting_conflicts(|conflicts| preserved.extend_from_slice(conflicts));
         self.state.lock().unwrap().refresh_stored(&self.workspace);
+        self.report_conflicts(preserved);
         result.map(|_| ())
     }
 
     fn stage_released(&self, closing: bool) -> io::Result<()> {
-        self.state
+        let (result, conflicts) = self
+            .state
             .lock()
             .unwrap()
-            .stage_released(&self.workspace, closing)
+            .stage_released(&self.workspace, closing);
+        self.report_conflicts(conflicts);
+        result
+    }
+
+    fn report_conflicts(&self, conflicts: Vec<String>) {
+        if conflicts.is_empty() {
+            return;
+        }
+        if self.events.is_some() {
+            self.emit(SyncEvent::Conflict);
+        } else {
+            for path in conflicts {
+                let _ = writeln!(io::stderr(), "Project edit preserved at {path:?}");
+            }
+        }
     }
 }
 

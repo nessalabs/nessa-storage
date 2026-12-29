@@ -1,8 +1,10 @@
 use std::{
     borrow::Cow,
     collections::HashMap,
+    fmt,
     io::{self, ErrorKind},
     ops::Range,
+    str::FromStr,
     sync::{Arc, Mutex, OnceLock, Weak},
 };
 
@@ -39,15 +41,53 @@ pub use fork::Fork;
 const REVISION_PREFIX: &str = "/.nessa/revisions/";
 const REVISION_KEY_DIGITS: usize = 20;
 const SUFFIX_BYTES: usize = 65_536;
-const CACHE_BYTES: usize = 32 * 1024 * 1024;
 const CACHED_SPANS: usize = 16_384;
-const PAGE_CACHE_BYTES: usize = 16 * 1024 * 1024;
 const CACHED_PAGES: usize = 1024;
 const CACHED_ORIGINS: usize = 1024;
 const SMALL_FILE_BYTES: u64 = 16 * 1024;
 const SMALL_WINDOW_BYTES: u64 = 256 * 1024;
 const SMALL_WINDOWS: usize = 8;
 const CHUNK_BATCH_BYTES: u64 = 1024 * 1024;
+
+const BYTES_PER_MIB: usize = 1024 * 1024;
+const MAX_CACHE_MIB: u16 = 1024;
+
+/// Retained S3 project index pages and payload, configured in MiB.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ProjectCacheBudget(u16);
+
+impl Default for ProjectCacheBudget {
+    fn default() -> Self {
+        Self(48)
+    }
+}
+
+impl FromStr for ProjectCacheBudget {
+    type Err = &'static str;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        value
+            .parse::<u16>()
+            .ok()
+            .filter(|&mib| mib <= MAX_CACHE_MIB)
+            .map(Self)
+            .ok_or("cache size must be an integer from 0 to 1024 MiB")
+    }
+}
+
+impl fmt::Display for ProjectCacheBudget {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(formatter)
+    }
+}
+
+impl ProjectCacheBudget {
+    fn partition_bytes(self) -> (usize, usize) {
+        let total = usize::from(self.0) * BYTES_PER_MIB;
+        let pages = total / 3;
+        (pages, total - pages)
+    }
+}
 
 pub fn validate_project_location(location: &ObjectLocation) -> io::Result<()> {
     let key = location.key();
@@ -89,14 +129,28 @@ pub struct S3Project {
 
 impl S3Project {
     pub fn open(location: &ObjectLocation, settings: &S3Settings) -> io::Result<Self> {
+        Self::open_with_cache_budget(location, settings, ProjectCacheBudget::default())
+    }
+
+    /// Opens an S3 project with the supplied read cache budget.
+    pub fn open_with_cache_budget(
+        location: &ObjectLocation,
+        settings: &S3Settings,
+        budget: ProjectCacheBudget,
+    ) -> io::Result<Self> {
         validate_project_location(location)?;
         Ok(Self::with_transport(
             location,
             AwsTransport::from_settings(settings, location.bucket())?,
+            budget,
         ))
     }
 
-    pub(super) fn with_transport(location: &ObjectLocation, transport: AwsTransport) -> Self {
+    pub(super) fn with_transport(
+        location: &ObjectLocation,
+        transport: AwsTransport,
+        budget: ProjectCacheBudget,
+    ) -> Self {
         Self {
             transport,
             bucket: location.bucket().to_owned(),
@@ -104,7 +158,7 @@ impl S3Project {
             history: None,
             claim_key: format!("{}{CLAIM_SUFFIX}", location.key()),
             admitted: OnceLock::new(),
-            cache: Mutex::new(ProjectCache::new()),
+            cache: Mutex::new(ProjectCache::new(budget)),
             payload_gets: fetch::PayloadGets::default(),
         }
     }
@@ -922,6 +976,8 @@ struct PageSource {
 }
 
 struct ProjectCache {
+    page_byte_limit: usize,
+    payload_byte_limit: usize,
     origins: LruCache<u64, Arc<Origin>>,
     pins: HashMap<u64, Weak<Origin>>,
     indices: HashMap<u64, Weak<index::S3Index>>,
@@ -938,8 +994,11 @@ struct ProjectCache {
 }
 
 impl ProjectCache {
-    fn new() -> Self {
+    fn new(budget: ProjectCacheBudget) -> Self {
+        let (page_byte_limit, payload_byte_limit) = budget.partition_bytes();
         Self {
+            page_byte_limit,
+            payload_byte_limit,
             origins: LruCache::new(CACHED_ORIGINS.try_into().expect("positive cache capacity")),
             pins: HashMap::new(),
             indices: HashMap::new(),
@@ -1021,10 +1080,10 @@ impl ProjectCache {
 
     fn insert_page(&mut self, page: DecodedPage, origin: &Arc<Origin>) {
         let bytes = cached_page_bytes(&page, page.descriptor(), origin);
-        if bytes > PAGE_CACHE_BYTES || self.pages.get(page.descriptor()).is_some() {
+        if bytes > self.page_byte_limit || self.pages.get(page.descriptor()).is_some() {
             return;
         }
-        while self.page_bytes + bytes > PAGE_CACHE_BYTES || self.pages.len() >= CACHED_PAGES {
+        while self.page_bytes + bytes > self.page_byte_limit || self.pages.len() >= CACHED_PAGES {
             let (descriptor, evicted) = self
                 .pages
                 .pop_lru()
@@ -1053,6 +1112,9 @@ impl ProjectCache {
     }
 
     fn observe_read(&mut self, span: Span) -> u64 {
+        if self.payload_byte_limit == 0 {
+            return 0;
+        }
         if span.size != CHUNK_BYTES as u64 {
             self.chunk_scan = None;
             return 0;
@@ -1076,11 +1138,17 @@ impl ProjectCache {
             last: span,
             adjacent,
         });
-        match adjacent {
+        let read_ahead = match adjacent {
             0 | 1 => 0,
             2 => CHUNK_BATCH_BYTES / 4,
             3 => CHUNK_BATCH_BYTES / 2,
             _ => CHUNK_BATCH_BYTES,
+        };
+        let available = self.payload_byte_limit - self.window_bytes;
+        if read_ahead <= available as u64 {
+            read_ahead
+        } else {
+            0
         }
     }
 
@@ -1146,45 +1214,70 @@ impl ProjectCache {
 
     fn set_chunk_batch(&mut self, batch: ReadBatch, origin: Arc<Origin>) -> io::Result<()> {
         self.check_origin(batch.revision, &origin)?;
-        self.chunk_batch = Some(CachedBatch { batch, origin });
-        self.reserve(0);
+        let buffered = self.window_bytes + batch.bytes.len();
+        if self.reserve(buffered, 0) {
+            self.chunk_batch = Some(CachedBatch { batch, origin });
+        }
         Ok(())
+    }
+
+    fn available_window_bytes(&self) -> usize {
+        self.payload_byte_limit - Self::batch_bytes(self.chunk_batch.as_ref())
     }
 
     fn set_small_window(&mut self, batch: ReadBatch, origin: Arc<Origin>) -> io::Result<()> {
         self.check_origin(batch.revision, &origin)?;
+        let available = self.available_window_bytes();
+        if self.payload_byte_limit == 0 || batch.bytes.len() > available {
+            return Ok(());
+        }
+        let remaining = available - batch.bytes.len();
         let key = (batch.revision, batch.offset);
-        self.window_bytes += batch.bytes.len();
-        if let Some((_, evicted)) = self.small_windows.push(key, CachedBatch { batch, origin }) {
+        if let Some(replaced) = self.small_windows.pop(&key) {
+            self.window_bytes -= replaced.batch.bytes.len();
+        }
+        while self.window_bytes > remaining || self.small_windows.len() >= SMALL_WINDOWS {
+            let (_, evicted) = self.small_windows.pop_lru().expect("evictable window");
             self.window_bytes -= evicted.batch.bytes.len();
         }
-        self.reserve(0);
+        self.window_bytes += batch.bytes.len();
+        let buffered = self.window_bytes + Self::batch_bytes(self.chunk_batch.as_ref());
+        self.reserve(buffered, 0);
+        self.small_windows.put(key, CachedBatch { batch, origin });
         Ok(())
     }
 
     fn insert(&mut self, span: Span, bytes: Arc<[u8]>) {
-        if self.spans.get(&span).is_some() {
+        let buffered = self.window_bytes + Self::batch_bytes(self.chunk_batch.as_ref());
+        if self.spans.get(&span).is_some() || !self.reserve(buffered, bytes.len()) {
             return;
         }
-        self.reserve(bytes.len());
         self.span_bytes += bytes.len();
         self.spans.put(span, bytes);
     }
 
-    fn reserve(&mut self, bytes: usize) {
-        let chunk_bytes = self
-            .chunk_batch
-            .as_ref()
-            .map_or(0, |batch| batch.batch.bytes.len());
-        while self.span_bytes + chunk_bytes + self.window_bytes + bytes > CACHE_BYTES
-            || self.spans.len() >= CACHED_SPANS
-        {
+    fn batch_bytes(batch: Option<&CachedBatch>) -> usize {
+        batch.map_or(0, |entry| entry.batch.bytes.len())
+    }
+
+    fn reserve(&mut self, buffered: usize, incoming_span: usize) -> bool {
+        if self.payload_byte_limit == 0 {
+            return false;
+        }
+        let Some(remaining) = self
+            .payload_byte_limit
+            .checked_sub(buffered + incoming_span)
+        else {
+            return false;
+        };
+        while self.span_bytes > remaining || self.spans.len() >= CACHED_SPANS {
             let (_, evicted) = self
                 .spans
                 .pop_lru()
                 .expect("project cache contains evictable bytes");
             self.span_bytes -= evicted.len();
         }
+        true
     }
 }
 

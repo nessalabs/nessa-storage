@@ -11,13 +11,15 @@ use std::{
 
 use clap::{Args, Subcommand};
 use nessa_storage_core::ObjectLocation;
-use nessa_storage_mount::CoordinatedWorkers;
+use nessa_storage_mount::{
+    CoordinatedWorkers, ProjectFinalSyncFailure, ProjectMountBackend, ProjectMountSetupFailure,
+};
 use nessa_storage_project::coordinated::{Coordinator, LeaseClock};
 use nessa_storage_project::{
     Blob, Entry, Journal, ProjectRoot, PublishedView, Store, Workspace, read_range,
     validate_author, validate_blob, validate_path,
 };
-use nessa_storage_s3::{Fork, validate_project_location};
+use nessa_storage_s3::{Fork, ProjectCacheBudget, validate_project_location};
 use serde_json::{Value, json};
 
 use super::commands::{self, invalid_location, write_json};
@@ -26,6 +28,8 @@ mod clock;
 pub(super) mod link;
 pub(super) mod native;
 mod scope;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod sync_events;
 
 #[cfg(test)]
 mod tests;
@@ -76,6 +80,16 @@ pub(super) enum ProjectCommand {
         /// Poll interval in milliseconds.
         #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u64).range(10..))]
         poll_ms: u64,
+        /// Retained S3 project read cache in MiB. Use 0 to disable.
+        #[arg(long, value_name = "N", default_value_t)]
+        cache_mib: ProjectCacheBudget,
+        /// Report attachment and sync events as JSON lines on stdout.
+        #[arg(long)]
+        sync_events: bool,
+        /// Use the macFUSE FSKit backend on macOS 15.4 or later.
+        #[cfg(target_os = "macos")]
+        #[arg(long)]
+        fskit: bool,
     },
     /// Mount a published S3 project revision read-only in the foreground.
     #[command(
@@ -200,8 +214,19 @@ fn parse_workers(value: &str) -> Result<CoordinatedWorkers, &'static str> {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct MountOptions {
+    poll: Duration,
+    sync_events: bool,
+    backend: ProjectMountBackend,
+}
+
 pub(super) trait Effects {
-    fn open_store(&self, location: &ProjectLocation) -> io::Result<Arc<dyn Store>>;
+    fn open_store(
+        &self,
+        location: &ProjectLocation,
+        budget: ProjectCacheBudget,
+    ) -> io::Result<Arc<dyn Store>>;
 
     fn open_journal(
         &self,
@@ -218,8 +243,12 @@ pub(super) trait Effects {
         socket: &Path,
     ) -> io::Result<(Arc<dyn Journal>, [u8; 32])>;
 
-    fn mount(&self, workspace: Arc<Workspace>, mountpoint: &Path, poll: Duration)
-    -> io::Result<()>;
+    fn mount(
+        &self,
+        workspace: Arc<Workspace>,
+        mountpoint: &Path,
+        options: MountOptions,
+    ) -> io::Result<()>;
 
     fn mount_snapshot(&self, published: PublishedView, mountpoint: &Path) -> io::Result<()>;
 
@@ -241,6 +270,41 @@ pub(super) trait Effects {
 }
 
 #[derive(Debug)]
+struct ProjectStartupRefusal(io::Error);
+
+impl fmt::Display for ProjectStartupRefusal {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(formatter)
+    }
+}
+
+impl Error for ProjectStartupRefusal {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
+fn startup_error(error: io::Error, sync_events: bool) -> io::Error {
+    let kind = error.kind();
+    if sync_events
+        && matches!(
+            kind,
+            ErrorKind::InvalidInput
+                | ErrorKind::Unsupported
+                | ErrorKind::PermissionDenied
+                | ErrorKind::AlreadyExists
+                | ErrorKind::InvalidData
+                | ErrorKind::NotFound
+                | ErrorKind::DirectoryNotEmpty
+                | ErrorKind::NotADirectory
+        )
+    {
+        return io::Error::new(kind, ProjectStartupRefusal(error));
+    }
+    error
+}
+
+#[derive(Debug)]
 struct ScopedServerFailure(io::Error);
 
 impl fmt::Display for ScopedServerFailure {
@@ -256,12 +320,23 @@ impl Error for ScopedServerFailure {
 }
 
 pub(super) fn exit(result: io::Result<()>, stderr: &mut dyn Write) -> ExitCode {
-    if result.as_ref().is_err_and(|error| {
-        error
-            .get_ref()
-            .is_some_and(|cause| cause.is::<ScopedServerFailure>())
-    }) {
-        return ExitCode::FAILURE;
+    if let Err(error) = &result
+        && let Some(cause) = error.get_ref()
+    {
+        if cause.is::<ScopedServerFailure>() {
+            return ExitCode::FAILURE;
+        }
+        let code = if cause.is::<ProjectFinalSyncFailure>() {
+            Some(3)
+        } else if cause.is::<ProjectStartupRefusal>() {
+            Some(4)
+        } else {
+            None
+        };
+        if let Some(code) = code {
+            let _ = writeln!(stderr, "nessa-storage: {error}");
+            return ExitCode::from(code);
+        }
     }
     commands::exit(result, stderr)
 }
@@ -287,20 +362,47 @@ pub(super) fn execute(
             agent,
             journal,
             poll_ms,
+            cache_mib,
+            sync_events,
+            #[cfg(target_os = "macos")]
+            fskit,
         } => {
-            let location = project_location(&project, &fork)?;
-            validate_author(&agent)
-                .map_err(|error| io::Error::new(ErrorKind::InvalidInput, error))?;
-            let (journal, mountpoint) =
-                effects.open_journal(location.journal_location(), &agent, &mountpoint, &journal)?;
-            let store = effects.open_store(&location)?;
-            let workspace = Workspace::open(Arc::clone(&store), journal, agent)?;
-            store.claim(None)?;
-            effects.mount(
-                Arc::new(workspace),
-                &mountpoint,
-                Duration::from_millis(poll_ms),
-            )
+            #[cfg(target_os = "macos")]
+            let backend = if fskit {
+                ProjectMountBackend::FsKit
+            } else {
+                ProjectMountBackend::Default
+            };
+            #[cfg(not(target_os = "macos"))]
+            let backend = ProjectMountBackend::Default;
+            let prepare = || {
+                let location = project_location(&project, &fork)?;
+                validate_author(&agent)
+                    .map_err(|error| io::Error::new(ErrorKind::InvalidInput, error))?;
+                let (journal, mountpoint) = effects.open_journal(
+                    location.journal_location(),
+                    &agent,
+                    &mountpoint,
+                    &journal,
+                )?;
+                let store = effects.open_store(&location, cache_mib)?;
+                let workspace = Workspace::open(Arc::clone(&store), journal, agent)?;
+                store.claim(None)?;
+                Ok((Arc::new(workspace), mountpoint))
+            };
+            let (workspace, mountpoint) =
+                prepare().map_err(|error| startup_error(error, sync_events))?;
+            let options = MountOptions {
+                poll: Duration::from_millis(poll_ms),
+                sync_events,
+                backend,
+            };
+            effects
+                .mount(workspace, &mountpoint, options)
+                .map_err(|error| match error.downcast::<ProjectMountSetupFailure>() {
+                    Ok(error) => startup_error(error.into_inner(), sync_events),
+                    Err(error) => error,
+                })
         }
         ProjectCommand::Snapshot {
             project,
@@ -309,7 +411,7 @@ pub(super) fn execute(
             revision,
         } => {
             let location = project_location(&project, &fork)?;
-            let store = effects.open_store(&location)?;
+            let store = effects.open_store(&location, ProjectCacheBudget::default())?;
             let published = PublishedView::open(store, revision)?;
             effects.mount_snapshot(published, &mountpoint)
         }
@@ -369,7 +471,7 @@ pub(super) fn execute(
             let history = if limit == 0 {
                 Vec::new()
             } else {
-                let store = effects.open_store(&location)?;
+                let store = effects.open_store(&location, ProjectCacheBudget::default())?;
                 history(&store, limit)?
             };
             write_json(stdout, &Value::Array(history))
@@ -382,7 +484,7 @@ pub(super) fn execute(
         } => {
             let location = project_location(&project, &fork)?;
             validate_path(&path).map_err(|error| io::Error::new(ErrorKind::InvalidInput, error))?;
-            let store = effects.open_store(&location)?;
+            let store = effects.open_store(&location, ProjectCacheBudget::default())?;
             let root = open_index(&store, revision)?;
             let revision = root.revision();
             let blob = match root.get(&path)? {
@@ -430,7 +532,7 @@ fn serve(
     }
     let (journal, owner_id) =
         effects.open_coordinator_journal(location.journal_location(), journal, socket)?;
-    let store = effects.open_store(&location)?;
+    let store = effects.open_store(&location, ProjectCacheBudget::default())?;
     let workspace = Workspace::open(Arc::clone(&store), journal, agent)?;
     let coordinator = Coordinator::new(workspace, effects.server_clock())
         .map_err(|fault| io::Error::other(format!("coordinator startup failed: {fault:?}")))?;

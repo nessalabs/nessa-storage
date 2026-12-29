@@ -32,7 +32,7 @@ fi
 work=$(mktemp -d "${TMPDIR:-/tmp}/nessa-storage-projects.XXXXXXXX")
 cidfile="$work/floci.cid"
 declare -A mount_pids=()
-mounts=(alice bob snapshot fork)
+mounts=(alice bob snapshot fork outage)
 
 cleanup() {
     local status=$? author directory pid
@@ -54,6 +54,9 @@ cleanup() {
         fi
     done
     if ((status != 0)); then
+        if [[ -s $work/outage.events ]]; then
+            cat -- "$work/outage.events" >&2
+        fi
         for author in "${mounts[@]}"; do
             if [[ -s $work/$author.log ]]; then
                 cat -- "$work/$author.log" >&2
@@ -121,7 +124,7 @@ start_snapshot() {
     wait_for_mount snapshot
 }
 
-mkdir -- "$work/alice" "$work/bob" "$work/snapshot" "$work/fork"
+mkdir -- "$work/alice" "$work/bob" "$work/snapshot" "$work/fork" "$work/outage"
 floci_start '' projects --cidfile "$cidfile" >/dev/null
 endpoint=$(floci_endpoint "$(< "$cidfile")")
 floci_wait "$endpoint"
@@ -173,4 +176,5 @@ stop_mount fork
 
 stop_mount alice
 stop_mount bob
+timeout --kill-after=5s 150s python3 -E "$scripts/project-outage.py" "$NESSA_BIN" "s3://$bucket/outage" "$work"
 printf 'Floci project smoke test passed.\n'

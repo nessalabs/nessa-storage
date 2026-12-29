@@ -11,7 +11,8 @@ use nessa_storage_records::encode;
 use super::{
     ProjectGet,
     fetch::{GatedProject, complete, finish, first_wave, gated_responses},
-    local_file, paged_get, project_requests, record_get, suffix_get,
+    local_file, paged_get, project_requests, project_requests_with_cache_budget, record_get,
+    suffix_get,
 };
 use crate::S3Project;
 
@@ -69,6 +70,105 @@ impl Record {
     fn assert_read(&self, project: &S3Project, offset: usize, size: usize) {
         let result = project.read_verified(self.span(offset, size)).unwrap();
         assert_eq!(&*result, &self.bytes[offset..offset + size]);
+    }
+}
+
+#[test]
+fn spec_budget_004_oversized() {
+    let size = 1024 * 1024;
+    let record = Record::new(1, size + WINDOW);
+    let (project, calls) = project_requests_with_cache_budget(
+        [record.suffix(), record.get(0..size), record.get(0..size)],
+        "1".parse().unwrap(),
+    );
+
+    for requests in [2, 3] {
+        record.assert_read(&project, 0, size);
+        assert_eq!(calls.load(Ordering::Relaxed), requests);
+    }
+}
+
+#[test]
+fn spec_budget_006_mixed_reads() {
+    let small = Record::new(1, 2 * WINDOW + 160 * 1024);
+    let chunks = Record::new(2, 2 * WINDOW);
+    let chunk = CHUNK_BYTES;
+    let (project, calls) = project_requests_with_cache_budget(
+        [
+            small.suffix(),
+            small.window(0),
+            small.window(1),
+            small.window(2),
+            chunks.suffix(),
+            chunks.get(0..chunk),
+            chunks.get(chunk..2 * chunk),
+            chunks.get(2 * chunk..3 * chunk),
+        ],
+        "1".parse().unwrap(),
+    );
+
+    for index in 0..3 {
+        small.assert_read(&project, index * WINDOW, FILE);
+    }
+    for index in 0..3 {
+        chunks.assert_read(&project, index * chunk, chunk);
+    }
+    assert_eq!(calls.load(Ordering::Relaxed), 8);
+}
+
+#[test]
+fn spec_budget_007_unadmittable_window() {
+    let chunks = Record::new(1, 4 * WINDOW);
+    let small = Record::new(2, 2 * WINDOW);
+    let chunk = CHUNK_BYTES;
+    let (project, calls) = project_requests_with_cache_budget(
+        [
+            chunks.suffix(),
+            chunks.get(0..8 * chunk),
+            small.suffix(),
+            small.get(FILE..2 * FILE),
+            small.get(2 * FILE..3 * FILE),
+        ],
+        "1".parse().unwrap(),
+    );
+
+    let spans = [0, 1, 2, 3].map(|index| chunks.span(index * chunk, chunk));
+    let loaded = project
+        .read_verified_batch(&spans, ReadMode::Adaptive)
+        .unwrap();
+    for (index, bytes) in loaded.iter().enumerate() {
+        assert_eq!(&**bytes, &chunks.bytes[index * chunk..(index + 1) * chunk]);
+    }
+    for offset in [FILE, 2 * FILE, FILE] {
+        small.assert_read(&project, offset, FILE);
+    }
+    assert_eq!(calls.load(Ordering::Relaxed), 5);
+}
+
+#[test]
+fn spec_budget_005_retry() {
+    let record = Record::new(1, WINDOW);
+    let span = record.span(FILE, FILE);
+    let required = FILE..2 * FILE;
+    let mut corrupt = record.bytes[required.clone()].to_vec();
+    corrupt[0] ^= 1;
+    let bad = paged_get(1, record_get(record.bytes.len(), FILE, &corrupt));
+    let (project, calls) = project_requests_with_cache_budget(
+        [
+            record.suffix(),
+            bad,
+            record.get(required.clone()),
+            record.get(required),
+        ],
+        "0".parse().unwrap(),
+    );
+
+    let error = project.read_verified(span).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidData);
+    assert_eq!(error.to_string(), "invalid project file span digest");
+    for requests in [3, 4] {
+        record.assert_read(&project, FILE, FILE);
+        assert_eq!(calls.load(Ordering::Relaxed), requests);
     }
 }
 

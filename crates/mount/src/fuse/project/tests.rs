@@ -15,6 +15,7 @@ use nessa_storage_project::{
 use super::{Attributes, Project};
 
 mod directory;
+mod reconnect;
 
 const ROOT: INodeNo = INodeNo::ROOT;
 
@@ -81,6 +82,7 @@ struct StoreMemory {
     publishing: Mutex<Option<Gate>>,
     reading: Mutex<Option<Gate>>,
     reads: AtomicUsize,
+    unavailable: AtomicBool,
 }
 
 impl StoreMemory {
@@ -108,6 +110,9 @@ impl Store for StoreMemory {
     }
 
     fn revision(&self, revision: u64) -> io::Result<Option<Snapshot>> {
+        if self.unavailable.load(Ordering::Relaxed) {
+            return Err(io::ErrorKind::ConnectionRefused.into());
+        }
         Ok(self
             .history
             .lock()
@@ -119,6 +124,9 @@ impl Store for StoreMemory {
 
     fn publish(&self, candidate: &Snapshot) -> io::Result<Publish> {
         Gate::wait(&self.publishing);
+        if self.unavailable.load(Ordering::Relaxed) {
+            return Err(io::ErrorKind::ConnectionRefused.into());
+        }
         let mut history = self.history.lock().unwrap();
         if history.snapshots.contains_key(&candidate.revision) {
             return Ok(Publish::Occupied);
@@ -176,6 +184,7 @@ fn project(store: &Arc<StoreMemory>, author: &str, journal: Arc<JournalMemory>) 
             gid: 1000,
         },
         || SystemTime::UNIX_EPOCH,
+        None,
     )
 }
 

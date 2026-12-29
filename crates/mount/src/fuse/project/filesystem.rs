@@ -16,6 +16,10 @@ const TTL: Duration = Duration::ZERO;
 
 impl Filesystem for Project {
     fn init(&mut self, _: &Request, config: &mut KernelConfig) -> io::Result<()> {
+        #[cfg(target_os = "macos")]
+        config.set_max_write(1024 * 1024).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "unsupported macOS write size")
+        })?;
         let _ = config.add_capabilities(InitFlags::FUSE_ATOMIC_O_TRUNC);
         Ok(())
     }
