@@ -5,7 +5,7 @@ kind: statechart
 status: implemented
 summary: Direct clients and mounts share a coordinator. Independent mounts exchange revisions. A writable fork starts at an immutable parent revision.
 parent: storage
-sourceRevision: "6bc2fea144985571d8381ce2e18b79de48bf15c5"
+sourceRevision: "948a7424084c16b45a2a8a785bb2d7b568bf41d9"
 sources:
   - crates/cli/src/project/link/tests/handles.rs
   - crates/mount/src/fuse/coordinated/queue.rs
@@ -274,9 +274,9 @@ stateDiagram-v2
     class Disconnected ended
 ```
 
-A [mount queue](../../crates/mount/src/fuse/coordinated/queue.rs) dispatches idle calls immediately. Concurrent eligible read-only opens and file releases can share a [batch](../../design/features/storage/reopen.md) of at most four operations. The coordinator checks the active session and executes them in order. A bad slot, contradictory handle or lost reply fences the mount before dispatching more work. A request already received can finish after a disconnect. Remount and inspect before repeating it. A lock created with exclusive file creation remains until unlinked. A Linux `flock` survives duplicate descriptor closes and ends on unlock, final close or session teardown. An open handle follows a rename. Replacement and unlink detach the previous file while references remain. Detached data lives only in memory.
+A [Linux coordinated attach](../../design/features/storage/parallel.md) uses one FUSE worker by default. With multiple workers the [mount queue](../../crates/mount/src/fuse/coordinated/queue.rs) still dispatches idle calls immediately. With four workers, concurrent eligible read-only opens and file releases can share a [batch](../../design/features/storage/reopen.md) of at most four operations. The coordinator checks the active session and executes them in order. A bad slot, contradictory handle or lost reply fences the mount before dispatching more work. A request already received can finish after a disconnect. Remount and inspect before repeating it. A lock created with exclusive file creation remains until unlinked. A Linux `flock` survives duplicate descriptor closes and ends on unlock, final close or session teardown. An open handle follows a rename. Replacement and unlink detach the previous file while references remain. Detached data lives only in memory.
 
-The [scenarios](../../design/features/storage/coordination.md) cover admission, ordering, identity, locking and failure. The [kernel workflow](../../scripts/coordinated.sh) checks restart while publication is unavailable. See the [two-host measurements and limits](../design.md#measurements-with-two-linux-hosts) for differences from ext4, including POSIX record locks and post-append file positions. This review excludes automatic takeover and native macOS execution.
+The [scenarios](../../design/features/storage/coordination.md) cover admission, ordering, identity, locking and failure. The [kernel workflow](../../scripts/coordinated.sh) checks one and four workers and restart while publication is unavailable. See the [two-host measurements and limits](../design.md#measurements-with-two-linux-hosts) for differences from ext4, including POSIX record locks and post-append file positions. This review excludes automatic takeover and native macOS execution.
 
 ## Scoped coordinator
 
@@ -414,7 +414,7 @@ An old handle can still list a name after a peer removes it. A fresh open sees t
 
 ### Directory permission
 
-A lookup can reuse an existing binding when the parent and child have live support in this session. Root is permanent. A hit adds a local reference. Forget pays off those references before releasing the server's count. The [client cache](../../crates/project/src/coordinated/cache/browse.rs) keeps that accounting even when it evicts the name. A supported name hit refreshes the linked attribute with the same child stamp. This does not extend permission.
+A lookup can reuse an existing binding when the parent and child have live support in this session. Root is permanent. A positive lookup hit adds a local reference. Forget pays off those references before releasing the server's count. The [client cache](../../crates/project/src/coordinated/cache/browse.rs) keeps that accounting even when it evicts the name. A supported name hit refreshes the linked attribute with the same child stamp. A confirmed absent child needs a live parent stamp and a timed grant for the observed epoch. The mount returns the ordinary missing error and incurs no reference credit. Local hits do not extend permission.
 
 ```mermaid card=lifecycle title="Directory permission"
 stateDiagram-v2
@@ -422,7 +422,7 @@ stateDiagram-v2
     Online --> Checking: send an eligible operation
     Checking --> Protected: matching grant class and epoch before deadline
     Checking --> Online: missing or late grant or ordinary refusal
-    Protected --> Protected: supported name or linked attribute hit
+    Protected --> Protected: supported name, confirmed absence or linked attribute hit
     Protected --> Protected: current read-only handle confirms metadata, EOF or resident bytes
     Protected --> Checking: surrender and send another eligible operation
     Protected --> Online: expiry or another wire operation

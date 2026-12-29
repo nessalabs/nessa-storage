@@ -40,6 +40,8 @@ mkdir -p "$HOME/live-project"
 ./target/release/nessa-storage project attach "$HOME/.nessa-live/project.sock" "$HOME/live-project"
 ```
 
+A Linux attach uses one FUSE worker by default. Set `--workers 2` or `--workers 4` to compare workloads with overlapping filesystem callbacks. Each mount still uses one ordered coordinator connection. See [Linux measurements](docs/design.md#linux-lookup-and-scheduling-costs) for worker counts, kernel requests and object traffic.
+
 The server can return the first directory page when opening a directory it has already listed. A directory handle keeps its original listing. Reopen it to see a peer's changes. The server packs sizes, types and executable bits with the names it lists. By default every live lookup and attribute check still reaches the server. Sequential reads can bring back more of the last 64 KiB chunk already needed for the read. These caches use memory only.
 
 By default, a repeat read asks the coordinator whether the saved bytes still match the file. This saves bandwidth. On Linux, for bursts of reads on the same open file, you can use this attach command instead.
@@ -48,11 +50,11 @@ By default, a repeat read asks the coordinator whether the saved bytes still mat
 ./target/release/nessa-storage project attach --read-delegations "$HOME/.nessa-live/project.sock" "$HOME/live-project"
 ```
 
-This option also lets the mount reuse linked names and attributes it has already looked up, including parent directories. A writer can request those permissions back before changing any name or file. A first lookup, a negative result and an attribute check by open handle still go to the server. The cache works with ordinary directories, including trees without version control.
+This option also lets the mount reuse linked names and attributes it has already looked up, including parent directories. It can also reuse a confirmed missing name while the directory grant and parent remain valid. The first lookup goes to the server. A writer can request those permissions back before changing any name or file. The cache works with ordinary directories, including trees without version control.
 
 A second read inside a saved range can grant brief permission for local reads. While directory permission is current, a validated read-only open can also answer metadata, EOF and matching resident reads locally. A waiting writer asks the reader to return that permission early. If the reader is unreachable, the writer waits for protection to expire. A file grant or ordinary directory grant can block it for up to 160 ms. On a slow link a directory grant can block it for up to 1,600 ms. Leave this option off for contended files or if the client's elapsed clock could freeze, roll back or advance at less than half the server's rate, including during VM suspension or migration. See [timing assumptions and measurements](docs/design.md#delegated-reads-on-a-live-checkout).
 
-Upgrade both ends together. Attach checks coordinator protocol 6 before mounting. Concurrent read-only opens and releases can share a request. The coordinator still acknowledges each handle operation. The coordinator waits at least 1,600 ms at startup to cover prior grants. See [directory caching, search and transfer measurements](docs/design.md#directory-delegations-and-storage-traffic) for measurements and limits. Before any downgrade, unmount every client, stop the coordinator and allow at least 1,600 ms for outstanding permissions to expire. Never restart an older coordinator while clients could still be using grants.
+Upgrade both ends together. Attach checks coordinator protocol 7 before mounting. With four workers, eligible read-only opens and releases can share a request. The coordinator still acknowledges each handle operation. The coordinator waits at least 1,600 ms at startup to cover prior grants. See [directory caching, search and transfer measurements](docs/design.md#directory-delegations-and-storage-traffic) for measurements and limits. Before any downgrade, unmount every client, stop the coordinator and allow at least 1,600 ms for outstanding permissions to expire. Never restart an older coordinator while clients could still be using grants.
 
 On a second host, forward the socket privately with OpenSSH. Replace the SSH destination and absolute server path. Leave the tunnel open, then run the same attach command in a second terminal there.
 
@@ -285,6 +287,8 @@ just test unit
 | `just test providers` | [Probe one explicitly configured live scratch bucket](#check-an-object-storage-provider). Excluded from `all`. |
 | `just test coordinated` | Check directory snapshots, metadata, streaming, lock behavior, disconnection and crash recovery with two Linux mounts and isolated Floci |
 | `just bench coordinated` | Compare directory listings, nested path checks, recursive content searches, sequential and repeated reads, competing writes and syncs with native ext4 on Linux |
+| `just profile-fuse < capture.trace` | [Summarize elapsed kernel FUSE requests](docs/fuse-profile.md) from a saved Linux tracefs snapshot |
+| `just test fuse-profile` | Check pairing, trace integrity and aggregate reporting with offline fixtures |
 | `just test integration` | Run kernel, S3, media and project tests |
 | `just test all` | Combine the Rust CI and Linux integration checks |
 | `just test swift` | Check Swift boundaries and run the launcher domain and application scenarios with Swift 6 |

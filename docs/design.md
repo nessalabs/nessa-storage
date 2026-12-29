@@ -69,6 +69,8 @@ The server acknowledges linked edits after journal persistence. Publication runs
 
 Direct I/O and zero metadata timeouts keep the kernel out of read validation. The coordinator orders selection of a live read under its operation lock. It releases that lock for the selected file fetch and remote publication. Other operations, including some metadata lookups and journal writes, can still hold the lock during I/O. One connection handles one request at a time. Mount heartbeats run every three seconds and an idle mount connection expires after twelve. Direct sessions have their own [idle timeout](#indexed-search-and-sessions). The server admits up to 32 connections, 1,024 simultaneous handles and eight distinct pinned directory snapshots. Limits protect server memory and thread counts. A full directory can be streamed in windows of 256 rows. The [feature plan](../design/features/storage/coordination.md) lists costs and failure cases.
 
+Linux coordinated mounts use one FUSE worker by default. Use `project attach --workers 2` or `--workers 4` to admit concurrent FUSE callbacks when evaluating parallel workloads. Every worker count keeps one ordered connection. Four workers can batch adjacent eligible read-only opens and releases. The [kernel workflow](../scripts/coordinated.sh) exercises the default on one mount and four workers on another.
+
 ### Direct commands, writable forks and validated Linux pages
 
 The [agent CLI](../README.md#use-a-live-project-without-a-mount) can search beside the coordinator. A search uses a dedicated or shared session socket and returns only matching paths. Clients do not need to download every candidate file. A [writable fork](../README.md#work-on-a-writable-fork) keeps the selected history available to ordinary filesystem tools. The [plan and scenarios](../design/features/storage/direct.md) cover the limits and failure modes.
@@ -130,6 +132,85 @@ Two Linux hosts used a coordinated fork with 8 MiB of pages per client. We check
 
 We held a revision upload and paused the emulator, then acknowledged a rename, mode change, truncate and 4,476 new bytes. Both the direct client and peer mount saw the pending bytes. After killing the coordinator the disconnected client received I/O errors and its direct command failed. We confirmed the old stored bytes before replay. Both hosts recovered the exact file and mode. Directory sync and a direct object-store read confirmed publication. The parent remained at revision 9. This checks process failure with the journal disk intact. It does not simulate loss of that disk or simultaneous storage failures.
 
+### Linux lookup and scheduling costs
+
+We compared [the previous build](https://github.com/nessalabs/nessa-storage/commit/ecd308161f1e067c5ce330afdbba82e2a97efb06) and [the new build](https://github.com/nessalabs/nessa-storage/commit/948a7424084c16b45a2a8a785bb2d7b568bf41d9) on Linux with ext4 and a local Floci object store. The source checkout had 14,387 regular files in 2,167 directories, totaling 182,631,278 bytes. We omitted three symbolic links. Git used the same local Git database and searched two tracked subtrees. Ripgrep included hidden files, ignored no paths, treated bytes as text and disabled mmap. Both ran fixed-string path searches with two threads. We checked all 40 Git results against the native tree and all 6,301 ripgrep results against an independent byte scan.
+
+The search tool, mount and coordinator shared one logical CPU. Each writable mount used read delegations and a 256 MiB file cache. The kernel page cache stayed enabled. We timed the commands separately from tracing. Warm figures are medians of eight alternating runs per build and six native runs. Fresh figures use four new mount and coordinator pairs per build in alternating order, with Git first and ripgrep second. The latter can reuse Git's reads.
+
+| Search time, ms | Native warm | Previous warm | New warm | Previous fresh pair | New fresh pair |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Git grep | 54.44 | 994.26 | 711.06 | 2,595.76 | 2,221.68 |
+| Ripgrep | 94.02 | 1,946.65 | 1,541.72 | 3,452.95 | 3,210.58 |
+
+Warm elapsed time fell by 28.5% for Git and 20.8% for ripgrep. The new mount still took 13.1 and 16.4 times as long as ext4. Across the four fresh pairs, ranged object GETs rose from 6,203 to 6,264 and response bodies from 955,762,355 to 964,949,817 bytes. The increase was about 1% in both measures. All timed, unchanged warm searches recorded zero ranged GETs. A separate Git trace after writes fetched another 65,536 bytes. The counter includes suffix reads during each command and excludes mount startup, listings, headers, upload and peer traffic. Local emulation measures application bytes and misses real network delay and billing rules.
+
+#### Where the time went
+
+[Kernel send and end events](fuse-profile.md) counted **exactly the same requests** on both builds. Git triggered 140,758 requests, of which 97,256 were LOOKUP. Ripgrep triggered 270,929 requests with 179,096 LOOKUP. A locally answered lookup still moves a request from the kernel to the mount process. In these captures the 95th percentile LOOKUP interval fell from 42 to 30 µs for Git and from 32 to 22 µs for ripgrep. A separate scheduler sample summed Linux schedstat deltas across the mount's threads. Runnable time can overlap between threads and cannot be added to elapsed time.
+
+| Mount work | Git previous | Git new | Ripgrep previous | Ripgrep new |
+| --- | ---: | ---: | ---: | ---: |
+| CPU time, ms | 580 | 379 | 1,041 | 750 |
+| Runnable wait, ms | 1,242 | 213 | 2,186 | 475 |
+| Scheduled slices | 248,852 | 120,081 | 454,131 | 243,795 |
+
+In a separate instrumented build, 362,595 of 389,024 Git lookups across one fresh and three warm searches stayed local, averaging 339 ns inside the mount. The other 26,429 averaged 26 µs on the connection. Of those 389,024 lookups, 117,203 waited in a queue for an average of 27 µs. These spans can overlap. Four workers contended for one ordered connection. Pinning the same workload to one CPU and varying the worker count gave warm Git medians of 1,014 ms with four, 859 ms with two and 773 ms with one. One also won a separate four-CPU trial. A cloned FUSE descriptor and a prototype that drained a queue of waiting operations failed to beat the single worker. The default is now one. Measure `--workers 2` or `--workers 4` for workloads that can overlap more independent work.
+
+Eight readers each read and checked 64 small files. In four trials, median time for all readers to finish fell from 71.89 to 50.52 ms (ext4 5.61 ms). With a competing writer doing twelve 100-byte writes, each followed by fsync, the same readers went from 221.50 to 167.67 ms (ext4 7.68 ms). The 95th percentile write plus fsync across 48 writes fell from 23.70 to 13.22 ms (ext4 3.27 ms). Local sync and publication to an emulator have different failure domains.
+
+#### What can safely be cached
+
+Only the coordinator can confirm that a name is absent under a live parent grant. Protocol 7 distinguishes this outcome from an arbitrary lookup error. Reuse ends when the grant, parent identity or cache generation changes. No inode reference is acquired for a missing child. In separate frame counts for 512 warmed misses, root-level coordinator lookups fell from 512 to zero and a nested case fell from 1,024 to zero. Across seven batches the median time per nested miss went from 56.05 to 23.19 µs (ext4 1.34 µs). These savings are between mount and coordinator. The kernel still needs a reply.
+
+An experimental 30-second directory lifetime reduced Git LOOKUP calls to 19,016. While the mount process was paused a peer completed a rename and the kernel returned the old inode. With zero lifetimes the call waited and correctly reported the missing name on resume. Live kernel entry and attribute lifetimes stay at zero. We also kept close-time error reporting intact.
+
+[Linux FUSE over io_uring](https://docs.kernel.org/filesystems/fuse/fuse-io-uring.html) can reduce wakeups. The Rust FUSE library used here does not support this transport. We tested it separately with libfuse 3.18.3 on an immutable in-memory tree of 14,390 checkout paths, including the symlink names. Parent directories were cached and file lifetimes were zero. Five alternating trials of 100,730 operations each gave median path open with `O_PATH` and close of 6.314 µs classic and 5.997 µs with the ring. Stat took 9.699 and 9.822 µs respectively. Server context switches fell by 23% and 29%, but latency ranges overlapped and the direction varied. This probe bypassed storage and the coordinator. We kept the existing transport.
+
+A promising follow-up is to reuse path components where the kernel can prove the view is still valid. [CoFS](https://www.usenix.org/conference/fast26/presentation/wang-li) targets immutable container layers. [DFUSE](https://www.asafcidon.com/uploads/5/9/7/0/59701649/dfuse.pdf) moves lease checks into a modified kernel. Immutable snapshots and live writable names have different invalidation requirements. Any live optimization must pass the paused-reader rename test first.
+
+#### Peer visibility, isolation and journal replay
+
+Two Linux hosts exercised a shared writable project with 8 MiB per client. Cached misses turned into hits after peer creation and rename. We checked held descriptors, same-size replacements, size and mode changes, unlink, name reuse, searches, and twelve successive replacements. Separate tenants reused the same project and path names under different operating system accounts. Tests checked private sockets, state, indexes and search results before and after restart. The audit check found 203 distinct terminal request IDs with no dropped records.
+
+With publication blocked, both hosts saw an acknowledged rename, mode change, truncate and 4,476 new bytes. Killing the coordinator forced disconnected lookups and searches to fail. The object store still held the old content. Replaying the 7,773-byte journal recovered the exact name, mode, length and bytes. After sync we checked the object independently and opened it again remotely. The parent remained at revision 9. This covers a process crash with the journal disk intact. Disk loss and simultaneous failures remain untested.
+
+#### Same-host comparison with JuiceFS
+
+We also ran [JuiceFS Community Edition 1.4.2](https://github.com/juicedata/juicefs/releases/tag/v1.4.2) as a separate benchmark tool. We verified the file contents after copying the tree. JuiceFS used local SQLite metadata, the same Floci instance, a 256 MiB memory cache, default metadata timeouts and no writeback option. The search processes and filesystem daemons shared one logical CPU. Metadata placement, kernel page caching, publication and visibility guarantees differ. These results characterize this configuration. They cannot rank managed services, other metadata engines or multi-node throughput.
+
+A new series interleaved six repetitions per system on the same unmodified tree. The table shows median elapsed times. Both mounts produced the exact expected paths. No repeated search fetched any object data.
+
+| Warm search | ext4 | Previous mount | New mount | JuiceFS |
+| --- | ---: | ---: | ---: | ---: |
+| Git grep | 51.80 ms | 915.84 ms | 624.85 ms | 1,676.01 ms |
+| Ripgrep | 88.15 ms | 1,773.05 ms | 1,354.54 ms | 3,123.93 ms |
+
+For one first pass after mounting, Git and ripgrep took 1.72 s and 2.47 s on the new mount and 6.40 s and 5.80 s on JuiceFS. The new mount fetched 237,996,426 bytes in 1,567 GETs and JuiceFS fetched 183,652,030 bytes in 14,263 GETs. This sample used 89% fewer requests and 30% more bytes. The proxy counted whole and ranged GET response bodies during the commands. Coordinator startup separately included a 65,536-byte tail request and a listing. A separate JuiceFS run with attribute, entry and directory entry timeouts set to zero took 13.73 s for warm Git and 34.84 s for warm ripgrep (six-run medians), despite zero data GETs. Turning off those timeouts increases local metadata work and does not make the two consistency models equivalent.
+
+We then walked sorted paths, checked sizes, opened each regular file read-only and closed it without reading, and finally verified SHA-256 for every file. Each row is a separate pass over the tree, reported as the median of three interleaved trials in milliseconds. The first full-content pass still needed 104 GETs and 45,145,133 bytes on the new mount. Both subsequent passes and all three JuiceFS passes needed zero. A path-only search can finish before reading the end of a matching file.
+
+| Operation across the checkout | ext4 | New mount | JuiceFS |
+| --- | ---: | ---: | ---: |
+| List and sort paths | 15.48 | 198.33 | 1,034.06 |
+| Check sizes | 25.19 | 291.81 | 1,315.43 |
+| Open and close | 46.02 | 644.38 | 2,438.95 |
+| Read and hash all files | 183.41 | 1,121.63 | 4,102.25 |
+
+We ran the public [JuiceFS bench](https://juicefs.com/docs/community/performance_evaluation_guide#juicefs-bench) command in disposable directories on each filesystem. These are three-trial medians in files per second. The benchmark writes, reads and stats the same files. We preserved system caches. [Its write loop](https://github.com/juicedata/juicefs/blob/v1.4.2/cmd/bench.go) skips fsync and ignores close errors, so use the separate recovery and sync results for durability.
+
+```sh
+SKIP_DROP_CACHES=true juicefs --no-agent bench --big-file-size 0 --small-file-size 4K --small-file-count 100 --threads 1 "$scratch"
+```
+
+| Operation | ext4 | New mount | JuiceFS |
+| --- | ---: | ---: | ---: |
+| Write 4 KiB | 31,770 | 1,312 | 540 |
+| Read 4 KiB | 171,084 | 13,898 | 6,516 |
+| Stat | 395,565 | 74,037 | 25,310 |
+
+The published [JuiceFS and EFS mdtest comparison](https://juicefs.com/docs/community/mdtest) measures metadata calls against remote services with different hardware. [SPEC SFS software builds](https://www.spec.org/sfs2014/results/res2019q1/sfs2014-20181218-00055.txt) and [IO500](https://io500.org/submissions/view/838) stress broader workloads at scale. Their scores do not predict the time for one client to search this checkout.
+
 ### Coherent reads and search groups
 
 We compared the [prior build](https://github.com/nessalabs/nessa-storage/commit/1128bc621e175370de661c0312781e51e41f839f) and the four changes on Linux. The verified checkout had 14,387 regular files in 2,167 directories and 182,631,278 file bytes. Three symlinks were excluded. Native measurements used the same bytes on ext4. We checked complete matching path sets against native tools and an independent byte scan. The OS page cache remained enabled.
@@ -140,7 +221,7 @@ Linux starts relative FUSE validity timers when processing replies. A stalled re
 
 A test on 48 real files populated adjacent 4 KiB ranges, reopened each file and read 4 KiB straddling the boundary. We compared the bytes to native files. The number of coordinator READ calls fell from 48 to zero. Median read time with a frame counter fell from 0.109 to 0.015 ms. Open and close each still used 48 requests.
 
-[Protocol 6](../design/features/storage/reopen.md) combines up to four pending eligible operations without a batching timer. Each operation gets its own handle outcome and audit identity. The server remains responsible for open descriptors, detached bytes and locks. A purely local open cannot survive replacement while its reader is unreachable. Retaining closed handles would pin storage and consume descriptor slots. Upgrade both peers together.
+[Ordered handle batching](../design/features/storage/reopen.md), introduced in protocol 6, combines up to four pending eligible operations without a batching timer. Each operation gets its own handle outcome and audit identity. The server remains responsible for open descriptors, detached bytes and locks. A purely local open cannot survive replacement while its reader is unreachable. Retaining closed handles would pin storage and consume descriptor slots. Upgrade both peers together.
 
 Eight concurrent readers opened and released 280 descriptors. The previous build sent 560 handle requests. The current build sent 400, including 106 batches. Elapsed time in this small instrumented run was 0.32 s previous and 0.34 s current including a fixed 0.25 s drain. Ordinary Git combined just five pairs per warm scan. A separate cold Git kernel trace counted 140,758 FUSE calls including 97,256 lookups on each build.
 
@@ -554,13 +635,13 @@ In a three-mount experiment, holding the operation lock during a conflict delaye
 
 ### Directory delegations and storage traffic
 
-Coordinator protocol 6 preserves the two directory grant intervals introduced in protocol 5 and adds [ordered handle batches](../design/features/storage/reopen.md). Upgrade both ends together. The journal and project object formats are unchanged. See the [feature plan and ordering cases](../design/features/storage/browse.md).
+Coordinator protocol 7 adds a confirmed absent-child outcome to delegated lookups. It preserves the two directory grant intervals and [ordered handle batches](../design/features/storage/reopen.md). Upgrade both ends together. The journal and project object formats are unchanged. See the [feature plan and ordering cases](../design/features/storage/browse.md).
 
 A scan of an ordinary directory can repeatedly resolve every parent of each file. On one source tree a Git search opened 8,697 files. The previous build sent 95,639 lookups and 116,284 attribute requests. With Linux read delegations the same search sent 14,157 lookups and 4,044 attribute requests. File opens were unchanged. Both delivered 85,728,463 file bytes in 8,699 reads. The search command has no privileged storage path.
 
 **Metadata.** During listing, keep size and executable status alongside each name and kind in the coordinator cursor. Populate the live lookup cache only from a current page. This avoids another index read while keeping the kernel's listing response small. Handle-specific hints never become lookup references.
 
-The first positive lookup binds a real inode on the server. A mount using `--read-delegations` can reuse session-backed names and attributes within a directory grant. A cache hit requires a valid elapsed clock, a matching epoch and retained lookup references. A local lookup incurs a credit against a later kernel forget. Credits survive observation eviction. At capacity a new credit falls back to the server. Negative lookups go to the coordinator. Handle attributes require a matching validated open or a server check.
+The first positive lookup binds a real inode on the server. A mount using `--read-delegations` can reuse session-backed names and attributes within a directory grant. A cache hit requires a valid elapsed clock, a matching epoch and retained lookup references. A local positive lookup incurs a credit against a later kernel forget. Credits survive observation eviction. At capacity a new credit falls back to the server. A confirmed absent child can be reused under a current directory grant with the same epoch and live parent stamp. It consumes no lookup credit. The kernel receives the ordinary missing error. A backing store reporting a missing object never authorizes a local miss. Handle attributes require a matching validated open or a server check.
 
 A client has one grant slot. It surrenders permission before an ordinary wire request. A matching eligible reply can renew directory permission until the deadline set before sending. The [timing rules](#metadata-latency-and-persistent-postings) cover slow links and restart. Every logical edit conflicts with all directory grants, even in an unrelated subtree. The writer requests return and waits for surrender or expiry. Disconnection preserves protection through the deadline, including before binding a new inode in place of a retired one. A request waiting for its own data or publication barrier can still time out and fence its mount.
 
