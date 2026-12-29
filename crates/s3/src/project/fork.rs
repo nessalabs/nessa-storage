@@ -65,7 +65,10 @@ impl Fork {
 impl S3Project {
     /// Opens the fork after checking the parent revision's immutable index.
     pub fn open_fork(fork: &Fork, settings: &S3Settings) -> io::Result<Self> {
-        Self::open_fork_with_transport(fork, AwsTransport::from_settings(settings)?)
+        Self::open_fork_with_transport(
+            fork,
+            AwsTransport::from_settings(settings, fork.location().bucket())?,
+        )
     }
 
     pub(crate) fn open_fork_with_transport(

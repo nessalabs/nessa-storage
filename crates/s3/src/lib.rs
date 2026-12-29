@@ -15,7 +15,7 @@ use std::io::{self, ErrorKind};
 use nessa_storage_core::ObjectLocation;
 use nessa_storage_reader::RangeSource;
 
-pub use aws::S3Settings;
+pub use aws::{S3ProviderOrigin, S3Settings};
 pub use project::{Fork, S3Project, validate_project_location};
 
 use aws::AwsTransport;
@@ -31,7 +31,10 @@ pub struct S3Object {
 impl S3Object {
     /// Opens a validated object location with the supplied S3 settings and fetches its metadata.
     pub fn open(location: &ObjectLocation, settings: &S3Settings) -> io::Result<Self> {
-        Self::open_with_transport(location, AwsTransport::from_settings(settings)?)
+        Self::open_with_transport(
+            location,
+            AwsTransport::from_settings(settings, location.bucket())?,
+        )
     }
 
     fn open_with_transport(location: &ObjectLocation, transport: AwsTransport) -> io::Result<Self> {

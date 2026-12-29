@@ -6,7 +6,7 @@ use std::{
 
 use aws_sdk_s3::{
     Client, Config,
-    config::{Credentials, Region, StalledStreamProtectionConfig},
+    config::{Builder, Credentials, Region, StalledStreamProtectionConfig},
     error::SdkError,
     primitives::ByteStream,
 };
@@ -36,8 +36,9 @@ pub(super) struct AwsTransport {
 }
 
 impl AwsTransport {
-    pub fn from_settings(settings: &S3Settings) -> io::Result<Self> {
-        Self::new(settings.client(), REQUEST_TIMEOUT)
+    pub fn from_settings(settings: &S3Settings, bucket: &str) -> io::Result<Self> {
+        let client = Client::from_conf(settings.client_config(bucket)?.build());
+        Self::new(client, REQUEST_TIMEOUT)
     }
 
     pub fn new(client: Client, timeout: Duration) -> io::Result<Self> {
@@ -160,10 +161,45 @@ impl Intercept for RequirePartialContent {
     }
 }
 
+/// An endpoint origin with provider-specific S3 defaults.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub enum S3ProviderOrigin {
+    Railway,
+    R2,
+}
+
+impl S3ProviderOrigin {
+    /// Identifies the provider of a bare, normalized HTTPS origin.
+    pub fn identify(endpoint: &Url) -> Option<Self> {
+        if endpoint.scheme() != "https"
+            || endpoint.port().is_some()
+            || endpoint.path() != "/"
+            || !endpoint.username().is_empty()
+            || endpoint.password().is_some()
+            || endpoint.query().is_some()
+            || endpoint.fragment().is_some()
+        {
+            return None;
+        }
+        let host = endpoint.host_str()?;
+        if host == "t3.storageapi.dev" {
+            return Some(Self::Railway);
+        }
+        let prefix = host.strip_suffix(".r2.cloudflarestorage.com")?;
+        let account = prefix
+            .strip_suffix(".eu")
+            .or_else(|| prefix.strip_suffix(".fedramp"))
+            .unwrap_or(prefix);
+        (account.len() == 32 && account.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            .then_some(Self::R2)
+    }
+}
+
 pub struct S3Settings {
     credentials: Credentials,
     region: Region,
     endpoint: Option<Url>,
+    railway: bool,
 }
 
 impl S3Settings {
@@ -186,6 +222,13 @@ impl S3Settings {
                 "set AWS_SECRET_ACCESS_KEY",
             ));
         }
+        let endpoint = endpoint.map(validate_endpoint).transpose()?;
+        let provider = endpoint.as_ref().and_then(S3ProviderOrigin::identify);
+        let default_region = if provider.is_some() {
+            "auto"
+        } else {
+            "us-east-1"
+        };
         Ok(Self {
             credentials: Credentials::new(
                 access_key_id,
@@ -194,8 +237,9 @@ impl S3Settings {
                 None,
                 "explicit",
             ),
-            region: Region::new(region.unwrap_or_else(|| "us-east-1".to_owned())),
-            endpoint: endpoint.map(validate_endpoint).transpose()?,
+            region: Region::new(region.unwrap_or_else(|| default_region.to_owned())),
+            endpoint,
+            railway: provider == Some(S3ProviderOrigin::Railway),
         })
     }
 
@@ -207,7 +251,20 @@ impl S3Settings {
         self.region.as_ref()
     }
 
-    fn client(&self) -> Client {
+    /// Builds the SDK configuration for requests to the supplied bucket.
+    pub fn client_config(&self, bucket: &str) -> io::Result<Builder> {
+        if self.endpoint.is_some() && (bucket.ends_with("--x-s3") || bucket.ends_with("--xa-s3")) {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "S3 Express bucket names require the native AWS endpoint",
+            ));
+        }
+        if self.railway && !valid_railway_bucket(bucket) {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "invalid bucket name for Railway virtual-hosted S3 addressing",
+            ));
+        }
         let mut config = Config::builder()
             .behavior_version_latest()
             .region(self.region.clone())
@@ -221,10 +278,19 @@ impl S3Settings {
         if let Some(endpoint) = &self.endpoint {
             config = config
                 .endpoint_url(endpoint.as_str())
-                .force_path_style(true);
+                .force_path_style(!self.railway);
         }
-        Client::from_conf(config.build())
+        Ok(config)
     }
+}
+
+fn valid_railway_bucket(bucket: &str) -> bool {
+    let bytes = bucket.as_bytes();
+    let edge = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit();
+    (3..=63).contains(&bytes.len())
+        && edge(bytes[0])
+        && edge(bytes[bytes.len() - 1])
+        && bytes.iter().copied().all(|byte| edge(byte) || byte == b'-')
 }
 
 fn validate_endpoint(value: &str) -> io::Result<Url> {

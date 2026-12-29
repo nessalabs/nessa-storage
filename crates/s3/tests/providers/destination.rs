@@ -1,8 +1,8 @@
 use std::{fs::File, io::Read};
 
 use aws_sdk_s3::Config;
-use aws_sdk_s3::config::{Credentials, Region};
 use aws_smithy_types::retry::RetryConfig;
+use nessa_storage_s3::{S3ProviderOrigin, S3Settings};
 use url::Url;
 
 use super::{Check, Failure};
@@ -11,17 +11,6 @@ pub(super) struct Destination {
     pub(super) provider: &'static str,
     pub(super) bucket: String,
     pub(super) config: Config,
-}
-
-fn config(endpoint: &str, region: String, credentials: Credentials, path_style: bool) -> Config {
-    Config::builder()
-        .behavior_version_latest()
-        .endpoint_url(endpoint)
-        .force_path_style(path_style)
-        .region(Region::new(region))
-        .credentials_provider(credentials)
-        .retry_config(RetryConfig::disabled())
-        .build()
 }
 
 pub(super) fn live(read: impl Fn(&str) -> Option<String>) -> Check<Destination> {
@@ -42,7 +31,7 @@ pub(super) fn live(read: impl Fn(&str) -> Option<String>) -> Check<Destination> 
         _ => return Err(Failure::new("NESSA_S3_PROVIDER must be railway, r2 or b2")),
     };
     let bucket = required("NESSA_S3_SCRATCH_BUCKET")?;
-    if !valid_bucket(&bucket) || (provider == "railway" && bucket.contains('.')) {
+    if !valid_bucket(&bucket) {
         return Err(Failure::new("invalid NESSA_S3_SCRATCH_BUCKET"));
     }
     let region = required("AWS_REGION")?;
@@ -58,42 +47,46 @@ pub(super) fn live(read: impl Fn(&str) -> Option<String>) -> Check<Destination> 
     let endpoint = Url::parse(&raw_endpoint).map_err(|_| invalid_endpoint)?;
     let host = endpoint.host_str().ok_or(invalid_endpoint)?;
     if endpoint.scheme() != "https"
-        || !valid_host(provider, host, &region)
+        || !valid_provider_origin(provider, &endpoint, host, &region)
         || !(raw_endpoint == format!("https://{host}")
             || raw_endpoint == format!("https://{host}/"))
     {
         return Err(invalid_endpoint);
     }
-    let credentials = Credentials::new(
+    let settings = S3Settings::new(
         required("AWS_ACCESS_KEY_ID")?,
         required("AWS_SECRET_ACCESS_KEY")?,
         read("AWS_SESSION_TOKEN").filter(|value| !value.is_empty()),
-        None,
-        "scratch",
-    );
+        Some(region),
+        Some(endpoint.as_str()),
+    )
+    .map_err(|_| invalid_endpoint)?;
+    let config = settings
+        .client_config(&bucket)
+        .map_err(|_| Failure::new("invalid NESSA_S3_SCRATCH_BUCKET"))?
+        .retry_config(RetryConfig::disabled())
+        .build();
     Ok(Destination {
         provider,
         bucket,
-        config: config(
-            endpoint.as_str(),
-            region,
-            credentials,
-            provider != "railway",
-        ),
+        config,
     })
 }
 
 pub(super) fn floci(endpoint: &str) -> Check<Destination> {
     super::floci_endpoint::validate(endpoint).map_err(Failure::new)?;
+    let bucket = format!("nessa-storage-{}", nonce()?);
+    let settings = S3Settings::new("test".into(), "test".into(), None, None, Some(endpoint))
+        .map_err(|_| Failure::new("configure Floci endpoint"))?;
+    let config = settings
+        .client_config(&bucket)
+        .map_err(|_| Failure::new("configure Floci bucket"))?
+        .retry_config(RetryConfig::disabled())
+        .build();
     Ok(Destination {
         provider: "floci",
-        bucket: format!("nessa-storage-{}", nonce()?),
-        config: config(
-            endpoint,
-            "us-east-1".into(),
-            Credentials::new("test", "test", None, None, "floci"),
-            true,
-        ),
+        bucket,
+        config,
     })
 }
 
@@ -105,18 +98,10 @@ pub(super) fn nonce() -> Check<String> {
     Ok(format!("{:032x}", u128::from_be_bytes(bytes)))
 }
 
-fn valid_host(provider: &str, host: &str, region: &str) -> bool {
+fn valid_provider_origin(provider: &str, endpoint: &Url, host: &str, region: &str) -> bool {
     match provider {
-        "railway" => host == "t3.storageapi.dev",
-        "r2" => host
-            .strip_suffix(".r2.cloudflarestorage.com")
-            .is_some_and(|prefix| {
-                let account = prefix
-                    .strip_suffix(".eu")
-                    .or_else(|| prefix.strip_suffix(".fedramp"))
-                    .unwrap_or(prefix);
-                account.len() == 32 && account.bytes().all(|value| value.is_ascii_hexdigit())
-            }),
+        "railway" => S3ProviderOrigin::identify(endpoint) == Some(S3ProviderOrigin::Railway),
+        "r2" => S3ProviderOrigin::identify(endpoint) == Some(S3ProviderOrigin::R2),
         "b2" => host == format!("s3.{region}.backblazeb2.com"),
         _ => false,
     }

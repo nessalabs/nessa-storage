@@ -92,7 +92,7 @@ impl S3Project {
         validate_project_location(location)?;
         Ok(Self::with_transport(
             location,
-            AwsTransport::from_settings(settings)?,
+            AwsTransport::from_settings(settings, location.bucket())?,
         ))
     }
 
