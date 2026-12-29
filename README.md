@@ -50,7 +50,7 @@ By default, a repeat read asks the coordinator whether the saved bytes still mat
 
 This option also lets the mount reuse linked names and attributes it has already looked up, including parent directories. A writer can request those permissions back before changing any name or file. A first lookup, a negative result and an attribute check by open handle still go to the server. The cache works with ordinary directories, including trees without version control.
 
-A second read inside a saved range can grant brief permission for local reads. A waiting writer asks the reader to return that permission early. If the reader is unreachable, the writer still waits for the 160 ms protection interval to expire. Leave this option off for contended files or if the client's elapsed clock could freeze, roll back or advance at less than half the server's rate, including during VM suspension or migration. See [timing assumptions and measurements](docs/design.md#delegated-reads-on-a-live-checkout).
+A second read inside a saved range can grant brief permission for local reads. While directory permission is current, a validated read-only open can also answer metadata, EOF and matching resident reads locally. A waiting writer asks the reader to return that permission early. If the reader is unreachable, the writer still waits for the 160 ms protection interval to expire. Leave this option off for contended files or if the client's elapsed clock could freeze, roll back or advance at less than half the server's rate, including during VM suspension or migration. See [timing assumptions and measurements](docs/design.md#delegated-reads-on-a-live-checkout).
 
 Upgrade both ends together. Attach checks coordinator protocol 4 before mounting. See [directory caching, search and transfer measurements](docs/design.md#directory-delegations-and-storage-traffic) for measurements and limits. Before any downgrade, unmount every client, stop the coordinator and allow at least 160 ms for outstanding permissions to expire. Never restart an older coordinator while clients could still be using grants.
 
@@ -93,7 +93,9 @@ Use `--socket PATH` to override the environment for one command. Paths are relat
 
 Success exits with 0. An empty search exits with 1. Direct command errors exit with 2 and write diagnostics to stderr. Check status before trusting streamed output. A failed command may have emitted a partial result. An interrupted put can have taken effect. Inspect the file before deciding whether to try again. A successful put has reached publication.
 
-The coordinator builds summaries of verified files during search. Later searches can rule out files without downloading them again. A short term (under five bytes), a common term or an evicted summary can still require a full scan. Restarting the coordinator drops this index. The [benchmark](docs/design.md#indexed-search-and-sessions) separates first use, new terms and exact repeats.
+Each search selects one view and checks the current paths. The coordinator records compact summaries of fully verified files. A summary can answer a one-byte query exactly or rule out a longer term. A common term may still read most of the data. See the [measurements](docs/design.md#live-reads-and-reusable-search-indexes) for first use, repeat queries and restart.
+
+The coordinator may use up to 96 MiB for `search-index` inside the journal’s private lock directory. The file contains digests and facts about bytes in the project. Protect it like project data. Restart can reuse intact summaries. A missing or damaged cache causes extra reads. If the file is damaged, stop the coordinator and inspect it before removing only that file. Preserve the journal, its lock directory and coordinator identity. See [search design and the proposed hosting boundary](docs/search-and-tenancy.md).
 
 ### Keep an agent connection open
 
@@ -113,7 +115,7 @@ Read through `{"done":true}` for each command, including a search with no matche
 
 ### Reuse verified bytes on Linux
 
-Use `project attach --cache-mib 256 "$NESSA_SOCKET" "$HOME/live-project"` to give one client up to 256 MiB of anonymous kernel pages. The default is 0 and the maximum is 1,024 MiB. This uses memory and may use swap. The client keeps no persistent download directory. A cache hit after reopening a file still requires the coordinator to check the handle and generation. The optional read delegations above are separate. When space runs out, the client admits new ranges less often to keep some earlier reads through a scan. Large sweeps can still evict all useful entries.
+Use `project attach --cache-mib 256 "$NESSA_SOCKET" "$HOME/live-project"` to give one client up to 256 MiB of anonymous kernel pages. The default is 0 and the maximum is 1,024 MiB. This uses memory and may use swap. The client keeps no persistent download directory. Every reopen still goes through the coordinator. With `--read-delegations`, that open can confirm resident bytes of the same generation and size under a current directory grant. Otherwise the client asks the coordinator to confirm the read. When space runs out, the client admits new ranges less often to keep some earlier reads through a scan. Large sweeps can still evict all useful entries.
 
 ### Work on a writable fork
 

@@ -73,7 +73,7 @@ Direct I/O and zero metadata timeouts keep the kernel out of read validation. Th
 
 The [agent CLI](../README.md#use-a-live-project-without-a-mount) can search beside the coordinator. A search uses a dedicated or shared session socket and returns only matching paths. Clients do not need to download every candidate file. A [writable fork](../README.md#work-on-a-writable-fork) keeps the selected history available to ordinary filesystem tools. The [plan and scenarios](../design/features/storage/direct.md) cover the limits and failure modes.
 
-**Direct search.** Select one live view, then walk ordered pages outside writer admission. Bound the index scan by the requested directory. An unrelated failing page beyond that range shouldn't break a scoped search. Use a [linear byte matcher](https://doi.org/10.1137/0206024) across chunk boundaries and verify through EOF before caching a new decision. Include hidden and binary files. Keep decisions for two exact queries, keyed within each query by size, digest and whole-file or chunked representation. Recheck the chunk layout and pending bytes. Resolve visible names again for every query. A directory rename does not require a cache update. The [incremental index](#indexed-search-and-sessions) can skip files on a new literal.
+**Direct search.** Select one live view, then walk ordered pages outside writer admission. Bound the index scan by the requested directory. An unrelated failing page beyond that range shouldn't break a scoped search. Use a [linear byte matcher](https://doi.org/10.1137/0206024) across chunk boundaries and verify through EOF before caching a new decision. Include hidden and binary files. Keep two recent and two protected exact queries, keyed within each query by size, digest and whole-file or chunked representation. Recheck the chunk layout and pending bytes. Resolve visible names again for every query. A directory rename does not require a cache update. The [incremental index](#live-reads-and-reusable-search-indexes) can skip files on a new literal.
 
 **Writable copies.** A name and base revision identify one fork under a reserved S3 prefix. A read at or below the base uses the parent's immutable history. All newer reads and writes use the fork. An empty fork opens at its base. Check that base at startup and refuse records with invalid revision order. A fork shares existing chunks and index pages, owns its own write claim and journals under its own identity. Parent and child can write the same revision number without selecting each other's data. Protect every referenced parent revision from deletion.
 
@@ -130,9 +130,57 @@ Two Linux hosts used a coordinated fork with 8 MiB of pages per client. We check
 
 We held a revision upload and paused the emulator, then acknowledged a rename, mode change, truncate and 4,476 new bytes. Both the direct client and peer mount saw the pending bytes. After killing the coordinator the disconnected client received I/O errors and its direct command failed. We confirmed the old stored bytes before replay. Both hosts recovered the exact file and mode. Directory sync and a direct object-store read confirmed publication. The parent remained at revision 9. This checks process failure with the journal disk intact. It does not simulate loss of that disk or simultaneous storage failures.
 
+### Live reads and reusable search indexes
+
+The [current plan](../design/features/storage/sweep.md) covers read authority, storage bounds and failure handling. The [research note](search-and-tenancy.md) compares database designs, search indexes and the proposed customer boundary.
+
+We compared [the prior release build](https://github.com/nessalabs/nessa-storage/commit/b3ccf6793dcc591763c0ecf600375e13a21276c8) and [the new source](https://github.com/nessalabs/nessa-storage/commit/9ab66646a9ef16eee74f66a8b6b9226befb9674c) on the same Linux host. A real checkout provided 14,387 regular files, 2,167 directories and 182,631,278 file bytes. We checked the paths, modes and Git blob identities and excluded three symbolic links. All data searches included hidden and binary files. A byte scan and native ripgrep agreed on the matching path sets for all 36 literals. The writable project used the same files in nine revisions on local Floci. Counts below are successful S3 range and suffix response body bytes after startup. They include index traffic and exclude headers, writes and client output. They measure neither a cloud bill nor WAN performance.
+
+#### Where mounted searches spend time
+
+Two-thread ripgrep listed 6,301 paths. We used fixed strings with no ignores or mmap. The metadata and payload caches started empty on each mount. First mounted scans are single samples. Subsequent rows report medians from alternating previous and new builds. Each mount client, coordinator and application had one logical CPU. The native reference had the same application affinity. This check did not flush the host page cache.
+
+| Client | First scan, seconds | Repeated scan, seconds | Repeated GET payload, MB |
+| --- | ---: | ---: | ---: |
+| Native ext4, five-run median | — | 0.120 | — |
+| Previous, 32 MiB | 14.54 | 12.66 | 204.16 |
+| Current, 32 MiB | 12.29 | 11.65 | 202.31 |
+| Previous, 256 MiB | 17.66 | 11.98 | 0 |
+| Current, 256 MiB | 15.59 | 8.27 | 0 |
+
+Each 32 MiB median covers three repeats and each 256 MiB median covers four. Traffic came from separate metered scans. A separate unpaired 32 MiB run reversed the timing result (13.37 s previous, 18.07 s current). On a two-directory Git grep using the same external index, 40 matches took 69 ms on native disk, 5.22 s previously and 5.55 s now with 32 MiB, averaging two runs each. Host variance is substantial. These samples establish no general Git speedup.
+
+The first kernel traces recorded 483,137 and 483,138 requests. Both included 214,381 GETATTR, 179,096 LOOKUP, 37,827 READ and 14,387 each of OPEN, FLUSH and RELEASE. Kernel permission and freshness checks dominate the request count. In separate 256 MiB socket traces, coordinator requests fell from 117,350 to 104,546 on first use and 118,080 to 51,881 on repeat. READ calls reaching the coordinator on repeat fell from 37,827 to zero. The client checked generation and length against a current read-only open. Every open and close still reached the coordinator. Linux still had to cross the FUSE boundary, even with zero object downloads.
+
+#### Direct literal search
+
+Each unmetered build ran three fresh coordinators in alternating order with one CPU each. These are median one-shot command times including setup and path collection. The initial term ran once per coordinator followed by three repeats each. Each other term ran once per coordinator after that warm-up. Native times are medians of five ripgrep invocations. The native program and direct client both return paths. The direct client can use the project index. Metered runs used a separate loopback proxy.
+
+| Search | Matches | Native ms | Previous ms | Current ms | Previous MB | Current MB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Initial | 6,301 | 120 | 1,872 | 2,178 | 194.98 | 194.98 |
+| Exact repeat | 6,301 | 120 | 18.2 | 16.5 | 0 | 0 |
+| New term | 157 | 98 | 142 | 137 | 17.73 | 18.75 |
+| New rare term | 46 | 89 | 57 | 61 | 6.16 | 7.22 |
+| New absent term | 0 | 91 | 18 | 30 | 0 | 0 |
+| New common term | 3,417 | 101 | 953 | 861 | 126.96 | 127.10 |
+| New two-byte term | 5,595 | 102 | 1,392 | 1,214 | 191.41 | 176.58 |
+
+Creating the index cost time on the first scan and 60,249,806 bytes in the coordinator's private directory. Each of two new eight-byte versions appended 126 bytes of index data. After a restart the first absent-term search needed 17 GETs and 3,444,387 bytes for metadata, down from 1,186 GETs and 194,981,562 bytes. It took 70 ms versus 2,814 ms through the proxy. These times start after the coordinator opens its socket. They exclude replay and startup grace. Removing seven bytes from a test index caused a complete scan with correct results. A foreign project’s index also resulted in a miss. Both files stayed untouched.
+
+Across 21 new literals after warm-up, the previous coordinator requested 1,399,887,998 bytes in 8,402 GETs. The new one requested 1,344,480,769 bytes in 8,090 GETs. Nine individual searches downloaded more, with the largest increase at 6.96 MB. A separate 14-term workload focused on short queries went from 2,606,126,867 bytes in 15,900 GETs to 1,807,418,695 bytes in 9,295 GETs. One term increased by 2,675 bytes. This workload also includes a six-byte control. The exact byte map answered a new one-byte query with 12,502 matches in 30 ms and no GETs. A popular pair of queries still needed zero GETs after the 14 intervening queries. The previous cache had to fetch 320.22 MB again.
+
+The first parallel prototype increased transfer. Its workers raced a packed window fill, requesting 59 additional ranges totaling 1,719,302 bytes on the initial scan. The storage adapter now identifies reads that can overlap without disturbing the same window or chunk prediction. In a control build with parallel candidate dispatch disabled, every GET count and payload total matched the final build across the initial scan, repeats and 21 new terms. Under local emulator latency the change in total times across two runs per setting with three coordinator CPUs was small (4.81 s serial and 4.75 s concurrent on average). With a 10 ms artificial delay before each range or suffix response body, the 157-match term averaged 1,351 ms serial and 1,055 ms concurrent over two runs each. The 3,417-match term averaged 10.58 s and 9.45 s. All six operations in that sequence had identical request and payload totals across settings. A delayed proxy omits real network bandwidth limits, retries and provider behavior.
+
+#### Peer and recovery checks
+
+Two Linux machines attached to one writable fork with 8 MiB caches and read delegations. We paused consumption of a 12,503-path search after its first output. A peer overwrote and synced one file. The original stream finished with the old ordered set. The next invocation matched all 12,502 remaining paths. We checked same-size replacement, open handles, reopen, suspended readers, rename over an existing file, unlink, modes, 12 replacement cycles and repeated queries on one connection.
+
+With publication blocked and the emulator paused, the peer observed an acknowledged rename, mode change, truncate and 4,476 bytes. We killed the coordinator. Both stat calls failed with EIO. Direct and persistent session requests failed. Floci still contained the earlier published bytes before replay. The same journal recovered the exact path, mode and bytes. Directory fsync published them. The recovered one-byte search matched all 12,502 paths and the parent remained at revision nine. This checks process loss with the journal intact. It does not simulate losing that disk or establish customer isolation.
+
 ### Indexed search and sessions
 
-The [search plan](../design/features/storage/indexed.md) adds per-content byte summaries, scan-resistant admission and [agent sessions](../README.md#keep-an-agent-connection-open). Search builds each filter while reading a file for an exact decision. Five consecutive bytes update three bits in one word. A missing bit in any sampled window rules out that literal. A possible match still needs verification. Short terms, saturated filters and uncached files can require a full read. An exact answer remains reusable for the same query and content. This coordinator-local index has no rebuild job, writes or persistent footprint. It costs up to 60 MiB of filter payload plus metadata and active builders. It disappears on restart.
+The initial [search plan](../design/features/storage/indexed.md) introduced per-content byte summaries, scan-resistant admission and [agent sessions](../README.md#keep-an-agent-connection-open). This earlier experiment measured a 60 MiB in-memory five-byte filter that disappeared on restart. See [the current experiment](#live-reads-and-reusable-search-indexes) for the updated short-term filters, memory budget and recovery rules.
 
 #### Time and transfer for literal searches
 

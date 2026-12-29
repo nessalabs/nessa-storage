@@ -5,8 +5,12 @@ kind: system
 status: implemented
 summary: Clients use direct commands or filesystem mounts to access live projects, isolated forks, published snapshots and individual objects.
 parent: null
-sourceRevision: "59b320ae2fc1411b347f0bcb57048bd296c918fe"
+sourceRevision: "9ab66646a9ef16eee74f66a8b6b9226befb9674c"
 sources:
+  - crates/journal/src/search_index.rs
+  - crates/project/src/coordinated/direct/scan/cache/persistence.rs
+  - crates/project/src/coordinated/direct/scan/parallel.rs
+  - design/features/storage/sweep.md
   - crates/cli/src/direct/session.rs
   - crates/project/src/coordinated/cache/admission.rs
   - crates/project/src/coordinated/direct/scan/summary.rs
@@ -70,6 +74,8 @@ flowchart LR
     CLI -->|Snapshot| Fixed[Read-only revision]
     CLI -->|Search, list, read or put| Direct[One command or sequential session]
     Direct --> Owner
+    Owner -->|Check current content| Filters[Verified search summaries]
+    Filters -->|Optional replay and append| IndexFile[Private disposable index]
     CLI -->|Attach| Client[Live mount]
     Client -->|Same open handle| Range[Read cache]
     Client -->|Linux, optional| Pages[Anonymous pages]
@@ -77,7 +83,7 @@ flowchart LR
     Range -->|Validate or request permission| Owner[Coordinator]
     Client -->|Read a pinned listing| Page[Directory window]
     Page -->|Missing rows| Owner
-    Client -->|Names and attributes| Names[Directory permission]
+    Client -->|Names, attributes and validated read-only opens| Names[Directory permission]
     Names -->|First lookup or expired permission| Owner
     Client -->|Edits| Owner
     Owner -->|Request early return| Client
@@ -94,7 +100,7 @@ flowchart LR
 
 ## Access a project
 
-[Direct commands](projects.md#direct-commands) and live mounts share the same coordinator. An agent can inspect a directory, stream bytes, find literal matches or replace a small file without starting FUSE. Each command selects the current view. The coordinator can use a verified byte summary to rule out a file for a new search. A [writable fork](projects.md#writable-forks) uses its own history above an immutable base. Choose its write mode independently.
+[Direct commands](projects.md#direct-commands) and live mounts share the same coordinator. An agent can inspect a directory, stream bytes, find literal matches or replace a small file without starting FUSE. Each command selects the current view. The coordinator can recover verified summaries after restart, check them against the current view and skip downloads for excluded files. The optional index never determines which edits survive. A [writable fork](projects.md#writable-forks) uses its own history above an immutable base. Choose its write mode independently.
 
 ## Mount a project
 

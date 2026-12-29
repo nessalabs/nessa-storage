@@ -5,8 +5,20 @@ kind: statechart
 status: implemented
 summary: Direct clients and mounts share a coordinator. Independent mounts exchange revisions. A writable fork starts at an immutable parent revision.
 parent: storage
-sourceRevision: "59b320ae2fc1411b347f0bcb57048bd296c918fe"
+sourceRevision: "9ab66646a9ef16eee74f66a8b6b9226befb9674c"
 sources:
+  - crates/cli/src/project/link/frame/tests.rs
+  - crates/journal/src/search_index.rs
+  - crates/journal/src/search_index/format.rs
+  - crates/journal/src/search_index/tests.rs
+  - crates/project/src/coordinated/cache/tests/pages/sweep.rs
+  - crates/project/src/coordinated/direct/scan/cache/hot.rs
+  - crates/project/src/coordinated/direct/scan/cache/hot/tests.rs
+  - crates/project/src/coordinated/direct/scan/cache/persistence.rs
+  - crates/project/src/coordinated/direct/scan/cache/persistence/tests.rs
+  - crates/project/src/coordinated/direct/scan/parallel.rs
+  - crates/project/src/coordinated/direct/scan/parallel/tests.rs
+  - design/features/storage/sweep.md
   - crates/cli/src/direct/session.rs
   - crates/project/src/coordinated/cache/admission.rs
   - crates/project/src/coordinated/direct/scan/summary.rs
@@ -238,7 +250,7 @@ The [scenarios](../../design/features/storage/coordination.md) cover admission, 
 
 ## Direct commands
 
-A [direct client](../../crates/cli/src/direct.rs) opens a private socket for one command or a [sequence of JSON Lines requests](../../crates/cli/src/direct/session.rs). The [server](../../crates/cli/src/project/link/direct.rs) checks the peer, request type, paths and limits. A listing, search or read selects one immutable view of the coordinator's working state. An edit made during that call becomes visible to a subsequent command. Search checks current paths on every invocation. An exact answer requires matching content and query bytes. An [in-memory summary](../../crates/project/src/coordinated/direct/scan/summary.rs) for the same verified content can rule out a different query. Otherwise the matcher checks the bytes. Only a complete verified file can supply a new summary. Eviction or restart loses the summary.
+A [direct client](../../crates/cli/src/direct.rs) opens a private socket for one command or a [sequence of JSON Lines requests](../../crates/cli/src/direct/session.rs). The [server](../../crates/cli/src/project/link/direct.rs) checks the peer, request type, paths and limits. A listing, search or read selects one immutable view of the coordinator's working state. An edit made during that call becomes visible to a subsequent command. Search checks current paths on every invocation. An exact answer requires matching content and query bytes. The [byte set](../../crates/project/src/coordinated/direct/scan/summary.rs) for verified content answers one-byte searches exactly. Probabilistic filters can only rule a file out. Verify remaining candidates through EOF. [Independent reads](../../crates/project/src/coordinated/direct/scan/parallel.rs) can overlap. One owner emits answers in path order. A disconnect stops new work and waits for active helpers.
 
 ```mermaid card=lifecycle title="Direct command"
 stateDiagram-v2
@@ -247,7 +259,11 @@ stateDiagram-v2
     Checking --> Reading: select live view
     Reading --> Reading: send results or progress
     Reading --> Failed: read, connection or validation failure
-    Reading --> Complete: receive final success
+    Reading --> Saving: search has verified new summaries
+    Saving --> Saving: check session and append bounded batch
+    Saving --> Failed: cancelled or fenced
+    Saving --> Complete: healthy end even if cache write failed
+    Reading --> Complete: receive final success without cache work
     Checking --> Waiting: admit whole-file put
     Waiting --> Refused: missing parent or create conflict
     Waiting --> Waiting: resolve older upload or recall permission
@@ -260,7 +276,7 @@ stateDiagram-v2
     Complete --> Checking: session receives next command
     Complete --> [*]: one-shot, EOF or idle expiration
     class Checking start
-    class Reading,Staged working
+    class Reading,Staged,Saving working
     class Waiting waiting
     class Refused,Failed refused
     class Uncertain uncertain
@@ -268,6 +284,8 @@ stateDiagram-v2
 ```
 
 The caller must check the final status. On a session the first reply to each command must acknowledge its sequence number. This identifies the command and carries no durability guarantee. Any failure ends the session. The server closes it after 60 seconds idle between commands. A long scan sends progress when it reaches a checkpoint. A single blocked interval can still exceed the 60-second wait for a reply. A disconnected client cannot assume a put failed. A confirmed put changes the existing inode in place, preserves executable status and reaches the same publication barrier as a synchronous write. The [put tests](../../crates/project/tests/coordinated/direct/put_tests.rs) include a replacement while waiting for recall. The [socket tests](../../crates/cli/src/project/link/direct/tests.rs) cover interruptions and malformed results.
+
+On startup [replay](../../crates/project/src/coordinated/direct/scan/cache/persistence.rs) accepts only complete summaries from the bound [index file](../../crates/journal/src/search_index.rs). Bad framing, checksum or identity discards the restored cache. A miss scans current bytes. A changed file cannot use the old content identity. In-memory exact query results disappear on restart. Cache writes can be lost and never acknowledge a file edit. See [recovery scenarios](../../crates/project/src/coordinated/direct/scan/cache/persistence/tests.rs) and [private file checks](../../crates/journal/src/search_index/tests.rs).
 
 ## Live reads and publication
 
@@ -337,6 +355,7 @@ stateDiagram-v2
     Checking --> Protected: verified reply and grant before local deadline
     Checking --> Online: no grant or ordinary refusal
     Protected --> Protected: supported name or linked attribute hit
+    Protected --> Protected: current read-only handle confirms metadata, EOF or resident bytes
     Protected --> Checking: surrender and send another eligible operation
     Protected --> Online: expiry or another wire operation
     Protected --> Returning: idle recall
@@ -352,7 +371,7 @@ stateDiagram-v2
     class Fenced uncertain
 ```
 
-Every logical mutation conflicts with directory permission. A new epoch drops saved observations. A file grant and a directory grant share one slot. Neither authorizes the other. The [session tests](../../crates/project/tests/coordinated/browse.rs) exercise orphaned identities and writer admission. The [feature plan](../../design/features/storage/browse.md) links the remaining cases.
+Every logical mutation conflicts with directory permission. A new epoch drops saved observations. A file grant and a directory grant share one slot. A file grant cannot authorize a directory lookup. [Directory permission](../../design/features/storage/sweep.md) can also cover an open validated in the same epoch until close or loss of authority. Every mutation waits for this permission. The [client checks](../../crates/project/src/coordinated/cache/tests/pages/sweep.rs) require matching generation, size, handle, inode and range. The [session tests](../../crates/project/tests/coordinated/browse.rs) exercise orphaned identities and writer admission. The [feature plan](../../design/features/storage/browse.md) links the remaining cases.
 
 ### Reading stored ranges
 
@@ -360,7 +379,7 @@ The [S3 adapter](../../crates/s3/src/project/fetch.rs) groups missing immutable 
 
 ### Validating anonymous pages
 
-On Linux the attached client can keep file bytes in a bounded [anonymous file](../../crates/cli/src/project/link/pages/linux.rs). Under byte or entry pressure the [admission policy](../../crates/project/src/coordinated/cache/admission.rs) throttles new insertions by size class. A replacement invalidates the old range even if insertion fails. Each open still goes through the coordinator. A matching saved range supplies a candidate generation. A live confirmation for the current handle and size permits reuse. A new generation returns new bytes. A failed cache read falls back to the regular read. A failed connection discards the cache. A second entry never inherits the first entry's permission. See [cache validation](../../crates/project/src/coordinated/cache/tests/pages.rs) and the [storage limits](../../crates/cli/src/project/link/pages/linux/tests.rs).
+On Linux the attached client can keep file bytes in a bounded [anonymous file](../../crates/cli/src/project/link/pages/linux.rs). Under byte or entry pressure the [admission policy](../../crates/project/src/coordinated/cache/admission.rs) throttles new insertions by size class. A replacement invalidates the old range even if insertion fails. Each open still goes through the coordinator. A matching saved range supplies a candidate generation. A current directory grant and matching validated read-only open can confirm that candidate locally. Otherwise the coordinator must confirm the current handle, generation and size. A new generation returns new bytes. A failed cache read falls back to the regular read. A failed connection discards the cache. A second entry never inherits the first entry's permission. See [cache validation](../../crates/project/src/coordinated/cache/tests/pages.rs) and the [storage limits](../../crates/cli/src/project/link/pages/linux/tests.rs).
 
 ### Read permission
 
