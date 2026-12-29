@@ -130,6 +130,75 @@ Two Linux hosts used a coordinated fork with 8 MiB of pages per client. We check
 
 We held a revision upload and paused the emulator, then acknowledged a rename, mode change, truncate and 4,476 new bytes. Both the direct client and peer mount saw the pending bytes. After killing the coordinator the disconnected client received I/O errors and its direct command failed. We confirmed the old stored bytes before replay. Both hosts recovered the exact file and mode. Directory sync and a direct object-store read confirmed publication. The parent remained at revision 9. This checks process failure with the journal disk intact. It does not simulate loss of that disk or simultaneous storage failures.
 
+### Coherent reads and search groups
+
+We compared the [prior build](https://github.com/nessalabs/nessa-storage/commit/1128bc621e175370de661c0312781e51e41f839f) and the four changes on Linux. The verified checkout had 14,387 regular files in 2,167 directories and 182,631,278 file bytes. Three symlinks were excluded. Native measurements used the same bytes on ext4. We checked complete matching path sets against native tools and an independent byte scan. The OS page cache remained enabled.
+
+#### Kernel and handle behavior
+
+Linux starts relative FUSE validity timers when processing replies. A stalled reader could install an old reply after a grant expires. [Global dentry invalidation](../design/features/storage/resident.md) can also disturb nested mounts. Live entries and attributes therefore retain zero kernel lifetimes. Live file reads use direct I/O. An opted-in Linux attachment can assemble up to four adjacent ranges in its private anonymous file. The inode, generation, size and coverage must agree. A matching live grant or a coordinator check must still authorize the read. A bounded greedy search can miss a usable combination. The caller then validates or fetches normally.
+
+A test on 48 real files populated adjacent 4 KiB ranges, reopened each file and read 4 KiB straddling the boundary. We compared the bytes to native files. The number of coordinator READ calls fell from 48 to zero. Median read time with a frame counter fell from 0.109 to 0.015 ms. Open and close each still used 48 requests.
+
+[Protocol 6](../design/features/storage/reopen.md) combines up to four pending eligible operations without a batching timer. Each operation gets its own handle outcome and audit identity. The server remains responsible for open descriptors, detached bytes and locks. A purely local open cannot survive replacement while its reader is unreachable. Retaining closed handles would pin storage and consume descriptor slots. Upgrade both peers together.
+
+Eight concurrent readers opened and released 280 descriptors. The previous build sent 560 handle requests. The current build sent 400, including 106 batches. Elapsed time in this small instrumented run was 0.32 s previous and 0.34 s current including a fixed 0.25 s drain. Ordinary Git combined just five pairs per warm scan. A separate cold Git kernel trace counted 140,758 FUSE calls including 97,256 lookups on each build.
+
+#### Writes and indexing
+
+We ingested 128 files (1,374,124 bytes) sampled from the checkout with one half sent as direct puts and the other half written through the mount. We synced, waited for idle publication and restarted before the first search. A previously unseen absent term took 333.28 ms and 65 GETs (2,087,739 bytes) on the previous build. With [write indexing](../design/features/storage/ingestion.md) it took 5.93 ms and zero GETs. The next term matched 82 files. It cost 63 GETs and 1,992,406 bytes on the new build. The prior build reused data fetched by the first search. The two queries together saved two GETs and 95,333 bytes. We checked an additional match across a 64 KiB boundary before and after a one-byte edit.
+
+In this sample median direct put time was 21.04 ms previous and 20.03 ms current. Mounted write and close took 16.11 and 12.73 ms. Both ingestion runs made zero GETs. These timings include the command or session transport. Concurrent ingestion may skip index construction. An index failure can cost later reads. The journal remains authoritative.
+
+#### Direct search
+
+Each timed invocation started a CLI process. The server stayed up between searches within a trial. Native search used two ripgrep threads, fixed strings and whole-tree file names including hidden files, with ignore rules and memory mapping disabled. We compared a first broad literal matching 6,301 paths, its immediate repeats and 20 previously unseen absent literals in a trained view. The table gives median wall time in milliseconds. The three first-search trials and nine immediate repeats used alternating build order with variable CPU availability. The native comparison used ten scans. For the 20 absent literals we alternated native and both servers on one CPU. They all returned empty sets.
+
+| Query | Native | Previous direct | Current direct |
+| --- | ---: | ---: | ---: |
+| Broad, first use | 144.83 | 7,500.88 | 9,096.92 |
+| Broad, repeated | 144.83 | 28.44 | 46.63 |
+| New absent literal | 122.26 | 33.78 | 17.87 |
+
+[Window filters](../design/features/storage/groups.md) can skip work on new terms. For example, the 272-file test needed three metadata passes and 272 payload reads to train, then zero of either for a new negative. Uncertain windows still go through verification. The 20 new negatives cost zero GETs with either build. The savings here occurred without reducing object reads. The first broad search and its repeats were slower in this sample.
+
+We also ran both binaries through a counting proxy against Floci. Counts include S3 range and tail GET response bodies. They exclude request and header bytes, listing traffic, uploads and client transport. Each service startup read another 65,536 bytes in one GET. These are emulator measurements. Provider bills and real WAN latencies can differ.
+
+| Direct workload | Previous GETs | Current GETs | Previous bytes | Current bytes |
+| --- | ---: | ---: | ---: | ---: |
+| First broad literal | 1,186 | 1,186 | 194,981,562 | 194,981,562 |
+| Immediate repeat | 0 | 0 | 0 | 0 |
+| Next 35 distinct literals | 18,418 | 18,414 | 2,701,742,955 | 2,701,738,002 |
+| Seven queries after restart | 3,182 | 3,182 | 500,342,258 | 500,342,258 |
+
+The 35 searches saved just 4,953 bytes and four requests. The measured totals went from 59.0 to 123.0 seconds and the restart sample from 14.9 to 24.1 seconds. Machine contention varied during these sequential measurements. Peak server RSS during the 36-term run went from 185,028 to 197,368 KiB. After restart the private index covered 14,117 distinct content identities across all 14,387 paths. Its on-disk size went from 50,260,994 to 50,265,249 bytes, about 27.5% of the source bytes. The additional volatile group budget is a ceiling. It does not imply every window trains or that a positive query can skip verification.
+
+#### Writable Linux mount
+
+Git used two threads, fixed strings, a native Git database and two tracked subtrees with 40 matching paths. Ripgrep used the same broad query as direct search. Both builds enabled read delegations and a 256 MiB anonymous file cache. We pinned each tool, mount and coordinator to one virtual CPU and alternated the builds. The table shows medians of six warm trials. First use means the first invocation on a new mount. Ripgrep followed Git.
+
+| Operation | Native ms | Previous ms | Current ms | Current GETs | Current body bytes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Git, first use | — | 6,892.93 | 7,935.23 | 746 | 95,140,216 |
+| Git, warm | 104.97 | 1,585.40 | 1,677.47 | 0 | 0 |
+| Ripgrep after Git | — | 9,924.08 | 10,120.23 | 816 | 142,843,224 |
+| Ripgrep, warm | 148.16 | 3,251.10 | 3,465.24 | 0 | 0 |
+
+The previous first Git scan cost 735 GETs and 94,973,298 bytes. Ripgrep after Git cost 805 GETs and 145,165,907 bytes. The six previous warm Git trials together added two GETs and 1,925,057 bytes. All warm ripgrep trials were free of object reads. Starting ripgrep alone on a fresh mount cost 1,611 GETs and 246,893,701 bytes previously and 1,616 GETs and 239,754,281 bytes now. Those single scans took 8.49 and 16.55 seconds. Range overlap and read-ahead can transfer more than the file set.
+
+Warm scans in the alternating run regressed by 5.8% for Git and 6.6% for ripgrep. We also observed severe scheduling sensitivity when the mount, server and tool ran on separate virtual CPUs under load. Across three warm trials, Git ranged from 1.43 to 2.72 seconds previously and 15.69 to 43.99 seconds now. Ripgrep ranged from 3.69 to 21.37 and 54.69 to 70.98 seconds respectively. The median traced cold Git lookup rose from 20 to 99 microseconds. A single run under varying host contention cannot isolate queue overhead. Zero GETs still leave Linux lookup, per-open validation and thread handoffs on the critical path.
+
+A second run used all six warm orderings of the previous version, current version and a separate experiment. The experiment held a single mutex for an ordinary request arriving at an idle queue. Median Git times were 1,395, 1,495 and 1,481 ms respectively. Ripgrep took 2,893, 2,896 and 2,814 ms. Native took 97 and 155 ms. Both current and experimental mounts used zero GETs on warm scans. The experimental ranges overlapped the current ranges for both tools. We left the extra dispatch path out. Git remains slower in both comparisons.
+
+#### Two-host checks
+
+Two Linux hosts used the same writable fork with 8 MiB read caches and a test relay. A separate tenant reused project, fork and path names under a different OS user. Tests covered the following cases.
+
+* A read that crossed two retained ranges saw the new bytes after a same-size peer edit. An additional open and close left the first descriptor's lock intact. A paused reader observed the peer mutation on resuming. We checked names, sizes, modes, held descriptors and results through 12 replacement rounds.
+* A search already in progress kept its original 12,503 matches through an overlapping edit. The next search saw 12,502. Positive and negative searches also changed correctly around edits, renames and removal.
+* The foreign user could not access the socket, state, private index or mounted data. Independent results survived restart. Across the scoped logs, 243 distinct terminal request IDs had the expected tenant, project and fork. No drop was reported. OS user separation is a deployment requirement for this test.
+* An idle relay connection returned an I/O error before fault injection. We reattached the remote mount and verified the starting view. We then blocked publication, paused object storage and checked an acknowledged rename, mode change, truncation and write on both clients. We killed the coordinator with 7,773 journal bytes pending. Disconnected metadata reads returned I/O errors. Fresh commands and an established session refused data. Object storage still held the old file. Replay restored the new name, executable bit and 4,476 exact bytes. Directory sync made the bytes independently readable through S3. A reattached peer verified the new view and search results. The parent stayed at revision nine. This covers process death with the journal volume intact. Losing that volume before publication remains outside the guarantee.
+
 ### Metadata latency and persistent postings
 
 We compared the [prior build](https://github.com/nessalabs/nessa-storage/commit/1159422d33d53bf88449affde9a51692073b9118) with the [four changes](../design/features/storage/latency.md) on the same application tree. We verified 14,387 regular files, 2,167 directories and 182,631,278 file bytes against the source revision. Three symlinks were omitted. A native ext4 copy had the same files. The OS page cache stayed enabled. We compared complete results with a separate byte scan and native tools.
@@ -485,7 +554,7 @@ In a three-mount experiment, holding the operation lock during a conflict delaye
 
 ### Directory delegations and storage traffic
 
-Coordinator protocol 5 adds a choice of two directory grant intervals. Upgrade both ends together. The journal and project object formats are unchanged. See the [feature plan and ordering cases](../design/features/storage/browse.md).
+Coordinator protocol 6 preserves the two directory grant intervals introduced in protocol 5 and adds [ordered handle batches](../design/features/storage/reopen.md). Upgrade both ends together. The journal and project object formats are unchanged. See the [feature plan and ordering cases](../design/features/storage/browse.md).
 
 A scan of an ordinary directory can repeatedly resolve every parent of each file. On one source tree a Git search opened 8,697 files. The previous build sent 95,639 lookups and 116,284 attribute requests. With Linux read delegations the same search sent 14,157 lookups and 4,044 attribute requests. File opens were unchanged. Both delivered 85,728,463 file bytes in 8,699 reads. The search command has no privileged storage path.
 

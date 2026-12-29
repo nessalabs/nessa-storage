@@ -5,8 +5,22 @@ kind: statechart
 status: implemented
 summary: Direct clients and mounts share a coordinator. Independent mounts exchange revisions. A writable fork starts at an immutable parent revision.
 parent: storage
-sourceRevision: "6cd724a5959c14f5e650f21f683c85aa9fb10952"
+sourceRevision: "6bc2fea144985571d8381ce2e18b79de48bf15c5"
 sources:
+  - crates/cli/src/project/link/tests/handles.rs
+  - crates/mount/src/fuse/coordinated/queue.rs
+  - crates/mount/src/fuse/coordinated/queue/tests.rs
+  - crates/project/src/coordinated/cache/tests/reopen.rs
+  - crates/project/src/coordinated/direct/scan/cache/ingestion.rs
+  - crates/project/src/coordinated/direct/scan/cache/persistence/tests/ingestion.rs
+  - crates/project/src/coordinated/direct/scan/groups.rs
+  - crates/project/src/coordinated/direct/scan/groups/scenarios.rs
+  - crates/project/src/coordinated/direct/scan/groups/tests.rs
+  - crates/project/tests/coordinated/reopen.rs
+  - design/features/storage/groups.md
+  - design/features/storage/ingestion.md
+  - design/features/storage/reopen.md
+  - design/features/storage/resident.md
   - design/features/storage/latency.md
   - crates/project/src/coordinated/direct/scan/tests/cost.rs
   - design/features/storage/density.md
@@ -246,8 +260,8 @@ stateDiagram-v2
     [*] --> Greeting: private connection established
     Greeting --> Disconnected: incompatible protocol or connection failure
     Greeting --> Attached: both peers confirm protocol
-    Attached --> Pending: send one request
-    Pending --> Attached: checked result or ordinary refusal
+    Attached --> Pending: send one request or ordered batch
+    Pending --> Attached: all results checked or ordinary refusal
     Pending --> Unknown: lost or malformed reply
     Pending --> Unknown: synchronous write staged but publication failed
     Attached --> Disconnected: idle timeout or closed socket
@@ -260,7 +274,7 @@ stateDiagram-v2
     class Disconnected ended
 ```
 
-A request already received can finish after a disconnect. Remount and inspect before repeating it. A lock created with exclusive file creation remains until unlinked. A Linux `flock` survives duplicate descriptor closes and ends on unlock, final close or session teardown. An open handle follows a rename. Replacement and unlink detach the previous file while references remain. Detached data lives only in memory.
+A [mount queue](../../crates/mount/src/fuse/coordinated/queue.rs) dispatches idle calls immediately. Concurrent eligible read-only opens and file releases can share a [batch](../../design/features/storage/reopen.md) of at most four operations. The coordinator checks the active session and executes them in order. A bad slot, contradictory handle or lost reply fences the mount before dispatching more work. A request already received can finish after a disconnect. Remount and inspect before repeating it. A lock created with exclusive file creation remains until unlinked. A Linux `flock` survives duplicate descriptor closes and ends on unlock, final close or session teardown. An open handle follows a rename. Replacement and unlink detach the previous file while references remain. Detached data lives only in memory.
 
 The [scenarios](../../design/features/storage/coordination.md) cover admission, ordering, identity, locking and failure. The [kernel workflow](../../scripts/coordinated.sh) checks restart while publication is unavailable. See the [two-host measurements and limits](../design.md#measurements-with-two-linux-hosts) for differences from ext4, including POSIX record locks and post-append file positions. This review excludes automatic takeover and native macOS execution.
 
@@ -302,7 +316,7 @@ stateDiagram-v2
     Checking --> Refused: bad request or session
     Checking --> Reading: select live view
     Reading --> Selecting: search current paths
-    Selecting --> Reading: proven decision for current content
+    Selecting --> Reading: complete group exclusion or proven content decision
     Selecting --> Verifying: unresolved chunks or files
     Verifying --> Verifying: combine eligible exact spans and check bytes
     Verifying --> Failed: invalid or missing bytes
@@ -334,6 +348,8 @@ stateDiagram-v2
 ```
 
 The caller must check the final status. On a session the first reply to each command must acknowledge its sequence number. This identifies the command and carries no durability guarantee. Any failure ends the session. The server closes it after 60 seconds idle between commands. A long scan sends progress when it reaches a checkpoint. A single blocked interval can still exceed the 60-second wait for a reply. A disconnected client cannot assume a put failed. A confirmed put changes the existing inode in place, preserves executable status and reaches the same publication barrier as a synchronous write. The [put tests](../../crates/project/tests/coordinated/direct/put_tests.rs) include a replacement while waiting for recall. The [socket tests](../../crates/cli/src/project/link/direct/tests.rs) cover interruptions and malformed results.
+
+The [coordinator](../../crates/project/src/coordinated/engine.rs) can train the search index on [verified write bytes](../../design/features/storage/ingestion.md). The optional background flush follows publication and stops retrying after an append failure. An active search can retry. The [group table](../../design/features/storage/groups.md) excludes only complete windows in the selected immutable view. It is discarded on restart.
 
 On startup [replay](../../crates/project/src/coordinated/direct/scan/cache/persistence.rs) accepts only complete summaries and trigram signatures from the bound [index file](../../crates/journal/src/search_index.rs). Bad framing, checksum or identity discards the restored cache. A miss scans current bytes. A changed file cannot use the old content identity. Each valid signature recreates postings using fresh local slots. Training can add signatures after the summary was saved. Exact query decisions and chunk summaries disappear on restart. Subsequent required reads can rebuild them. The current format skips old batches and restores full-width buffers. Folding small-file filters can only add candidates. [Admission and range planning](../../design/features/storage/density.md) limit optional work and the gaps between exact spans. Checks run against the current selection even when a prior result was cached. Cache writes can be lost and never acknowledge a file edit. See [recovery scenarios](../../crates/project/src/coordinated/direct/scan/cache/persistence/tests.rs) and [private file checks](../../crates/journal/src/search_index/tests.rs).
 
@@ -431,7 +447,7 @@ The [S3 adapter](../../crates/s3/src/project/fetch.rs) groups missing immutable 
 
 ### Validating anonymous pages
 
-On Linux the attached client can keep file bytes in a bounded [anonymous file](../../crates/cli/src/project/link/pages/linux.rs). Under byte or entry pressure the [admission policy](../../crates/project/src/coordinated/cache/admission.rs) throttles new insertions by size class. A replacement invalidates the old range even if insertion fails. Each open still goes through the coordinator. A matching saved range supplies a candidate generation. A current directory grant and matching validated read-only open can confirm that candidate locally. Otherwise the coordinator must confirm the current handle, generation and size. A new generation returns new bytes. A failed cache read falls back to the regular read. A failed connection discards the cache. A second entry never inherits the first entry's permission. See [cache validation](../../crates/project/src/coordinated/cache/tests/pages.rs) and the [storage limits](../../crates/cli/src/project/link/pages/linux/tests.rs).
+On Linux the attached client can keep file bytes in a bounded [anonymous file](../../crates/cli/src/project/link/pages/linux.rs). Under byte or entry pressure the [admission policy](../../crates/project/src/coordinated/cache/admission.rs) throttles new insertions by size class. A replacement invalidates the old range even if insertion fails. Each open still goes through the coordinator. Up to four [resident ranges](../../design/features/storage/resident.md) can supply a candidate generation. Every piece must agree on inode, generation and size. A gap or failed read discards the candidate. A current directory grant and matching validated read-only open can confirm that candidate locally. Otherwise the coordinator must confirm the current handle, generation and size. A new generation returns new bytes. A failed cache read falls back to the regular read. A failed connection discards the cache. A second entry never inherits the first entry's permission. See [cache validation](../../crates/project/src/coordinated/cache/tests/pages.rs) and the [storage limits](../../crates/cli/src/project/link/pages/linux/tests.rs).
 
 ### Read permission
 
