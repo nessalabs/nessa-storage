@@ -3,10 +3,16 @@ id: storage
 title: Nessa Storage
 kind: system
 status: implemented
-summary: The CLI streams objects, pins read-only revisions, exchanges changes between independent mounts and coordinates live projects.
+summary: Clients use direct commands or filesystem mounts to access live projects, isolated forks, published snapshots and individual objects.
 parent: null
-sourceRevision: "85ac8a76f873ed23d190ea3fe1e577af3387ef41"
+sourceRevision: "e6b187022e6f167c65ca8a80665a1bca4ee86856"
 sources:
+  - crates/cli/src/direct.rs
+  - crates/cli/src/project/link/direct.rs
+  - crates/cli/src/project/link/pages/linux.rs
+  - crates/project/src/coordinated/direct.rs
+  - crates/s3/src/project/fork.rs
+  - design/features/storage/direct.md
   - crates/mount/src/fuse/project/snapshot.rs
   - crates/project/src/workspace/exclusive.rs
   - design/features/storage/parallel.md
@@ -58,8 +64,12 @@ flowchart LR
     Reader --> S3[S3 range source]
     CLI -->|Independent mount| Projects[Project workspace]
     CLI -->|Snapshot| Fixed[Read-only revision]
+    CLI -->|Search, list, read or put| Direct[One command per connection]
+    Direct --> Owner
     CLI -->|Attach| Client[Live mount]
-    Client -->|One range per connection| Range[Read cache]
+    Client -->|Same open handle| Range[Read cache]
+    Client -->|Linux, optional| Pages[Anonymous pages]
+    Pages -->|Validate generation on reopen| Owner
     Range -->|Validate or request permission| Owner[Coordinator]
     Client -->|Read a pinned listing| Page[Directory window]
     Page -->|Missing rows| Owner
@@ -74,7 +84,13 @@ flowchart LR
     Batches --> Fixed
     Batches --> Projects
     Projects -->|Changed bytes and index| Revisions
+    Projects -->|Optional fork| Branch[Separate revisions above a pinned base]
+    Branch --> Revisions
 ```
+
+## Access a project
+
+[Direct commands](projects.md#direct-commands) and live mounts share the same coordinator. An agent can inspect a directory, stream bytes, find literal matches or replace a small file without starting FUSE. A [writable fork](projects.md#writable-forks) uses its own history above an immutable base. Choose its write mode independently.
 
 ## Mount a project
 
@@ -82,7 +98,7 @@ A [snapshot](projects.md#read-only-snapshots) selects one published revision. It
 
 The [project workspace](projects.md) opens a paged revision from its root and verifies leaves as requested. An open directory retains its snapshot. For independent mounts the workspace journals changes with their base identity, shares a journal sync across overlapping flushes, publishes changed chunks and index pages, and adopts peer revisions. The CLI can also list history and read a specific version without a mount. The macOS launcher runs the single-object command.
 
-Live mounts share a [coordinator](projects.md#live-projects). The server owns the recovery state, orders changes before other mounts observe them and publishes revisions. The server binds each new name. A Linux client can reuse a [directory permission](projects.md#directory-permission) for repeated lookups. The client retains a page of the directory it opened and can read ahead within a file chunk. It normally validates a cached byte range on each read. Linux clients can opt into [short read permissions](projects.md#read-permission). Writers can request early return of conflicting permissions. A disconnected client must remount. The [Linux workflow](../../scripts/coordinated.sh) checks two mounts, claim refusal and recovery. This review covers both write modes and the read-only snapshot. The reader and launcher lifecycles are unchanged.
+Live mounts share a [coordinator](projects.md#live-projects). The server owns the recovery state, orders changes before other mounts observe them and publishes revisions. The server binds each new name. A Linux client can reuse a [directory permission](projects.md#directory-permission) for repeated lookups. The client retains a page of the directory it opened and can read ahead within a file chunk. It normally validates a cached byte range on each read. Linux clients can opt into [short read permissions](projects.md#read-permission). Writers can request early return of conflicting permissions. A disconnected client must remount. The [Linux workflow](../../scripts/coordinated.sh) checks two mounts, claim refusal and recovery. This review covers project commands, both write modes, forks, client page reuse and the read-only snapshot. The reader and launcher lifecycles are unchanged.
 
 ## Mount one source
 

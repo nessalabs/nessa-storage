@@ -1,6 +1,6 @@
 # Nessa Storage
 
-Mount a versioned project on two machines and edit it with ordinary filesystem tools. For large source media, mount a single S3 object as a read-only file and seek through it on demand.
+Search and edit live files directly from the command line, mount the same project on two machines or give a build its own writable copy of a published revision. For large source media, mount a single S3 object as a read-only file and seek through it on demand.
 
 **Early prototype.** Use disposable projects and trusted collaborators. The writable CLI has been exercised on Linux with FUSE and an S3 emulator. The macOS launcher handles single objects. Windows support is pending.
 
@@ -69,6 +69,49 @@ A successful linked write has reached the server's local recovery journal. Use f
 Linux supports exclusive creation and nonblocking `flock`. Contended blocking locks return `EOPNOTSUPP`. **POSIX byte-range locks can succeed independently on different hosts.** Avoid applications that rely on them.
 
 Close files and unmount clients with `fusermount3 -u "$HOME/live-project"` before stopping the tunnel and server. After a disconnect or an ambiguous write error, unmount, restore the same server from its state if needed and attach again. Inspect the data before retrying. A request may have completed. Remove a stale socket only after verifying its process has stopped. See [ordering, durability and limits](docs/design.md#one-order-for-live-operations).
+
+### Use a live project without a mount
+
+Start the coordinator above. With the release binary on your path, point the CLI at its private socket. No S3 credentials or FUSE mount are needed on the client. A socket grants read and write access to the project. Share it only with trusted clients.
+
+```sh
+export NESSA_SOCKET="$HOME/.nessa-live/project.sock"
+nessa-storage ls --json
+printf 'review pending\n' | nessa-storage put notes.txt --create-only
+nessa-storage search 'review pending' --json
+nessa-storage cat notes.txt --offset 0 --length 6
+```
+
+Use `--socket PATH` to override the environment for one command. Paths are relative to the project root. Each listing or search selects one live view, including journaled changes. Reissue the command to see later edits.
+
+| Command | Result |
+| --- | --- |
+| `ls [DIRECTORY]` | List immediate entries as project-relative paths. Use `--json` for one object per line with path, kind, size and executable status. |
+| `search TEXT [PATHS...]` | Find files containing the exact case-sensitive bytes, including hidden and binary files. Search the whole tree by default, or name up to 32 files or directories. Supply 1 to 4,096 bytes of text. Use `--json` for one path object per line or `--null` for NUL-delimited paths. |
+| `cat PATH` | Stream raw bytes, optionally starting at `--offset` and capped by `--length`. |
+| `put PATH` | Read up to 1 MiB from stdin and replace the entire file, preserving its executable bit, or create it in an existing directory. Use `--create-only` to refuse overwrites. |
+
+Success exits with 0. An empty search exits with 1. Direct command errors exit with 2 and write diagnostics to stderr. Check status before trusting streamed output. A failed command may have emitted a partial result. An interrupted put can have taken effect. Inspect the file before deciding whether to try again. A successful put has reached publication.
+
+### Reuse verified bytes on Linux
+
+Use `project attach --cache-mib 256 "$NESSA_SOCKET" "$HOME/live-project"` to give one client up to 256 MiB of anonymous kernel pages. The default is 0 and the maximum is 1,024 MiB. This uses memory and may use swap. The client keeps no persistent download directory. A cache hit after reopening a file still requires the coordinator to check the handle and generation. The optional read delegations above are separate. A small budget can be ineffective when a scan exceeds it.
+
+### Work on a writable fork
+
+Use `--fork NAME --from N` to give a build its own writable history starting at published revision N. Use the same pair to reopen it. Choose a different pair for a separate fork. The base must remain available and immutable. No full checkout is copied when opening the fork.
+
+```sh
+project=s3://example-bucket/projects/live
+mkdir -p "$HOME/build-tree"
+mkdir -m 700 -p "$HOME/.nessa-build"
+nessa-storage project mount "$project" "$HOME/build-tree" \
+  --fork build --from 9 --agent builder --journal "$HOME/.nessa-build/build.pending"
+```
+
+Use a private journal per mount. The name is 1–64 ASCII letters, digits, hyphens or underscores. `--from` is a positive published revision with room for a next revision. Later parent writes stay separate. Fork writes never merge into the parent automatically. A fork shares the parent bucket and its access controls.
+
+`project log`, `project cat` and `project snapshot` accept the same pair. To share a fork live, start `project serve` with the pair and attach clients to its socket. As with the main project, choose one write mode for each fork. An independent writable mount uses the exchange and conflict behavior below.
 
 ### Mount a published revision for reading
 

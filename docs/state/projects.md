@@ -3,10 +3,31 @@ id: storage-projects
 title: Publishing a project
 kind: statechart
 status: implemented
-summary: Live and independent writers recover journaled edits. A read-only mount can pin any available published revision.
+summary: Direct clients and mounts share a coordinator. Independent mounts exchange revisions. A writable fork starts at an immutable parent revision.
 parent: storage
-sourceRevision: "85ac8a76f873ed23d190ea3fe1e577af3387ef41"
+sourceRevision: "e6b187022e6f167c65ca8a80665a1bca4ee86856"
 sources:
+  - crates/cli/src/direct.rs
+  - crates/cli/src/direct/tests.rs
+  - crates/cli/src/main.rs
+  - crates/cli/src/project/link/direct.rs
+  - crates/cli/src/project/link/direct/protocol.rs
+  - crates/cli/src/project/link/direct/tests.rs
+  - crates/cli/src/project/link/pages.rs
+  - crates/cli/src/project/link/pages/linux.rs
+  - crates/cli/src/project/link/pages/linux/tests.rs
+  - crates/cli/src/project/tests/forks.rs
+  - crates/project/src/coordinated/cache/tests/pages.rs
+  - crates/project/src/coordinated/direct.rs
+  - crates/project/src/coordinated/direct/scan.rs
+  - crates/project/src/coordinated/direct/scan/cache.rs
+  - crates/project/src/coordinated/direct/scan/matcher.rs
+  - crates/project/src/coordinated/direct/scan/tests.rs
+  - crates/project/tests/coordinated/direct/put_tests.rs
+  - crates/s3/src/lib.rs
+  - crates/s3/src/project/fork.rs
+  - crates/s3/src/tests/lazy/fork.rs
+  - design/features/storage/direct.md
   - crates/cli/src/project/tests.rs
   - crates/mount/src/fuse.rs
   - crates/mount/src/fuse/project/snapshot.rs
@@ -108,6 +129,29 @@ diagramLinks: {}
 
 Choose the write mode on first use. Both commands recover their workspace before attempting a [permanent claim](../../crates/s3/src/project/claim.rs). A read through history needs no claim. Protect the marker and every revision from replacement or deletion. Stop older writers before using these modes.
 
+## Writable forks
+
+The [project selector](../../crates/cli/src/project.rs) treats the parent, base revision and name as one fork identity. A different base with the same name selects a separate fork. The [S3 adapter](../../crates/s3/src/project/fork.rs) checks the base even when reopening a journal. It selects the parent namespace for revisions through the base and the fork namespace above it. The fork has its own write claim and journal identity. A missing fork revision cannot fall through to a newer parent revision.
+
+```mermaid card=lifecycle title="Fork history"
+stateDiagram-v2
+    [*] --> Opening: select name and base
+    Opening --> Refused: invalid key, unavailable base or wrong journal
+    Opening --> Inherited: verified base and no fork revisions
+    Opening --> Advanced: existing fork head above the base
+    Inherited --> Advanced: publish the first fork revision
+    Inherited --> Inherited: parent advances
+    Advanced --> Advanced: parent advances or fork publishes again
+    Inherited --> [*]: close
+    Advanced --> [*]: close
+    Refused --> [*]
+    class Opening start
+    class Inherited,Advanced working
+    class Refused refused
+```
+
+An inherited tree needs no eager copy. New revisions can point to immutable parent pages and chunks. Keep the parent objects available for the life of the fork. An independent mount still exchanges changes with other independent writers on that fork. To coordinate concurrent edits, serve the fork once and attach both clients. See [routing failures](../../crates/s3/src/tests/lazy/fork.rs) and [remount checks](../../scripts/project-smoke.sh).
+
 ## Read-only snapshots
 
 `project snapshot` opens exactly one published revision through the [project layer](../../crates/project/src/workspace.rs). It needs no journal, write claim or background polling. The [mount](../../crates/mount/src/fuse/project/snapshot.rs) enforces read-only access. Cached pages, positive lookups and directory results refer to that same root. Another writer can publish without changing what this mount sees.
@@ -185,7 +229,39 @@ A request already received can finish after a disconnect. Remount and inspect be
 
 The [scenarios](../../design/features/storage/coordination.md) cover admission, ordering, identity, locking and failure. The [kernel workflow](../../scripts/coordinated.sh) checks restart while publication is unavailable. See the [two-host measurements and limits](../design.md#measurements-with-two-linux-hosts) for differences from ext4, including POSIX record locks and post-append file positions. This review excludes automatic takeover and native macOS execution.
 
-### Live reads and publication
+## Direct commands
+
+A [direct client](../../crates/cli/src/direct.rs) uses one private connection for one command. The [server](../../crates/cli/src/project/link/direct.rs) checks the peer, request type, paths and limits. A listing, search or read selects one immutable view of the coordinator's working state. An edit made during that call becomes visible to a subsequent command. Search checks current paths on every invocation. It reuses a decision only for matching file content and the exact same byte query.
+
+```mermaid card=lifecycle title="Direct command"
+stateDiagram-v2
+    [*] --> Checking: open private connection
+    Checking --> Refused: bad request or session
+    Checking --> Reading: select live view
+    Reading --> Reading: send results or progress
+    Reading --> Failed: read, connection or validation failure
+    Reading --> Complete: receive final success
+    Checking --> Waiting: admit whole-file put
+    Waiting --> Refused: missing parent or create conflict
+    Waiting --> Waiting: resolve older upload or recall permission
+    Waiting --> Staged: journal accepts edit
+    Staged --> Complete: publication confirmed and success received
+    Staged --> Uncertain: failure or lost reply
+    Failed --> [*]: discard partial results
+    Refused --> [*]
+    Uncertain --> [*]: inspect before retry
+    Complete --> [*]
+    class Checking start
+    class Reading,Staged working
+    class Waiting waiting
+    class Refused,Failed refused
+    class Uncertain uncertain
+    class Complete done
+```
+
+The caller must check the final status. A long scan sends progress when it reaches a checkpoint. A single blocked interval can still exceed the 60-second wait for a reply. A disconnected client cannot assume a put failed. A confirmed put changes the existing inode in place, preserves executable status and reaches the same publication barrier as a synchronous write. The [put tests](../../crates/project/tests/coordinated/direct/put_tests.rs) include a replacement while waiting for recall. The [socket tests](../../crates/cli/src/project/link/direct/tests.rs) cover interruptions and malformed results.
+
+## Live reads and publication
 
 An admitted read pins the view and generation before resolving the file and fetching data. Another session can replace the file during that fetch. The earlier call may return its original bytes. A changed generation prevents a new grant for those bytes. A disconnected session or fenced server cannot finish the read successfully.
 
@@ -273,6 +349,10 @@ Every logical mutation conflicts with directory permission. A new epoch drops sa
 ### Reading stored ranges
 
 The [S3 adapter](../../crates/s3/src/project/fetch.rs) groups missing immutable spans by revision and offset and joins adjacent ranges. It checks the response validator and range, verifies each demanded leaf and restores caller order. The store admits up to four concurrent payload GETs. Duplicate demand waits and checks the cache again. Two adjacent cached windows can satisfy a crossing read from one origin after verification. A failure drains started work and returns an error. Bytes from neighboring files can serve a later read only after that span passes its own checks. The [measured transfers](../design.md#directory-delegations-and-storage-traffic) include ordinary directory search and a fragmented binary.
+
+### Validating anonymous pages
+
+On Linux the attached client can keep file bytes in a bounded [anonymous file](../../crates/cli/src/project/link/pages/linux.rs). Each open still goes through the coordinator. A matching saved range supplies a candidate generation. A live confirmation for the current handle and size permits reuse. A new generation returns new bytes. A failed cache read falls back to the regular read. A failed connection discards the cache. A second entry never inherits the first entry's permission. See [cache validation](../../crates/project/src/coordinated/cache/tests/pages.rs) and the [storage limits](../../crates/cli/src/project/link/pages/linux/tests.rs).
 
 ### Read permission
 

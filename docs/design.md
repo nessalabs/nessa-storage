@@ -69,6 +69,65 @@ The server acknowledges linked edits after journal persistence. Publication runs
 
 Direct I/O and zero metadata timeouts keep the kernel out of read validation. The coordinator orders selection of a live read under its operation lock. It releases that lock for the selected file fetch and remote publication. Other operations, including some metadata lookups and journal writes, can still hold the lock during I/O. One connection handles one request at a time. Heartbeats run every three seconds and an idle connection expires after twelve. The server admits up to 32 connections, 1,024 simultaneous handles and eight distinct pinned directory snapshots. Limits protect server memory and thread counts. A full directory can be streamed in windows of 256 rows. The [feature plan](../design/features/storage/coordination.md) lists costs and failure cases.
 
+### Direct commands, writable forks and validated Linux pages
+
+The [agent CLI](../README.md#use-a-live-project-without-a-mount) can search beside the coordinator. A search needs one socket connection and returns only matching paths. Clients do not need to download every candidate file. A [writable fork](../README.md#work-on-a-writable-fork) keeps the selected history available to ordinary filesystem tools. The [plan and scenarios](../design/features/storage/direct.md) cover the limits and failure modes.
+
+**Direct search.** Select one live view, then walk ordered pages outside writer admission. Bound the index scan by the requested directory. An unrelated failing page beyond that range shouldn't break a scoped search. Use a [linear byte matcher](https://doi.org/10.1137/0206024) across chunk boundaries and verify through EOF before caching a new decision. Include hidden and binary files. Keep decisions for two exact queries, keyed within each query by size, digest and whole-file or chunked representation. Recheck the chunk layout and pending bytes. Resolve visible names again for every query. A directory rename does not require a cache update. A first search for another literal can still read every file.
+
+**Writable copies.** A name and base revision identify one fork under a reserved S3 prefix. A read at or below the base uses the parent's immutable history. All newer reads and writes use the fork. An empty fork opens at its base. Check that base at startup and refuse records with invalid revision order. A fork shares existing chunks and index pages, owns its own write claim and journals under its own identity. Parent and child can write the same revision number without selecting each other's data. Protect every referenced parent revision from deletion.
+
+**Live cache.** Linux starts [FUSE entry timeouts](https://github.com/torvalds/linux/blob/v7.0/fs/fuse/dir.c#L281-L302) when it processes a reply. A suspended reader could install a stale result after permission expired. The writable mount therefore retains direct I/O and zero metadata timeouts. An optional per-connection [memfd](https://man7.org/linux/man-pages/man2/memfd_create.2.html) keeps candidate ranges in anonymous kernel pages. This avoids a persistent disk cache. It still consumes memory, can use swap and requires FUSE calls. A reopened file must validate the current handle and generation before reusing bytes. The cache can safely satisfy a smaller read from one larger confirmed range. It never splices across generations. It can skip caching if file-size limits or backing I/O prevent allocation. We exercised five reopens with a 1 MiB process file-size limit and a 32 MiB requested cache. Avoid changing the process limit during allocation.
+
+#### Same-host search comparison
+
+We used the [same checkout and tools](#search-timings-on-the-same-checkout) as the earlier snapshot study and verified all 14,387 files, directory names, executable bits and Git blob IDs against ext4. The direct CLI ran a case-sensitive literal query over the same two directories and another over the full tree. Every run had to return the same 40 and 6,301 paths respectively. The direct CLI implements neither Git tracking rules nor arbitrary regular expressions.
+
+The first two searches ran in sequence on fresh clients. The second could reuse state. The mounted clients then read and verified the whole checkout. We alternated the order of clients for four more pairs of queries. The tracked Git column uses three further repetitions with the external index. Each native measurement and direct command includes process launch. Times are milliseconds. Results vary on shared machines.
+
+| Path | First two-directory search | First full search | Repeat two-directory median | Repeat full median | Tracked Git median |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Native ext4 | 65 | 106 | 55.9 | 92.9 | 42.7 |
+| Previous live mount | 2,892 | 4,891 | 1,833 | 4,357 | 1,677 |
+| Live mount with 256 MiB client cache | 2,194 | 3,605 | 1,342 | 2,585 | 1,085 |
+| Independent writable fork | 1,351 | 2,506 | 1,166 | 2,687 | 1,227 |
+| Direct CLI with literal queries | 537 | 910 | 10.9 | 14.4 | N/A |
+
+The live clients used read delegations. The fork used an independent workspace and a 60-second poll interval to isolate the cost of ordinary reads. A fork in coordinated mode uses the live client path. The same-host direct measurements use a private Unix socket. A separate two-host check through an authenticated relay measured 177 ms median for four repeated two-directory searches, including opening a new relayed connection each time.
+
+#### Object traffic on first and repeated searches
+
+A loopback relay separately counted range and suffix GET bodies. These counts exclude mount startup, polling, headers and transport overhead. The order was two-directory search, full search, then both again without an intervening verification read. Each cell shows GET count and decimal MB. These are emulator measurements, independent of provider billing.
+
+| Path | First scoped | First full | Repeat scoped | Repeat full |
+| --- | ---: | ---: | ---: | ---: |
+| Previous live | 712 / 95.74 | 1,553 / 245.04 | 517 / 73.85 | 1,528 / 241.81 |
+| Live, 32 MiB client cache | 715 / 95.75 | 1,560 / 244.51 | 510 / 73.67 | 1,544 / 242.72 |
+| Live, 256 MiB client cache | 717 / 95.78 | 787 / 146.85 | 1 / 1.05 | 0 / 0 |
+| Independent fork | 739 / 96.44 | 1,951 / 211.85 | 551 / 76.86 | 1,919 / 208.20 |
+| Direct CLI | 689 / 95.54 | 1,175 / 192.70 | 0 / 0 | 0 / 0 |
+
+A small client cache did little for these rolling scans of 182.6 MB. Retaining only exact request sizes also missed earlier read-ahead windows. Checking whether one saved range covers the request improved reuse. Neither change removes the metadata checks on a live filesystem.
+
+In a separate run a new full-tree literal fetched 191.4 MB after a different full-tree query. Repeating the new query needed zero GETs. After creating and then overwriting an eight-byte file, each next full search fetched only eight bytes and returned the correct changed result. Publication made separate metadata reads of about 20 KB per put. The cache saves repeated work on verified content. It does not accelerate every new query.
+
+#### Publication and recovery
+
+Nine whole-file replacements each changed a 4 KiB region in a 214,833-byte source file. Each mounted operation wrote the full buffer, called fsync and closed the file. A direct put sent the buffer on stdin and waited for publication. After each write we reopened the file and verified its exact contents. The independent fork left the parent bytes unchanged.
+
+| Path | Median replacement and sync, ms | Median reopen and read, ms |
+| --- | ---: | ---: |
+| Native ext4 | 0.60 | 0.05 |
+| Direct CLI | 12.50 | 5.89 |
+| Live, 256 MiB client cache | 23.20 | 1.98 |
+| Independent fork | 18.04 | 1.46 |
+
+Each remote path added nine revision objects with a median size of about 151 KB including metadata. The CLI includes spawning a process for each put and cat. The native and mounted measurements used file calls in the benchmark process. Native fsync waited for local storage. Remote sync included publication to a local emulator. These timings do not predict real cross-region latency.
+
+Two Linux hosts used a coordinated fork with 8 MiB of pages per client. We checked same-size overwrites in both directions between direct commands and mounted files, including a descriptor held open, cached search decisions, a refused exclusive create, and a ranged read. A paused reader resumed after a peer changed the size and mode. Rename, replacement, unlink, name reuse and twelve replacement rounds preserved descriptor and listing behavior.
+
+We held a revision upload and paused the emulator, then acknowledged a rename, mode change, truncate and 4,476 new bytes. Both the direct client and peer mount saw the pending bytes. After killing the coordinator the disconnected client received I/O errors and its direct command failed. We confirmed the old stored bytes before replay. Both hosts recovered the exact file and mode. Directory sync and a direct object-store read confirmed publication. The parent remained at revision 9. This checks process failure with the journal disk intact. It does not simulate loss of that disk or simultaneous storage failures.
+
 ### Live searches and read-only snapshots
 
 Use `project attach` for editing the current state. Use [a snapshot](../README.md#mount-a-published-revision-for-reading) when the entire job should see one published revision. The same distinction applies to source files, media and ordinary directory trees.
@@ -542,4 +601,4 @@ The first two-machine run, before removing redundant polling requests and an ext
 
 Follow the [dependency review standard](../CODING_STANDARDS.md#dependency-review) for additions and upgrades.
 
-The S3 client uses the official AWS SDK for Rust and Smithy libraries. The mount uses [fuser](https://github.com/cberner/fuser) 0.19 for compatibility with the macFUSE interface on macOS 14. The CLI uses the same locked nix and signal-hook crates as the mount for kernel peer checks, socket polling, elapsed time and shutdown. The journal uses the existing libc binding for private file handling. No new third-party package was added for coordination. The Swift launcher uses system frameworks. Floci, FFmpeg and boto3 are test tools.
+The S3 client uses the official AWS SDK for Rust and Smithy libraries. The mount uses [fuser](https://github.com/cberner/fuser) 0.19 for compatibility with the macFUSE interface on macOS 14. The CLI uses the same locked nix and signal-hook crates as the mount for kernel peer checks, socket polling, elapsed time and shutdown. The existing nix resource feature supplies the process file-size limit check for optional page backing. The journal uses the existing libc binding for private file handling. No new third-party package was added for coordination. The Swift launcher uses system frameworks. Floci, FFmpeg and boto3 are test tools.
