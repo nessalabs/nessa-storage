@@ -1,11 +1,13 @@
 use std::sync::Arc;
 use std::sync::mpsc::{TryRecvError, sync_channel};
 use std::thread;
+use std::time::Duration;
 
 use nessa_storage_project::Journal;
 use nessa_storage_project::coordinated::cache::ReadCache;
 use nessa_storage_project::coordinated::{
-    Access, Client, Fault, ROOT, Request, Response, SERVER_WINDOW,
+    Access, BrowseWindow, Client, Fault, LeaseClock, MAX_SERVER_WINDOW, ROOT, Request, Response,
+    SERVER_WINDOW,
 };
 
 use super::fixture::{
@@ -18,13 +20,22 @@ const TRUNCATE: Access = Access {
 };
 
 fn browse(client: &dyn Client, request: Request) -> (u64, bool, Response) {
-    let request = Request::Browse(Box::new(request));
+    browse_with_window(client, request, BrowseWindow::Short)
+}
+
+fn browse_with_window(
+    client: &dyn Client,
+    request: Request,
+    window: BrowseWindow,
+) -> (u64, bool, Response) {
+    let request = Request::Browse(window, Box::new(request));
     let response = client.call(&request).unwrap();
     assert!(request.accepts(&response));
     let Response::Browsed {
         epoch,
         delegated,
         reply,
+        ..
     } = response
     else {
         panic!("expected a browse response, got {response:?}");
@@ -153,9 +164,16 @@ fn spec_browse_001_orphan() {
         assert_eq!(result.recv_timeout(WAIT).unwrap(), Ok(Response::Done));
     });
     assert_eq!(writer.call(&lookup(ROOT, "file")), Err(Fault::Missing));
+}
 
+#[test]
+fn spec_distance_001_restart() {
+    let fixture = Fixture::default();
+    let coordinator = fixture.start();
+    let writer = coordinator.connect().unwrap();
     let reader = coordinator.connect().unwrap();
-    assert!(browse_root(&reader).1);
+    File::create(&writer, ROOT, "renamed").write(&writer, 0, b"durable");
+    assert!(browse_with_window(&reader, lookup(ROOT, "."), BrowseWindow::Long).1);
     drop((reader, writer, coordinator));
     let clock = Arc::new(TestClock::default());
     let (gate, waiting, release) = Gate::new();
@@ -169,7 +187,7 @@ fn spec_browse_001_orphan() {
         });
         waiting.recv_timeout(WAIT).unwrap();
         assert!(matches!(result.try_recv(), Err(TryRecvError::Empty)));
-        assert_eq!(clock.take_waits(), [SERVER_WINDOW]);
+        assert_eq!(clock.take_waits(), [MAX_SERVER_WINDOW]);
         release.send(()).unwrap();
         result.recv_timeout(WAIT).unwrap().unwrap()
     });
@@ -215,7 +233,9 @@ fn spec_browse_001_draining() {
     let newcomer = coordinator.connect().unwrap();
     let writer = coordinator.connect().unwrap();
     File::create(&writer, ROOT, "file");
-    let (epoch, delegated) = browse_root(&holder);
+    let long = BrowseWindow::Long;
+    let request = lookup(ROOT, ".");
+    let (epoch, delegated, _) = browse_with_window(&holder, request.clone(), long);
     assert!(delegated);
 
     let poll = SERVER_WINDOW / 8;
@@ -231,14 +251,21 @@ fn spec_browse_001_draining() {
         waiting.recv_timeout(WAIT).unwrap();
         assert!(holder.recall_pending());
         assert_eq!(browse_root(&newcomer), (epoch, false));
-        assert_eq!(browse_root(&holder), (epoch, false));
+        assert!(matches!(
+            browse_with_window(&newcomer, request.clone(), long),
+            (observed, false, _) if observed == epoch
+        ));
+        assert!(matches!(
+            browse_with_window(&holder, request.clone(), long),
+            (observed, false, _) if observed == epoch
+        ));
         assert!(!holder.recall_pending());
         assert_eq!(result.try_recv(), Err(TryRecvError::Empty));
         release.send(()).unwrap();
         assert_eq!(result.recv_timeout(WAIT).unwrap(), Ok(Response::Done));
     });
-    assert_eq!(clock.take_waits(), [SERVER_WINDOW]);
-    let (current_epoch, delegated) = browse_root(&newcomer);
+    assert_eq!(clock.take_waits(), [long.server_window()]);
+    let (current_epoch, delegated, _) = browse_with_window(&newcomer, request, long);
     assert!(delegated);
     assert!(current_epoch > epoch);
 }
@@ -458,7 +485,7 @@ fn spec_browse_001_identity() {
             parent_name.clone()
         };
         if wrapped {
-            request = Request::Browse(Box::new(request));
+            request = Request::Browse(BrowseWindow::Short, Box::new(request));
         }
 
         let (gate, waiting, release) = Gate::new();
@@ -579,4 +606,287 @@ fn spec_browse_001_clock() {
     assert_eq!(reader.call(&read), Err(Fault::BadHandle));
     assert_eq!(reader.call(&pinned), Err(Fault::Stale));
     assert!(clock.take_waits().is_empty());
+}
+
+fn delayed_browse(
+    cache: &mut ReadCache,
+    reader: &dyn Client,
+    clock: &TestClock,
+    request: &Request,
+    window: BrowseWindow,
+    delay: Duration,
+) -> Response {
+    cache
+        .call(request, |wire| {
+            assert_eq!(wire, &Request::Browse(window, Box::new(request.clone())));
+            let response = reader.call(wire)?;
+            assert!(wire.accepts(&response));
+            assert_eq!(response.protection(), Some(window.server_window()));
+            clock.advance(delay);
+            Ok(response)
+        })
+        .unwrap()
+}
+
+#[test]
+fn spec_distance_001_slow() {
+    let fixture = Fixture::default();
+    let clock = Arc::new(TestClock::default());
+    let coordinator = fixture.start_with_clock(clock.clone()).unwrap();
+    clock.take_waits();
+    let reader = coordinator.connect().unwrap();
+    let writer = coordinator.connect().unwrap();
+    let file = File::create(&writer, ROOT, "file");
+    let name = lookup(ROOT, "file");
+    let root = lookup(ROOT, ".");
+    let mut cache = ReadCache::new(Some(clock.clone()));
+    let latency = Duration::from_millis(425);
+    let short = BrowseWindow::Short;
+    let long = BrowseWindow::Long;
+    assert_eq!(long.client_window(), Duration::from_millis(800));
+    assert_eq!(long.server_window(), Duration::from_millis(1600));
+    let file_attr = delayed_browse(&mut cache, &reader, &clock, &name, short, latency);
+    assert!(matches!(file_attr, Response::Attr(attr) if attr.ino == file.ino));
+    assert!(!cache.has_grant());
+
+    delayed_browse(&mut cache, &reader, &clock, &root, long, latency);
+    assert!(cache.has_grant());
+    drop(reader);
+    let remaining = long.client_window() - latency;
+    let tick = Duration::from_millis(1);
+    clock.advance(remaining - tick);
+    assert_eq!(
+        cache.call(&name, |_| panic!("timely long grant missed")),
+        Ok(file_attr)
+    );
+    clock.advance(tick);
+    assert_eq!(
+        cache.call(&name, |wire| {
+            assert_eq!(wire, &Request::Browse(long, Box::new(name.clone())));
+            Err(Fault::Disconnected)
+        }),
+        Err(Fault::Disconnected)
+    );
+
+    assert_eq!(
+        writer.call(&rename(ROOT, "file", ROOT, "renamed")),
+        Ok(Response::Done)
+    );
+    assert_eq!(
+        clock.take_waits(),
+        [long.server_window() - long.client_window()]
+    );
+    assert!(clock.take_return_waits().is_empty());
+}
+
+#[test]
+fn spec_distance_001_late() {
+    let fixture = Fixture::default();
+    let clock = Arc::new(TestClock::default());
+    let coordinator = fixture.start_with_clock(clock.clone()).unwrap();
+    let reader = coordinator.connect().unwrap();
+    let root = lookup(ROOT, ".");
+    let short = BrowseWindow::Short;
+    let long = BrowseWindow::Long;
+    let mut cache = ReadCache::new(Some(clock.clone()));
+    let original = delayed_browse(
+        &mut cache,
+        &reader,
+        &clock,
+        &root,
+        short,
+        short.client_window(),
+    );
+    assert!(!cache.has_grant());
+    let late = delayed_browse(
+        &mut cache,
+        &reader,
+        &clock,
+        &root,
+        long,
+        long.client_window(),
+    );
+    assert_eq!(late, original);
+    assert!(!cache.has_grant());
+
+    let in_between = delayed_browse(
+        &mut cache,
+        &reader,
+        &clock,
+        &root,
+        long,
+        Duration::from_millis(60),
+    );
+    assert_eq!(in_between, original);
+    assert_eq!(
+        cache.call(&Request::YieldRead, |wire| reader.call(wire)),
+        Ok(Response::Done)
+    );
+
+    let recovered = delayed_browse(&mut cache, &reader, &clock, &root, long, Duration::ZERO);
+    assert_eq!(recovered, original);
+    assert!(cache.has_grant());
+    assert_eq!(
+        cache.call(&root, |_| panic!("timely recovered grant missed")),
+        Ok(original)
+    );
+
+    assert_eq!(
+        cache.call(&Request::YieldRead, |wire| reader.call(wire)),
+        Ok(Response::Done)
+    );
+    delayed_browse(&mut cache, &reader, &clock, &root, short, Duration::ZERO);
+}
+
+#[test]
+fn spec_distance_001_short() {
+    let fixture = Fixture::default();
+    let clock = Arc::new(TestClock::default());
+    let coordinator = fixture.start_with_clock(clock.clone()).unwrap();
+    clock.take_waits();
+    let reader = coordinator.connect().unwrap();
+    let writer = coordinator.connect().unwrap();
+    let file = File::create(&writer, ROOT, "file");
+    file.write(&writer, 0, b"old");
+    let mut cache = ReadCache::new(Some(clock.clone()));
+    let short = BrowseWindow::Short;
+    assert_eq!(short.client_window(), Duration::from_millis(80));
+    assert_eq!(short.server_window(), Duration::from_millis(160));
+    let root = lookup(ROOT, ".");
+    let root_attr = delayed_browse(&mut cache, &reader, &clock, &root, short, Duration::ZERO);
+    let tick = Duration::from_millis(1);
+    clock.advance(short.client_window() - tick);
+    assert_eq!(
+        cache.call(&root, |_| panic!("timely short grant missed")),
+        Ok(root_attr.clone())
+    );
+    clock.advance(tick);
+    assert_eq!(
+        delayed_browse(&mut cache, &reader, &clock, &root, short, Duration::ZERO),
+        root_attr
+    );
+
+    let peer = File::open(&reader, file.ino, READ_WRITE);
+    let (generation, _, _) = peer.read_data(&reader, 0, 3);
+    let validate = peer.conditional_read(0, 3, Some(generation), true);
+    let response = reader.call(&validate).unwrap();
+    assert!(validate.accepts(&response));
+    assert_eq!(response.protection(), Some(short.server_window()));
+    file.write(&writer, 0, b"new");
+    assert_eq!(clock.take_return_waits(), [short.server_window()]);
+}
+
+#[test]
+fn wrong_class_or_regressed_epoch_fences_browse() {
+    for (returned, epoch) in [(BrowseWindow::Long, 2), (BrowseWindow::Short, 1)] {
+        let clock = Arc::new(TestClock::default());
+        let coordinator = Fixture::default().start_with_clock(clock.clone()).unwrap();
+        let reader = coordinator.connect().unwrap();
+        let writer = coordinator.connect().unwrap();
+        File::create(&writer, ROOT, "first");
+        File::create(&writer, ROOT, "second");
+        let mut cache = ReadCache::new(Some(clock));
+        let request = lookup(ROOT, "first");
+        let response = cache.call(&request, |wire| reader.call(wire)).unwrap();
+        assert!(cache.has_grant());
+        cache.clear();
+        let mut exchanged = false;
+        assert_eq!(
+            cache.call(&request, |wire| {
+                let reply = Response::Browsed {
+                    window: returned,
+                    epoch,
+                    delegated: true,
+                    reply: Box::new(response),
+                };
+                assert_eq!(wire.accepts(&reply), returned == BrowseWindow::Short);
+                exchanged = true;
+                Ok(reply)
+            }),
+            Err(Fault::Disconnected)
+        );
+        assert!(exchanged);
+        assert!(!cache.has_grant());
+    }
+}
+
+#[test]
+fn long_browse_clock_rollback_discards_reuse() {
+    let fixture = Fixture::default();
+    let clock = Arc::new(TestClock::default());
+    let coordinator = fixture.start_with_clock(clock.clone()).unwrap();
+    let reader = coordinator.connect().unwrap();
+    let root = lookup(ROOT, ".");
+    let short = BrowseWindow::Short;
+    let long = BrowseWindow::Long;
+    let mut cache = ReadCache::new(Some(clock.clone()));
+    delayed_browse(
+        &mut cache,
+        &reader,
+        &clock,
+        &root,
+        short,
+        short.client_window(),
+    );
+    let expected = delayed_browse(
+        &mut cache,
+        &reader,
+        &clock,
+        &root,
+        long,
+        short.client_window(),
+    );
+    *clock.next_wait.lock().unwrap() = Some(Wait::Rewind(Duration::from_millis(1)));
+    clock.wait(Duration::ZERO).unwrap();
+    assert_eq!(
+        cache.call(&root, |wire| {
+            assert_eq!(wire, &root);
+            reader.call(wire)
+        }),
+        Ok(expected)
+    );
+    assert!(!cache.has_grant());
+}
+
+#[test]
+fn exhausted_long_deadlines_preserve_the_underlying_operation() {
+    let fixture = Fixture::default();
+    let clock = Arc::new(TestClock::default());
+    let coordinator = fixture.start_with_clock(clock.clone()).unwrap();
+    let reader = coordinator.connect().unwrap();
+    let root = lookup(ROOT, ".");
+    let short = BrowseWindow::Short;
+    let long = BrowseWindow::Long;
+    let mut cache = ReadCache::new(Some(clock.clone()));
+    let expected = delayed_browse(
+        &mut cache,
+        &reader,
+        &clock,
+        &root,
+        short,
+        short.client_window(),
+    );
+    let remaining = long.client_window() + Duration::from_millis(1);
+    clock.advance(Duration::MAX - clock.now().unwrap() - remaining);
+    assert_eq!(
+        cache.call(&root, |wire| {
+            assert_eq!(wire, &Request::Browse(long, Box::new(root.clone())));
+            let response = reader.call(wire)?;
+            assert!(wire.accepts(&response));
+            assert_eq!(response.protection(), None);
+            Ok(response)
+        }),
+        Ok(expected.clone())
+    );
+    assert!(!cache.has_grant());
+
+    clock.advance(remaining);
+    assert_eq!(
+        cache.call(&root, |wire| {
+            assert_eq!(wire, &root);
+            reader.call(wire)
+        }),
+        Ok(expected)
+    );
+    assert!(!cache.has_grant());
 }

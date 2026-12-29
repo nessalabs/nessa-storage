@@ -1,23 +1,74 @@
-use std::{collections::HashMap, hash::Hash, mem::size_of};
+use std::{
+    borrow::Borrow,
+    collections::{HashMap, hash_map::Entry},
+    hash::{Hash, Hasher},
+    mem::size_of,
+};
 
-use nessa_storage_core::identity::INODE_HINT_BIT;
+use nessa_storage_core::{MAX_FILENAME_BYTES, identity::INODE_HINT_BIT};
 
 use super::super::{Attr, ROOT, Request, Response};
 
-const GENERATION_CAPACITY: usize = 512;
+const ATTR_GENERATION_CAPACITY: usize = 512;
 const CREDIT_CAPACITY: usize = (512 * 1024) / size_of::<(u64, u64)>();
+const COMPONENT_GENERATION_CAPACITY: usize = CREDIT_CAPACITY / 2;
 
 #[derive(Default)]
 pub(super) struct Browse {
     epoch: Option<u64>,
     root: Option<Attr>,
-    names: Recent<(u64, String), Name>,
-    attrs: Recent<u64, ObservedAttr>,
-    opens: Recent<(u64, u64), Attr>,
-    anchors: Recent<u64, Anchor>,
+    names: Recent<NameKey, Name, COMPONENT_GENERATION_CAPACITY>,
+    attrs: Recent<u64, ObservedAttr, ATTR_GENERATION_CAPACITY>,
+    opens: Recent<(u64, u64), Attr, ATTR_GENERATION_CAPACITY>,
+    anchors: Recent<u64, Anchor, COMPONENT_GENERATION_CAPACITY>,
     stamp: u64,
     credits: HashMap<u64, u64>,
 }
+
+#[derive(Eq, PartialEq)]
+struct NameKey(u64, Box<str>);
+
+impl Hash for NameKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.parts().hash(state);
+    }
+}
+
+trait Component {
+    fn parts(&self) -> (u64, &str);
+}
+
+impl Component for NameKey {
+    fn parts(&self) -> (u64, &str) {
+        (self.0, &self.1)
+    }
+}
+
+impl Component for (u64, &str) {
+    fn parts(&self) -> (u64, &str) {
+        *self
+    }
+}
+
+impl<'a> Borrow<dyn Component + 'a> for NameKey {
+    fn borrow(&self) -> &(dyn Component + 'a) {
+        self
+    }
+}
+
+impl Hash for dyn Component + '_ {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.parts().hash(state);
+    }
+}
+
+impl PartialEq for dyn Component + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.parts() == other.parts()
+    }
+}
+
+impl Eq for dyn Component + '_ {}
 
 #[derive(Clone, Copy)]
 struct Name {
@@ -44,16 +95,22 @@ impl Browse {
         self.anchors = Recent::default();
     }
 
+    pub(super) fn accepts_epoch(&self, epoch: u64) -> bool {
+        self.epoch.is_none_or(|current| epoch >= current)
+    }
+
     pub(super) fn hit(&mut self, request: &Request) -> Option<Response> {
         let attr = match request {
             Request::Lookup { parent, name } => {
-                let found = *self.names.get_mut(&(*parent, name.clone()))?;
+                let key = (*parent, name.as_str());
+                let found = self.names.get(&key as &dyn Component)?;
                 if self.anchor(*parent) != Some(found.parent_stamp)
                     || self.anchor(found.attr.ino) != Some(found.child_stamp)
                     || !self.credit(found.attr.ino)
                 {
                     return None;
                 }
+                self.remember_attr(found.attr, found.child_stamp);
                 found.attr
             }
             Request::Attr {
@@ -61,7 +118,7 @@ impl Browse {
                 handle: None,
             } => self.root?,
             Request::Attr { ino, handle: None } => {
-                let found = *self.attrs.get_mut(ino)?;
+                let found = self.attrs.get(ino)?;
                 if self.anchor(*ino) != Some(found.stamp) {
                     return None;
                 }
@@ -77,7 +134,7 @@ impl Browse {
     }
 
     pub(super) fn open_attr(&mut self, ino: u64, handle: u64) -> Option<Attr> {
-        self.opens.get_mut(&(ino, handle)).copied()
+        self.opens.get(&(ino, handle))
     }
 
     pub(super) fn retire_open(&mut self, ino: u64, handle: u64) {
@@ -114,11 +171,12 @@ impl Browse {
 
         if let Request::Lookup { parent, name } = request {
             self.retain(attr.ino);
-            if let Some(parent_stamp) = self.anchor(*parent)
+            if name.len() <= MAX_FILENAME_BYTES
+                && let Some(parent_stamp) = self.anchor(*parent)
                 && let Some(child_stamp) = self.anchor(attr.ino)
             {
                 self.names.insert(
-                    (*parent, name.clone()),
+                    NameKey(*parent, name.as_str().into()),
                     Name {
                         attr,
                         parent_stamp,
@@ -127,10 +185,8 @@ impl Browse {
                 );
             }
         }
-        if attr.ino == ROOT {
-            self.root = Some(attr);
-        } else if let Some(stamp) = self.anchor(attr.ino) {
-            self.attrs.insert(attr.ino, ObservedAttr { attr, stamp });
+        if let Some(stamp) = self.anchor(attr.ino) {
+            self.remember_attr(attr, stamp);
         }
     }
 
@@ -144,19 +200,26 @@ impl Browse {
             }
         }
         if count != 0
-            && let Some(anchor) = self.anchors.get_mut(&ino)
+            && self.anchors.get_with(&ino, |anchor| {
+                anchor.references = anchor.references.saturating_sub(count);
+                anchor.references == 0
+            }) == Some(true)
         {
-            anchor.references = anchor.references.saturating_sub(count);
-            if anchor.references == 0 {
-                self.anchors.remove(&ino);
-                self.attrs.remove(&ino);
-            }
+            self.anchors.remove(&ino);
+            self.attrs.remove(&ino);
         }
         count
     }
 
+    fn remember_attr(&mut self, attr: Attr, stamp: u64) {
+        if attr.ino == ROOT {
+            self.root = Some(attr);
+        } else {
+            self.attrs.insert(attr.ino, ObservedAttr { attr, stamp });
+        }
+    }
+
     fn clear_observations(&mut self) {
-        self.epoch = None;
         self.root = None;
         self.names = Recent::default();
         self.attrs = Recent::default();
@@ -167,9 +230,12 @@ impl Browse {
         if ino == ROOT {
             return;
         }
-        if let Some(anchor) = self.anchors.get_mut(&ino) {
-            anchor.references += 1;
-        } else if let Some(stamp) = self.stamp.checked_add(1) {
+        if self
+            .anchors
+            .get_with(&ino, |anchor| anchor.references += 1)
+            .is_none()
+            && let Some(stamp) = self.stamp.checked_add(1)
+        {
             self.stamp = stamp;
             self.anchors.insert(
                 ino,
@@ -185,30 +251,33 @@ impl Browse {
         if ino == ROOT {
             return Some(0);
         }
-        self.anchors.get_mut(&ino).map(|anchor| anchor.stamp)
+        self.anchors.get_with(&ino, |anchor| anchor.stamp)
     }
 
     fn credit(&mut self, ino: u64) -> bool {
         let full = self.credits.len() == CREDIT_CAPACITY;
-        if let Some(owed) = self.credits.get_mut(&ino) {
-            if let Some(next) = owed.checked_add(1) {
-                *owed = next;
-                return true;
+        match self.credits.entry(ino) {
+            Entry::Occupied(mut entry) => {
+                let Some(next) = entry.get().checked_add(1) else {
+                    return false;
+                };
+                entry.insert(next);
             }
-        } else if !full {
-            self.credits.insert(ino, 1);
-            return true;
+            Entry::Vacant(entry) if !full => {
+                entry.insert(1);
+            }
+            Entry::Vacant(_) => return false,
         }
-        false
+        true
     }
 }
 
-struct Recent<K, V> {
+struct Recent<K, V, const CAPACITY: usize> {
     current: HashMap<K, V>,
     previous: HashMap<K, V>,
 }
 
-impl<K, V> Default for Recent<K, V> {
+impl<K, V, const CAPACITY: usize> Default for Recent<K, V, CAPACITY> {
     fn default() -> Self {
         Self {
             current: HashMap::new(),
@@ -217,27 +286,60 @@ impl<K, V> Default for Recent<K, V> {
     }
 }
 
-impl<K: Clone + Eq + Hash, V> Recent<K, V> {
-    fn get_mut(&mut self, key: &K) -> Option<&mut V> {
-        if !self.current.contains_key(key) {
-            let value = self.previous.remove(key)?;
-            self.insert(key.clone(), value);
+impl<K: Eq + Hash, V, const CAPACITY: usize> Recent<K, V, CAPACITY> {
+    fn get<Q: Eq + Hash + ?Sized>(&mut self, key: &Q) -> Option<V>
+    where
+        K: Borrow<Q>,
+        V: Copy,
+    {
+        self.get_with(key, |value| *value)
+    }
+
+    fn get_with<Q: Eq + Hash + ?Sized, T>(
+        &mut self,
+        key: &Q,
+        access: impl FnOnce(&mut V) -> T,
+    ) -> Option<T>
+    where
+        K: Borrow<Q>,
+    {
+        if let Some(value) = self.current.get_mut(key) {
+            return Some(access(value));
         }
-        self.current.get_mut(key)
+        let (key, value) = self.previous.remove_entry(key)?;
+        if self.current.len() == CAPACITY {
+            self.rotate();
+        }
+        Some(access(self.current.entry(key).or_insert(value)))
     }
 
     fn insert(&mut self, key: K, value: V) {
-        if self.current.len() == GENERATION_CAPACITY && !self.current.contains_key(&key) {
-            self.previous.clear();
-            std::mem::swap(&mut self.previous, &mut self.current);
+        let full = self.current.len() == CAPACITY;
+        match self.current.entry(key) {
+            Entry::Occupied(mut entry) => {
+                entry.insert(value);
+            }
+            Entry::Vacant(entry) if !full => {
+                self.previous.remove(entry.key());
+                entry.insert(value);
+            }
+            Entry::Vacant(entry) => {
+                let key = entry.into_key();
+                self.rotate();
+                self.current.insert(key, value);
+            }
         }
-        self.previous.remove(&key);
-        self.current.insert(key, value);
     }
 
     fn remove(&mut self, key: &K) {
-        self.current.remove(key);
-        self.previous.remove(key);
+        if self.current.remove(key).is_none() {
+            self.previous.remove(key);
+        }
+    }
+
+    fn rotate(&mut self) {
+        self.previous.clear();
+        std::mem::swap(&mut self.previous, &mut self.current);
     }
 }
 

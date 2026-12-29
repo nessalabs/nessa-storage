@@ -210,7 +210,7 @@ impl<'a> Session<'a> {
 
     pub(super) fn start_mount(self, request: &Request) -> io::Result<Span<'a>> {
         let operation = match request {
-            Request::Browse(inner) => inner,
+            Request::Browse(_, inner) => inner,
             request => request,
         };
         let routine = operation.browsable()
@@ -384,7 +384,7 @@ fn mount_operation(request: &Request) -> &'static str {
         ReadDir { .. } => "read_dir",
         Stat => "stat",
         YieldRead => "yield_read",
-        Browse(request) => mount_operation(request),
+        Browse(_, request) => mount_operation(request),
     }
 }
 

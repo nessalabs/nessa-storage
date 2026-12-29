@@ -21,7 +21,30 @@ pub use engine::{Coordinator, Session};
 pub const MAX_IO: usize = 1_048_576;
 pub const WINDOW: usize = 256;
 pub const CLIENT_WINDOW: Duration = Duration::from_millis(80);
-pub const SERVER_WINDOW: Duration = Duration::from_millis(160);
+pub const SERVER_WINDOW: Duration = BrowseWindow::Short.server_window();
+pub const MAX_SERVER_WINDOW: Duration = BrowseWindow::Long.server_window();
+
+#[derive(Debug, Clone, Copy, Default, Eq, PartialEq)]
+pub enum BrowseWindow {
+    #[default]
+    Short,
+    Long,
+}
+
+impl BrowseWindow {
+    pub const fn client_window(self) -> Duration {
+        match self {
+            Self::Short => CLIENT_WINDOW,
+            Self::Long => Duration::from_millis(800),
+        }
+    }
+
+    pub const fn server_window(self) -> Duration {
+        self.client_window()
+            .checked_mul(2)
+            .expect("bounded browse window")
+    }
+}
 
 pub trait LeaseClock: Send + Sync {
     fn now(&self) -> Result<Duration, Fault>;
@@ -181,7 +204,7 @@ pub enum Request {
     },
     Stat,
     YieldRead,
-    Browse(Box<Request>),
+    Browse(BrowseWindow, Box<Request>),
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -217,6 +240,7 @@ pub enum Response {
         capacity: u64,
     },
     Browsed {
+        window: BrowseWindow,
         epoch: u64,
         delegated: bool,
         reply: Box<Response>,
@@ -225,16 +249,21 @@ pub enum Response {
 
 impl Response {
     pub fn delegated(&self) -> bool {
-        matches!(
-            self,
+        self.protection().is_some()
+    }
+
+    pub fn protection(&self) -> Option<Duration> {
+        match self {
             Self::Data {
+                delegated: true, ..
+            } => Some(SERVER_WINDOW),
+            Self::Browsed {
+                window,
                 delegated: true,
                 ..
-            } | Self::Browsed {
-                delegated: true,
-                ..
-            }
-        )
+            } => Some(window.server_window()),
+            _ => None,
+        }
     }
 
     fn attributes(&self) -> Option<&Attr> {
@@ -273,8 +302,17 @@ impl Request {
             return false;
         }
         match (self, response) {
-            (Browse(request), Response::Browsed { epoch, reply, .. }) => {
-                request.browsable()
+            (
+                Browse(expected, request),
+                Response::Browsed {
+                    window,
+                    epoch,
+                    reply,
+                    ..
+                },
+            ) => {
+                window == expected
+                    && request.browsable()
                     && reply
                         .attributes()
                         .is_none_or(|attr| attr.generation <= *epoch)
@@ -439,6 +477,7 @@ mod tests {
 
     fn browsed(epoch: u64, delegated: bool, reply: Response) -> Response {
         Response::Browsed {
+            window: BrowseWindow::Short,
             epoch,
             delegated,
             reply: Box::new(reply),
@@ -513,7 +552,10 @@ mod tests {
                 let wrapped = browsed(4, delegated, reply.clone());
                 assert_eq!(wrapped.delegated(), delegated);
                 assert!(!request.accepts(&wrapped));
-                assert!(Request::Browse(Box::new(request.clone())).accepts(&wrapped));
+                assert!(
+                    Request::Browse(BrowseWindow::Short, Box::new(request.clone()))
+                        .accepts(&wrapped)
+                );
             }
         }
     }
@@ -536,7 +578,7 @@ mod tests {
             ino: ROOT,
             handle: 2,
         };
-        let browse = Request::Browse(Box::new(close));
+        let browse = Request::Browse(BrowseWindow::Short, Box::new(close));
         let reply = browsed(0, false, Response::Done);
         assert!(!browse.accepts(&Response::Done));
         assert!(!browse.accepts(&browsed(0, true, reply.clone())));
@@ -550,7 +592,7 @@ mod tests {
             browse,
         ] {
             assert!(!request.browsable(), "{request:?}");
-            assert!(!Request::Browse(Box::new(request)).accepts(&reply));
+            assert!(!Request::Browse(BrowseWindow::Short, Box::new(request)).accepts(&reply));
         }
     }
 
@@ -603,10 +645,13 @@ mod tests {
                 4,
             ),
         ] {
-            let request = Request::Browse(Box::new(Request::Attr {
-                ino: attr.ino,
-                handle: None,
-            }));
+            let request = Request::Browse(
+                BrowseWindow::Short,
+                Box::new(Request::Attr {
+                    ino: attr.ino,
+                    handle: None,
+                }),
+            );
             assert!(
                 !request.accepts(&browsed(epoch, true, Response::Attr(attr))),
                 "{attr:?}"

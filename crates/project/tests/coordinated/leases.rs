@@ -5,7 +5,8 @@ use std::time::Duration;
 
 use nessa_storage_project::Journal;
 use nessa_storage_project::coordinated::{
-    Access, Client, Fault, LeaseClock, MAX_IO, ROOT, Request, Response, SERVER_WINDOW,
+    Access, Client, Fault, LeaseClock, MAX_IO, MAX_SERVER_WINDOW, ROOT, Request, Response,
+    SERVER_WINDOW,
 };
 
 use super::fixture::{
@@ -513,7 +514,7 @@ fn spec_lease_002_restart() {
         });
         waiting.recv_timeout(WAIT).unwrap();
         assert!(matches!(result.try_recv(), Err(TryRecvError::Empty)));
-        assert_eq!(clock.take_waits(), [SERVER_WINDOW]);
+        assert_eq!(clock.take_waits(), [MAX_SERVER_WINDOW]);
         release.send(()).unwrap();
         result.recv_timeout(WAIT).unwrap().unwrap()
     });

@@ -6,9 +6,12 @@ use std::{
     time::Duration,
 };
 
-use super::super::super::{Access, CLIENT_WINDOW, Fault, Kind, LeaseClock};
+use super::super::super::{Access, BrowseWindow, CLIENT_WINDOW, Fault, Kind, LeaseClock};
 use super::super::{ReadCache, data};
-use super::{Attr, CREDIT_CAPACITY, GENERATION_CAPACITY, ROOT, Request, Response};
+use super::{
+    ATTR_GENERATION_CAPACITY, Attr, COMPONENT_GENERATION_CAPACITY, CREDIT_CAPACITY, ROOT, Request,
+    Response,
+};
 
 #[derive(Default)]
 struct Clock(AtomicU64);
@@ -73,8 +76,20 @@ fn exchange(
 }
 
 fn browsed(cache: &mut ReadCache, request: &Request, reply: Response, epoch: u64, delegated: bool) {
-    let wire = Request::Browse(Box::new(request.clone()));
+    browsed_with(cache, request, reply, epoch, delegated, BrowseWindow::Short);
+}
+
+fn browsed_with(
+    cache: &mut ReadCache,
+    request: &Request,
+    reply: Response,
+    epoch: u64,
+    delegated: bool,
+    window: BrowseWindow,
+) {
+    let wire = Request::Browse(window, Box::new(request.clone()));
     let response = Response::Browsed {
+        window,
         epoch,
         delegated,
         reply: Box::new(reply.clone()),
@@ -143,7 +158,7 @@ fn spec_browse_002_hits() {
     let ancestor = lookup(ROOT, "ancestor");
     let directory = Response::Attr(attr(3, Kind::Directory));
     browsed(&mut cache, &ancestor, directory.clone(), 1, true);
-    for ino in 4..4 + (2 * GENERATION_CAPACITY) as u64 {
+    for ino in 4..4 + (2 * COMPONENT_GENERATION_CAPACITY) as u64 {
         let name = lookup(3, &format!("file-{ino}"));
         browsed(
             &mut cache,
@@ -158,7 +173,7 @@ fn spec_browse_002_hits() {
     }
 
     let missing = lookup(ROOT, "missing");
-    let wire = Request::Browse(Box::new(missing.clone()));
+    let wire = Request::Browse(BrowseWindow::Short, Box::new(missing.clone()));
     for _ in 0..2 {
         assert_eq!(
             exchange(&mut cache, &missing, &wire, Err(Fault::Missing)),
@@ -222,7 +237,7 @@ fn spec_browse_002_forget() {
     browsed(&mut cache, &request, file.clone(), 1, true);
     local(&mut cache, &request, file.clone());
     local(&mut cache, &request, file.clone());
-    for ino in 3..3 + (2 * GENERATION_CAPACITY) as u64 {
+    for ino in 3..3 + (2 * COMPONENT_GENERATION_CAPACITY) as u64 {
         let name = lookup(ROOT, &format!("file-{ino}"));
         browsed(
             &mut cache,
@@ -258,13 +273,14 @@ fn spec_browse_002_expiry() {
     let (mut cache, clock) = setup();
     let file = Response::Attr(attr(2, Kind::File));
     let request = lookup(ROOT, "entry");
-    let wire = Request::Browse(Box::new(request.clone()));
+    let wire = Request::Browse(BrowseWindow::Short, Box::new(request.clone()));
     let window_ms = CLIENT_WINDOW.as_millis() as u64;
     assert_eq!(
         cache.call(&request, |actual| {
             assert_eq!(actual, &wire);
             clock.0.store(window_ms, Relaxed);
             Ok(Response::Browsed {
+                window: BrowseWindow::Short,
                 epoch: 1,
                 delegated: true,
                 reply: Box::new(file.clone()),
@@ -273,21 +289,23 @@ fn spec_browse_002_expiry() {
         Ok(file.clone())
     );
     assert!(!cache.has_grant());
-    browsed(
+    browsed_with(
         &mut cache,
         &stat(ROOT),
         Response::Attr(attr(ROOT, Kind::Directory)),
         1,
         true,
+        BrowseWindow::Long,
     );
     local(&mut cache, &request, file.clone());
 
-    clock.0.store(window_ms * 2, Relaxed);
+    let expiry = window_ms + BrowseWindow::Long.client_window().as_millis() as u64;
+    clock.0.store(expiry, Relaxed);
     browsed(&mut cache, &request, file.clone(), 1, true);
     local(&mut cache, &request, file.clone());
     clock.0.store(u64::MAX, Relaxed);
     plain(&mut cache, &request, file.clone());
-    clock.0.store(window_ms * 2, Relaxed);
+    clock.0.store(expiry, Relaxed);
     plain(&mut cache, &stat(2), file);
     forget(&mut cache, 2, 5, 3);
 }
@@ -376,4 +394,149 @@ fn spec_browse_002_recall() {
     );
     browsed(&mut cache, &stat(2), file, 1, true);
     forget(&mut cache, 2, 4, 2);
+}
+
+#[test]
+fn spec_component_001_parents() {
+    let (mut cache, _) = setup();
+    let left = lookup(ROOT, "left");
+    let right = lookup(ROOT, "right");
+    let left_dir = Response::Attr(attr(2, Kind::Directory));
+    let right_dir = Response::Attr(attr(3, Kind::Directory));
+    let left_child = lookup(2, "entry");
+    let right_child = lookup(3, "entry");
+    let original = Response::Attr(attr(4, Kind::File));
+    let other = Response::Attr(attr(5, Kind::File));
+
+    browsed(&mut cache, &left, left_dir.clone(), 1, true);
+    browsed(&mut cache, &right, right_dir, 1, true);
+    browsed(&mut cache, &left_child, original.clone(), 1, true);
+    browsed(&mut cache, &right_child, other.clone(), 1, true);
+    local(&mut cache, &left_child, original.clone());
+    local(&mut cache, &right_child, other.clone());
+
+    forget(&mut cache, 2, 1, 1);
+    browsed(&mut cache, &left, left_dir, 1, true);
+    browsed(&mut cache, &left_child, original.clone(), 1, true);
+    local(&mut cache, &left_child, original);
+    local(&mut cache, &right_child, other);
+    forget(&mut cache, 4, 4, 2);
+    forget(&mut cache, 5, 3, 1);
+}
+
+#[test]
+fn spec_component_001_eviction() {
+    let (mut cache, _) = setup();
+    let name = lookup(ROOT, "entry");
+    let file = Response::Attr(attr(2, Kind::File));
+    let warm = COMPONENT_GENERATION_CAPACITY / 2;
+    let churn = 2 * COMPONENT_GENERATION_CAPACITY;
+
+    browsed(&mut cache, &name, file.clone(), 1, true);
+    local(&mut cache, &name, file.clone());
+    for index in 0..warm {
+        let request = lookup(ROOT, &format!("file-{index}"));
+        let reply = Response::Attr(attr(3 + index as u64, Kind::File));
+        browsed(&mut cache, &request, reply, 1, true);
+    }
+    for index in 0..warm {
+        let request = lookup(ROOT, &format!("file-{index}"));
+        let reply = Response::Attr(attr(3 + index as u64, Kind::File));
+        local(&mut cache, &request, reply);
+    }
+    for index in warm..churn {
+        let request = lookup(ROOT, &format!("file-{index}"));
+        let reply = Response::Attr(attr(3 + index as u64, Kind::File));
+        browsed(&mut cache, &request, reply, 1, true);
+    }
+
+    forget(&mut cache, 2, 1, 0);
+    browsed(&mut cache, &name, file.clone(), 1, true);
+    forget(&mut cache, 2, 1, 1);
+    browsed(
+        &mut cache,
+        &stat(ROOT),
+        Response::Attr(attr(ROOT, Kind::Directory)),
+        1,
+        true,
+    );
+    browsed(&mut cache, &name, file.clone(), 1, true);
+    local(&mut cache, &name, file);
+    forget(&mut cache, 2, 3, 2);
+    forget(&mut cache, 3, 2, 1);
+}
+
+#[test]
+fn spec_component_001_expiry() {
+    let (mut cache, clock) = setup();
+    let name = lookup(ROOT, "entry");
+    let original = Response::Attr(attr(2, Kind::File));
+    let replacement = Response::Attr(attr(3, Kind::File));
+    browsed(&mut cache, &name, original.clone(), 1, true);
+    local(&mut cache, &name, original);
+    clock.0.store(CLIENT_WINDOW.as_millis() as u64, Relaxed);
+
+    browsed(
+        &mut cache,
+        &stat(ROOT),
+        Response::Attr(attr(ROOT, Kind::Directory)),
+        2,
+        true,
+    );
+    browsed(&mut cache, &name, replacement.clone(), 2, true);
+    local(&mut cache, &name, replacement);
+    forget(&mut cache, 2, 2, 1);
+    forget(&mut cache, 3, 2, 1);
+}
+
+#[test]
+fn spec_component_001_attribute_reuse() {
+    let (mut cache, _) = setup();
+    let first = lookup(ROOT, "first");
+    let second = lookup(ROOT, "second");
+    let first_attr = Response::Attr(attr(2, Kind::File));
+    let second_attr = Response::Attr(Attr {
+        size: 19,
+        executable: true,
+        generation: 1,
+        ..attr(3, Kind::File)
+    });
+    browsed(&mut cache, &first, first_attr.clone(), 1, true);
+    browsed(&mut cache, &second, second_attr.clone(), 1, true);
+    for ino in 4..4 + (2 * ATTR_GENERATION_CAPACITY) as u64 {
+        browsed(
+            &mut cache,
+            &lookup(ROOT, &format!("file-{ino}")),
+            Response::Attr(attr(ino, Kind::File)),
+            1,
+            true,
+        );
+    }
+
+    local(&mut cache, &first, first_attr.clone());
+    local(&mut cache, &stat(2), first_attr.clone());
+    local(&mut cache, &second, second_attr.clone());
+    local(&mut cache, &stat(3), second_attr);
+
+    forget(&mut cache, 2, 1, 0);
+    local(&mut cache, &stat(2), first_attr);
+    forget(&mut cache, 2, 1, 1);
+    let root = Response::Attr(attr(ROOT, Kind::Directory));
+    browsed(&mut cache, &stat(ROOT), root.clone(), 1, true);
+    let retired = stat(2);
+    let wire = Request::Browse(BrowseWindow::Short, Box::new(retired.clone()));
+    assert_eq!(
+        exchange(&mut cache, &retired, &wire, Err(Fault::Stale)),
+        Err(Fault::Stale)
+    );
+
+    browsed(&mut cache, &stat(ROOT), root, 2, true);
+    let updated = Response::Attr(Attr {
+        size: 31,
+        generation: 2,
+        ..attr(3, Kind::File)
+    });
+    browsed(&mut cache, &stat(3), updated.clone(), 2, true);
+    local(&mut cache, &stat(3), updated);
+    forget(&mut cache, 3, 2, 1);
 }

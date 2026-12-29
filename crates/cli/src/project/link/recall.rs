@@ -7,7 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use nessa_storage_project::coordinated::{Request, Response, SERVER_WINDOW};
+use nessa_storage_project::coordinated::{MAX_SERVER_WINDOW, Request, Response};
 
 use super::{Connection, RECALL, frame};
 
@@ -27,7 +27,7 @@ pub(super) fn maintain(
         let wait = heartbeat_at.saturating_duration_since(now);
         let ready = if now < watch_until {
             match signals.try_recv() {
-                Ok(()) => watch_until = now + SERVER_WINDOW,
+                Ok(()) => watch_until = now + MAX_SERVER_WINDOW,
                 Err(mpsc::TryRecvError::Empty) => {}
                 Err(mpsc::TryRecvError::Disconnected) => return,
             }
@@ -35,7 +35,7 @@ pub(super) fn maintain(
             frame::readable(socket, wait.min(remaining).min(POLL_INTERVAL)).unwrap_or(true)
         } else {
             match signals.recv_timeout(wait) {
-                Ok(()) => watch_until = Instant::now() + SERVER_WINDOW,
+                Ok(()) => watch_until = Instant::now() + MAX_SERVER_WINDOW,
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => return,
             }

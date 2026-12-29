@@ -11,7 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use nessa_storage_project::coordinated::{Client, Coordinator, Fault, Response, SERVER_WINDOW};
+use nessa_storage_project::coordinated::{Client, Coordinator, Fault, Response};
 use signal_hook::{
     consts::{SIGINT, SIGTERM},
     iterator::Signals,
@@ -322,8 +322,9 @@ pub(super) fn serve_session(
         expected = next;
         recall_deadline = response
             .as_ref()
-            .is_ok_and(Response::delegated)
-            .then(|| Instant::now() + SERVER_WINDOW);
+            .ok()
+            .and_then(Response::protection)
+            .map(|window| Instant::now() + window);
     }
     Ok(())
 }

@@ -9,7 +9,7 @@ use std::{
 };
 
 use nessa_storage_project::coordinated::{
-    Client, Fault, LeaseClock, Request, Response, SERVER_WINDOW, cache::ReadCache,
+    Client, Fault, LeaseClock, Request, Response, cache::ReadCache,
 };
 
 mod audit;
@@ -31,7 +31,7 @@ pub(crate) use pages::page_cache;
 pub(super) use server::{serve, serve_scoped};
 pub(super) use socket::BoundSocket;
 
-const PROTOCOL_VERSION: &[u8] = b"nessa-storage-coordinator/4";
+const PROTOCOL_VERSION: &[u8] = b"nessa-storage-coordinator/5";
 pub(super) const RECALL: &[u8] = b"recall";
 const HEARTBEAT: Duration = Duration::from_secs(3);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(12);
@@ -171,14 +171,15 @@ impl Connection {
             next = sequence.checked_add(1);
             watch_until = response
                 .as_ref()
-                .is_ok_and(Response::delegated)
-                .then(|| Instant::now() + SERVER_WINDOW);
+                .ok()
+                .and_then(Response::protection)
+                .map(|window| Instant::now() + window);
             response
         });
         match next {
             Some(next) if response != Err(Fault::Disconnected) => {
                 self.sequence = next;
-                self.watch_until = watch_until.filter(|_| self.cache.has_grant());
+                self.watch_until = watch_until;
             }
             _ => self.fence(),
         }

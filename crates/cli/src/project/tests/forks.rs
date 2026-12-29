@@ -47,7 +47,7 @@ fn spec_fork_002_mount() {
             Request::OpenCoordinatorJournal(fork.location().clone(), JOURNAL.into(), SOCKET.into()),
             Request::OpenFork(fork),
             Request::Latest,
-            Request::Wait(SERVER_WINDOW),
+            Request::Wait(MAX_SERVER_WINDOW),
             Request::Bind(SOCKET.into()),
             Request::Claim(Some(OWNER_ID)),
             Request::Serve(SOCKET.into()),

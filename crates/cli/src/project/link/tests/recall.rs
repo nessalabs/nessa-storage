@@ -2,7 +2,7 @@ use std::{
     io::ErrorKind,
     os::unix::net::UnixStream,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
@@ -10,12 +10,19 @@ use std::{
     time::Duration,
 };
 
-use nessa_storage_project::coordinated::{Attr, Client, Fault, Kind, ROOT, Request, Response};
+use nessa_storage_project::{
+    Workspace,
+    coordinated::{
+        Attr, BrowseWindow, Client, Coordinator, Fault, Kind, LeaseClock, ROOT, Request, Response,
+        Session,
+    },
+};
 
 use super::super::{RECALL, Remote, codec, frame, handshake, server::serve_peer};
 use super::{
-    FakeClock, NO_HEARTBEAT, Peer, TEST_TIMEOUT, assert_closed, assert_seeded, expect_read,
-    read_data, read_match, read_request, seed_grant, send_read, send_result, test_deadline,
+    EmptyStorage, FakeClock, NO_HEARTBEAT, Peer, TEST_TIMEOUT, assert_closed, assert_seeded,
+    expect_read, read_data, read_match, read_request, seed_grant, send_read, send_result,
+    test_deadline,
 };
 
 struct RecallPeer {
@@ -248,7 +255,7 @@ fn spec_browse_003_recall() {
     impl Client for BrowsePeer {
         fn call(&self, request: &Request) -> Result<Response, Fault> {
             match request {
-                Request::Browse(inner)
+                Request::Browse(window, inner)
                     if **inner
                         == (Request::Attr {
                             ino: ROOT,
@@ -259,6 +266,7 @@ fn spec_browse_003_recall() {
                     self.observations.fetch_add(1, Ordering::AcqRel);
                     let generation = self.generation.load(Ordering::Acquire);
                     Ok(Response::Browsed {
+                        window: *window,
                         epoch: generation,
                         delegated: true,
                         reply: Box::new(root_attr(generation)),
@@ -277,17 +285,6 @@ fn spec_browse_003_recall() {
         fn recall_pending(&self) -> bool {
             self.pending.load(Ordering::Acquire)
         }
-    }
-
-    fn root_attr(generation: u64) -> Response {
-        Response::Attr(Attr {
-            ino: ROOT,
-            kind: Kind::Directory,
-            size: 0,
-            executable: true,
-            linked: true,
-            generation,
-        })
     }
 
     let (client, server) = UnixStream::pair().unwrap();
@@ -326,5 +323,219 @@ fn spec_browse_003_recall() {
             worker.join().unwrap().unwrap_err().kind(),
             ErrorKind::UnexpectedEof
         );
+    });
+}
+
+fn root_attr(generation: u64) -> Response {
+    Response::Attr(Attr {
+        ino: ROOT,
+        kind: Kind::Directory,
+        size: 0,
+        executable: true,
+        linked: true,
+        generation,
+    })
+}
+
+struct WriterClock {
+    clock: FakeClock,
+    waiting: mpsc::Sender<Duration>,
+    returned: Mutex<mpsc::Receiver<()>>,
+}
+
+impl LeaseClock for WriterClock {
+    fn now(&self) -> Result<Duration, Fault> {
+        self.clock.now()
+    }
+
+    fn wait(&self, delay: Duration) -> Result<(), Fault> {
+        self.clock.wait(delay)
+    }
+
+    fn wait_for_return(&self, delay: Duration) -> Result<(), Fault> {
+        self.waiting.send(delay).map_err(|_| Fault::Io)?;
+        self.returned
+            .lock()
+            .unwrap()
+            .recv_timeout(TEST_TIMEOUT)
+            .map_err(|_| Fault::Io)?;
+        self.clock.wait(Duration::from_nanos(1))
+    }
+}
+
+struct DelayedReader<'a> {
+    session: Session,
+    clock: &'a FakeClock,
+    late: bool,
+    returned: mpsc::Sender<()>,
+}
+
+impl Client for DelayedReader<'_> {
+    fn call(&self, request: &Request) -> Result<Response, Fault> {
+        let response = self.session.call(request)?;
+        match request {
+            Request::Browse(window, _) => {
+                assert_eq!(response.protection(), Some(window.server_window()));
+                if *window == BrowseWindow::Short || self.late {
+                    self.clock.wait(window.client_window())?;
+                }
+            }
+            Request::YieldRead => self.returned.send(()).unwrap(),
+            _ => panic!("unexpected reader request: {request:?}"),
+        }
+        Ok(response)
+    }
+
+    fn recall_pending(&self) -> bool {
+        self.session.recall_pending()
+    }
+}
+
+#[test]
+fn spec_distance_001_recall() {
+    for late in [false, true] {
+        let (client, server) = UnixStream::pair().unwrap();
+        let (waiting, barrier) = mpsc::channel();
+        let (returned, surrender) = mpsc::channel();
+        let workspace = Workspace::open(
+            Arc::new(EmptyStorage),
+            Arc::new(EmptyStorage),
+            "test".into(),
+        )
+        .unwrap();
+        let coordinator = Arc::new(
+            Coordinator::new(
+                workspace,
+                Arc::new(WriterClock {
+                    clock: FakeClock::default(),
+                    waiting,
+                    returned: Mutex::new(surrender),
+                }),
+            )
+            .unwrap(),
+        );
+        let writer = coordinator.connect().unwrap();
+        let clock = Arc::new(FakeClock::default());
+        let reader = DelayedReader {
+            session: coordinator.connect().unwrap(),
+            clock: &clock,
+            late,
+            returned,
+        };
+        let attr = Request::Attr {
+            ino: ROOT,
+            handle: None,
+        };
+        thread::scope(|scope| {
+            let worker =
+                scope.spawn(|| serve_peer(&server, &reader, &AtomicBool::new(false), TEST_TIMEOUT));
+            handshake(&client, test_deadline()).unwrap();
+            let remote = Remote::from_stream(
+                client,
+                NO_HEARTBEAT,
+                TEST_TIMEOUT,
+                TEST_TIMEOUT,
+                Some(clock.clone()),
+            )
+            .unwrap();
+            assert!(matches!(remote.call(&attr), Ok(Response::Attr(_))));
+            assert!(!remote.connection.lock().unwrap().cache.has_grant());
+            assert!(matches!(remote.call(&attr), Ok(Response::Attr(_))));
+            assert_eq!(remote.connection.lock().unwrap().cache.has_grant(), !late);
+            clock.wait(BrowseWindow::Long.client_window()).unwrap();
+            assert_eq!(
+                remote.call(&Request::Forget {
+                    ino: ROOT,
+                    count: 0
+                }),
+                Ok(Response::Done)
+            );
+            assert!(!remote.connection.lock().unwrap().cache.has_grant());
+
+            thread::sleep(BrowseWindow::Short.server_window());
+            let mutation = scope.spawn(|| {
+                writer.call(&Request::Mkdir {
+                    parent: ROOT,
+                    name: "writer".into(),
+                })
+            });
+            assert_eq!(
+                barrier.recv_timeout(TEST_TIMEOUT).unwrap(),
+                BrowseWindow::Long.server_window()
+            );
+            assert!(matches!(mutation.join().unwrap(), Ok(Response::Attr(_))));
+            drop(remote);
+            assert_eq!(
+                worker.join().unwrap().unwrap_err().kind(),
+                ErrorKind::UnexpectedEof
+            );
+        });
+    }
+}
+
+#[test]
+fn recall_crossing_an_ordinary_reply_surrenders_the_long_grant() {
+    let (client, server) = UnixStream::pair().unwrap();
+    let clock = Arc::new(FakeClock::default());
+    let remote = Remote::from_stream(
+        client,
+        NO_HEARTBEAT,
+        TEST_TIMEOUT,
+        TEST_TIMEOUT,
+        Some(clock.clone()),
+    )
+    .unwrap();
+    let attr = Request::Attr {
+        ino: ROOT,
+        handle: None,
+    };
+    let stat = Response::Stat {
+        entries: 1,
+        capacity: 2,
+    };
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            for (sequence, window) in [(1, BrowseWindow::Short), (2, BrowseWindow::Long)] {
+                expect_request(
+                    &server,
+                    sequence,
+                    &Request::Browse(window, Box::new(attr.clone())),
+                );
+                clock.wait(BrowseWindow::Short.client_window()).unwrap();
+                send_result(
+                    &server,
+                    sequence,
+                    Ok(Response::Browsed {
+                        window,
+                        epoch: 1,
+                        delegated: true,
+                        reply: Box::new(root_attr(1)),
+                    }),
+                );
+            }
+            expect_request(&server, 3, &Request::Stat);
+            send_recall(&server);
+            send_result(&server, 3, Ok(stat.clone()));
+            expect_request(
+                &server,
+                4,
+                &Request::Browse(BrowseWindow::Long, Box::new(attr.clone())),
+            );
+            send_result(
+                &server,
+                4,
+                Ok(Response::Browsed {
+                    window: BrowseWindow::Long,
+                    epoch: 2,
+                    delegated: true,
+                    reply: Box::new(root_attr(2)),
+                }),
+            );
+        });
+        assert_eq!(remote.call(&attr), Ok(root_attr(1)));
+        assert_eq!(remote.call(&attr), Ok(root_attr(1)));
+        assert_eq!(remote.call(&attr), Ok(root_attr(1)));
+        assert_eq!(remote.call(&Request::Stat), Ok(stat.clone()));
+        assert_eq!(remote.call(&attr), Ok(root_attr(2)));
     });
 }

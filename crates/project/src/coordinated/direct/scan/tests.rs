@@ -1,3 +1,4 @@
+mod cost;
 mod index;
 mod selective;
 
@@ -14,11 +15,14 @@ use crate::{
 use super::cache::{DECISIONS, RECENT_DECISIONS};
 use super::*;
 
+type Estimate = (Span, Vec<Span>, bool);
+
 #[derive(Default)]
 struct MemoryStore {
     data: Mutex<HashMap<u64, Arc<[u8]>>>,
     reads: AtomicUsize,
     exact: Mutex<Vec<Span>>,
+    estimates: Mutex<Option<Vec<Estimate>>>,
 }
 
 impl MemoryStore {
@@ -55,6 +59,27 @@ impl Store for MemoryStore {
             self.exact.lock().unwrap().extend_from_slice(spans);
         }
         spans.iter().map(|span| self.read_verified(*span)).collect()
+    }
+
+    fn estimate_search_read(
+        &self,
+        span: Span,
+        following: &[Span],
+        complete: bool,
+    ) -> Option<ReadMode> {
+        self.estimates
+            .lock()
+            .unwrap()
+            .as_mut()?
+            .push((span, following.to_vec(), complete));
+        if !complete {
+            return None;
+        }
+        match following.len() {
+            0 => Some(ReadMode::Exact),
+            1 => None,
+            _ => Some(ReadMode::Adaptive),
+        }
     }
 
     fn read(&self, span: Span) -> io::Result<Arc<[u8]>> {

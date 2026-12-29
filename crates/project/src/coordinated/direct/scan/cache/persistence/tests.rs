@@ -21,6 +21,7 @@ const MISSING: &[u8] = b"qqqqqqq";
 struct Index {
     batches: Mutex<Vec<Vec<u8>>>,
     visit_failed: AtomicBool,
+    append_failed: AtomicBool,
     disconnect_next: Mutex<Option<Arc<AtomicBool>>>,
 }
 
@@ -36,6 +37,9 @@ impl SearchIndex for Index {
     }
 
     fn append(&self, payload: &[u8]) -> io::Result<()> {
+        if self.append_failed.load(Ordering::Relaxed) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
         self.batches.lock().unwrap().push(payload.to_vec());
         if let Some(disconnected) = self.disconnect_next.lock().unwrap().take() {
             disconnected.store(true, Ordering::Relaxed);
@@ -334,7 +338,7 @@ fn spec_restore_001_bounded() {
     let index = Index::default();
     let cache = SearchCache::restore(Some(&index));
     let size = MAX_WHOLE_BYTES as u64;
-    let entries = (MAX_SEARCH_BATCH - 1) / (KEY_BYTES + Summary::packed_bytes_for(size)) + 1;
+    let entries = (MAX_SEARCH_BATCH - 1) / (ROW_BYTES + Summary::packed_bytes_for(size)) + 1;
     {
         let mut summaries = cache.summaries.lock().unwrap();
         summaries.max_entries = entries;
@@ -359,7 +363,7 @@ fn spec_restore_001_bounded() {
     assert!(batches.iter().all(|batch| batch.len() <= MAX_SEARCH_BATCH));
     let mut restored = Summaries::default();
     for batch in batches.iter() {
-        restore_batch(&mut restored, batch).unwrap();
+        restore_batch(&mut restored, &mut slices::Index::default(), batch).unwrap();
     }
     let expected = (1..=entries).map(|sequence| digest(&sequence.to_le_bytes()));
     assert!(
@@ -383,6 +387,7 @@ impl SearchIndex for Checked<'_> {
 
     fn append(&self, payload: &[u8]) -> io::Result<()> {
         assert!(self.cache.summaries.try_lock().is_ok());
+        assert_eq!(self.cache.slices.generation(), 0);
         self.cache.flush(Some(self), || Ok(())).unwrap();
         self.index.append(payload)
     }
@@ -394,7 +399,7 @@ fn disconnected_output_stops_index_flush() {
     let journal = Arc::new(MemoryJournal::default());
     let workspace = Workspace::open(store, journal.clone(), "alice".into()).unwrap();
     let size = 1024 * 1024;
-    let files = (MAX_SEARCH_BATCH - 1) / (KEY_BYTES + Summary::packed_bytes_for(size as u64)) + 1;
+    let files = (MAX_SEARCH_BATCH - 1) / (ROW_BYTES + Summary::packed_bytes_for(size as u64)) + 1;
     workspace
         .edit(|tree| {
             for file in 0..files {
@@ -476,14 +481,14 @@ fn check_packed_bounds(size: u64, expanded: usize, packed: usize) {
     let batches = index.batches.lock().unwrap();
     assert_eq!(batches.len(), 1);
     let batch = &batches[0];
-    assert_eq!(batch.len(), 1 + keys.len() * (KEY_BYTES + packed));
+    assert_eq!(batch.len(), 1 + keys.len() * (ROW_BYTES + packed));
 
     let mut summaries = Summaries::new(expanded - 1, keys.len());
-    restore_batch(&mut summaries, batch).unwrap();
+    restore_batch(&mut summaries, &mut slices::Index::default(), batch).unwrap();
     assert!(summaries.filters.is_empty());
     assert_eq!(summaries.bytes, 0);
     let mut summaries = Summaries::new(expanded, keys.len());
-    restore_batch(&mut summaries, batch).unwrap();
+    restore_batch(&mut summaries, &mut slices::Index::default(), batch).unwrap();
     assert_eq!(summaries.bytes, expanded);
     assert_eq!(summaries.filters.len(), 1);
     assert!(summaries.filters.contains_key(&keys[1]));
@@ -533,7 +538,10 @@ fn spec_packed_001_restore() {
     legacy.resize(1 + KEY_BYTES + Builder::bytes_for(content.size), 0);
     let mut batches = index.batches.lock().unwrap();
     batches.insert(0, legacy.clone());
-    batches.push(legacy);
+    batches.push(legacy.clone());
+    legacy[0] = PACKED_VERSION;
+    legacy.resize(1 + KEY_BYTES + Summary::packed_bytes_for(content.size), 0);
+    batches.insert(0, legacy);
     drop(batches);
 
     let restarted = SearchCache::restore(Some(&index));
@@ -592,7 +600,8 @@ fn spec_packed_001_malformed() {
         batch.extend_from_slice(&[0; DIGEST_BYTES]);
         batch.extend_from_slice(&size.to_le_bytes());
         batch.push(0);
-        batch.resize(1 + KEY_BYTES + width, 0);
+        batch.push(SUMMARY);
+        batch.resize(1 + ROW_BYTES + width, 0);
         batch
     });
     for bad in [malformed_flag, incomplete_key, short]
@@ -611,9 +620,15 @@ fn spec_packed_001_collision() {
     let data = b"abccabdcacbbcdaddbccaaabaccbbddabdbcbddcddabcabacdbadadababadbacddaaddbbcdcbbadccccabcdbdbddbbbaccbbdbabcabaadcccdbbdccbc";
     let absent = b"cbaaa";
     let store = StoreView::new("path", data);
+    store
+        .head
+        .lock()
+        .unwrap()
+        .tree
+        .insert("alias".into(), stored(data, 1));
     let journal = Arc::new(MemoryJournal::default());
     let warm = start(&store, &journal);
-    assert_eq!(search(&warm, b"abcca").unwrap(), ["path"]);
+    assert_eq!(search(&warm, b"abcca").unwrap(), ["alias", "path"]);
     assert_eq!(store.reads.load(Ordering::Relaxed), 1);
     assert!(search(&warm, absent).unwrap().is_empty());
     assert_eq!(store.reads.load(Ordering::Relaxed), 1);
@@ -622,4 +637,162 @@ fn spec_packed_001_collision() {
     let restarted = start(&store, &journal);
     assert!(search(&restarted, absent).unwrap().is_empty());
     assert_eq!(store.reads.load(Ordering::Relaxed), 2);
+}
+
+fn train(cache: &SearchCache, bytes: &[u8]) -> Content {
+    let content = Content::new(&local_blob(bytes.to_vec())).unwrap();
+    let mut builder = cache.slices.builder(content).unwrap();
+    builder.extend(bytes);
+    cache.slices.insert(content, builder.finish());
+    content
+}
+
+fn excludes(cache: &SearchCache, content: Content) -> bool {
+    cache.slices.excludes(&cache.slices.query(MISSING), content)
+}
+
+#[test]
+fn spec_postings_001_churn() {
+    let journal = Index::default();
+    let cache = SearchCache {
+        slices: slices::Index::new(2),
+        ..SearchCache::restore(Some(&journal))
+    };
+    let evicted = train(&cache, b"old");
+    let first = train(&cache, b"first");
+    let second = train(&cache, b"second");
+
+    let mut newer = None;
+    cache
+        .flush(Some(&journal), || {
+            assert!(newer.is_none());
+            newer = Some([train(&cache, b"third"), train(&cache, b"fourth")]);
+            Ok(())
+        })
+        .unwrap();
+
+    assert_eq!(journal.batches.lock().unwrap().len(), 1);
+    let restored = SearchCache::restore(Some(&journal));
+    assert!(!excludes(&restored, evicted));
+    assert!(excludes(&restored, first));
+    assert!(excludes(&restored, second));
+    let [third, fourth] = newer.unwrap();
+    assert!(!excludes(&restored, third));
+    assert!(!excludes(&restored, fourth));
+
+    cache.flush(Some(&journal), || Ok(())).unwrap();
+    assert_eq!(journal.batches.lock().unwrap().len(), 2);
+    let restored = SearchCache::restore(Some(&journal));
+    assert!(excludes(&restored, third));
+    assert!(excludes(&restored, fourth));
+}
+
+#[test]
+fn postings_survive_a_failed_append_without_summary_admission() {
+    let journal = Index::default();
+    let cache = SearchCache::restore(Some(&journal));
+    let content = Content::new(&local_blob(b"target".to_vec())).unwrap();
+    cache.summaries.lock().unwrap().capacity = 0;
+    let mut partial = cache.slices.builder(content).unwrap();
+    partial.extend(b"tar");
+    cache.slices.insert(content, partial.finish());
+    cache
+        .flush(Some(&journal), || panic!("incomplete signature appended"))
+        .unwrap();
+    assert!(journal.batches.lock().unwrap().is_empty());
+
+    assert!(train(&cache, b"target") == content);
+    journal.append_failed.store(true, Ordering::Relaxed);
+    cache
+        .flush(Some(&journal), || panic!("failed append advanced progress"))
+        .unwrap();
+    assert!(excludes(&cache, content));
+    assert!(!excludes(&SearchCache::restore(Some(&journal)), content));
+
+    journal.append_failed.store(false, Ordering::Relaxed);
+    cache.flush(Some(&journal), || Ok(())).unwrap();
+    let restored = SearchCache::restore(Some(&journal));
+    assert!(restored.summaries.lock().unwrap().filters.is_empty());
+    assert!(excludes(&restored, content));
+    for foreign in [
+        Content {
+            chunked: true,
+            ..content
+        },
+        Content {
+            size: content.size + 1,
+            ..content
+        },
+        Content {
+            digest: [0; DIGEST_BYTES],
+            ..content
+        },
+    ] {
+        assert!(!excludes(&restored, foreign));
+    }
+}
+
+#[test]
+fn spec_postings_001_malformed() {
+    let journal = Index::default();
+    let cache = SearchCache::restore(Some(&journal));
+    let content = train(&cache, b"abc");
+    let mut builder = Builder::new(content.size);
+    builder.extend(b"abc");
+    cache.summarize(content, builder.finish());
+    cache.flush(Some(&journal), || Ok(())).unwrap();
+
+    let good = journal.batches.lock().unwrap()[0].clone();
+    let start = 1 + ROW_BYTES + Summary::packed_bytes_for(content.size);
+    let mut signature = vec![VERSION];
+    signature.extend_from_slice(&good[start..]);
+    let mut bad_tag = signature.clone();
+    bad_tag[1 + KEY_BYTES] = 2;
+    let mut bad_flags = signature.clone();
+    bad_flags[KEY_BYTES] = 2;
+    let mut truncated = signature.clone();
+    truncated.pop();
+    let mut tail = signature.clone();
+    tail.push(0);
+    let mut empty_bits = signature.clone();
+    empty_bits[1 + ROW_BYTES..].fill(0);
+    let mut too_many_for_size = empty_bits.clone();
+    too_many_for_size[1 + ROW_BYTES] = 3;
+    let mut too_many_for_index = signature.clone();
+    too_many_for_index[1 + DIGEST_BYTES..1 + DIGEST_BYTES + SIZE_BYTES]
+        .copy_from_slice(&4096u64.to_le_bytes());
+    too_many_for_index[1 + ROW_BYTES..].fill(u8::MAX);
+    let mut too_short_for_trigrams = signature.clone();
+    too_short_for_trigrams[1 + DIGEST_BYTES..1 + DIGEST_BYTES + SIZE_BYTES]
+        .copy_from_slice(&2u64.to_le_bytes());
+    let mut conflicting_duplicate = empty_bits.clone();
+    conflicting_duplicate[1 + ROW_BYTES] = if signature[1 + ROW_BYTES] == 1 { 2 } else { 1 };
+
+    *journal.batches.lock().unwrap() = vec![good.clone(), signature];
+    assert!(excludes(&SearchCache::restore(Some(&journal)), content));
+
+    for malformed in [
+        vec![VERSION],
+        vec![VERSION; MAX_SEARCH_BATCH + 1],
+        bad_tag,
+        bad_flags,
+        truncated,
+        tail,
+        empty_bits,
+        too_many_for_size,
+        too_many_for_index,
+        too_short_for_trigrams,
+        conflicting_duplicate,
+    ] {
+        *journal.batches.lock().unwrap() = vec![good.clone(), malformed];
+        let restored = SearchCache::restore(Some(&journal));
+        assert!(!excludes(&restored, content));
+        assert!(restored.summaries.lock().unwrap().filters.is_empty());
+    }
+
+    *journal.batches.lock().unwrap() = vec![good];
+    journal.visit_failed.store(true, Ordering::Relaxed);
+    let restored = SearchCache::restore(Some(&journal));
+    assert!(!excludes(&restored, content));
+    assert!(restored.summaries.lock().unwrap().filters.is_empty());
 }

@@ -1,6 +1,8 @@
 use std::{net::Shutdown, os::unix::net::UnixStream, sync::atomic::AtomicBool};
 
-use nessa_storage_project::coordinated::{Access, Client, Lock, Response, direct::Output};
+use nessa_storage_project::coordinated::{
+    Access, BrowseWindow, Client, Lock, Response, direct::Output,
+};
 use serde_json::Value;
 
 use super::{
@@ -463,10 +465,13 @@ fn spec_trace_001_volume() {
             parent: 1,
             name: "file".into(),
         },
-        Request::Browse(Box::new(Request::Lookup {
-            parent: 1,
-            name: "file".into(),
-        })),
+        Request::Browse(
+            BrowseWindow::Short,
+            Box::new(Request::Lookup {
+                parent: 1,
+                name: "file".into(),
+            }),
+        ),
         Request::Attr {
             ino: 2,
             handle: Some(3),

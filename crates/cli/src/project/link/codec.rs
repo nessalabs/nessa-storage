@@ -3,7 +3,7 @@ use std::str;
 
 use nessa_storage_core::{MAX_FILENAME_BYTES, validate_filename};
 use nessa_storage_project::coordinated::{
-    Access, Attr, Fault, Kind, Lock, MAX_IO, Request, Response, Row, WINDOW,
+    Access, Attr, BrowseWindow, Fault, Kind, Lock, MAX_IO, Request, Response, Row, WINDOW,
 };
 
 const ID_BYTES: usize = size_of::<u64>();
@@ -17,7 +17,7 @@ const MAX_ROWS_FRAME: usize =
 const MAX_DIRECTORY_FRAME: usize = MAX_ROWS_FRAME + ATTR_BYTES + ID_BYTES + 1;
 const MAX_BROWSE_REQUEST: usize = 1 + ID_BYTES + LENGTH_BYTES + MAX_FILENAME_BYTES;
 const MAX_BROWSE_REPLY: usize = MAX_DIRECTORY_FRAME - ID_BYTES;
-const MAX_BROWSED_FRAME: usize = HEADER_BYTES + ID_BYTES + 1 + LENGTH_BYTES + MAX_BROWSE_REPLY;
+const MAX_BROWSED_FRAME: usize = HEADER_BYTES + 1 + ID_BYTES + 1 + LENGTH_BYTES + MAX_BROWSE_REPLY;
 pub(super) const MAX_FRAME: usize = if MAX_WRITE_FRAME > MAX_BROWSED_FRAME {
     MAX_WRITE_FRAME
 } else {
@@ -62,11 +62,12 @@ mod response_tag {
 
 pub(super) fn encode_request(sequence: u64, value: &Request) -> io::Result<Vec<u8>> {
     let mut writer = Writer::new(sequence)?;
-    if let Request::Browse(request) = value {
+    if let Request::Browse(window, request) = value {
         if !request.browsable() {
             return Err(invalid_message());
         }
         writer.byte(request_tag::BROWSE);
+        writer.browse_window(*window);
         writer.payload(MAX_BROWSE_REQUEST, |writer| write_request(writer, request))?;
     } else {
         write_request(&mut writer, value)?;
@@ -232,7 +233,7 @@ fn write_request(writer: &mut Writer, value: &Request) -> io::Result<()> {
         }
         Stat => writer.byte(request_tag::STAT),
         YieldRead => writer.byte(request_tag::YIELD_READ),
-        Browse(_) => return Err(invalid_message()),
+        Browse(..) => return Err(invalid_message()),
     }
     Ok(())
 }
@@ -240,6 +241,7 @@ fn write_request(writer: &mut Writer, value: &Request) -> io::Result<()> {
 pub(super) fn decode_request(body: &[u8]) -> io::Result<(u64, Request)> {
     let (mut reader, sequence, tag) = Reader::new(body)?;
     let request = if tag == request_tag::BROWSE {
+        let window = reader.browse_window()?;
         let mut payload = Reader(reader.bytes(MAX_BROWSE_REQUEST)?);
         let tag = payload.byte()?;
         let request = read_request(&mut payload, tag)?;
@@ -247,7 +249,7 @@ pub(super) fn decode_request(body: &[u8]) -> io::Result<(u64, Request)> {
         if !request.browsable() {
             return Err(invalid_frame());
         }
-        Request::Browse(Box::new(request))
+        Request::Browse(window, Box::new(request))
     } else {
         read_request(&mut reader, tag)?
     };
@@ -378,6 +380,7 @@ pub(super) fn encode_response(
             writer.byte(fault_tag(*fault));
         }
         Ok(Response::Browsed {
+            window,
             epoch,
             delegated,
             reply,
@@ -386,6 +389,7 @@ pub(super) fn encode_response(
                 return Err(invalid_message());
             }
             writer.byte(response_tag::BROWSED);
+            writer.browse_window(*window);
             writer.u64(*epoch);
             writer.flag(*delegated);
             writer.payload(MAX_BROWSE_REPLY, |writer| write_response(writer, reply))?;
@@ -454,6 +458,7 @@ pub(super) fn decode_response(body: &[u8]) -> io::Result<(u64, Result<Response, 
     let response = match tag {
         response_tag::FAULT => Err(decode_fault(reader.byte()?)?),
         response_tag::BROWSED => {
+            let window = reader.browse_window()?;
             let epoch = reader.u64()?;
             let delegated = reader.flag()?;
             let mut payload = Reader(reader.bytes(MAX_BROWSE_REPLY)?);
@@ -464,6 +469,7 @@ pub(super) fn decode_response(body: &[u8]) -> io::Result<(u64, Result<Response, 
                 return Err(invalid_frame());
             }
             Ok(Response::Browsed {
+                window,
                 epoch,
                 delegated,
                 reply: Box::new(reply),
@@ -629,6 +635,13 @@ impl Writer {
         );
     }
 
+    fn browse_window(&mut self, window: BrowseWindow) {
+        self.byte(match window {
+            BrowseWindow::Short => 0,
+            BrowseWindow::Long => 1,
+        });
+    }
+
     pub(super) fn kind(&mut self, kind: Kind) {
         self.byte(match kind {
             Kind::File => 0,
@@ -747,6 +760,14 @@ impl<'a> Reader<'a> {
             write: flags & 2 != 0,
             truncate: flags & 4 != 0,
         })
+    }
+
+    fn browse_window(&mut self) -> io::Result<BrowseWindow> {
+        match self.byte()? {
+            0 => Ok(BrowseWindow::Short),
+            1 => Ok(BrowseWindow::Long),
+            _ => Err(invalid_frame()),
+        }
     }
 
     pub(super) fn kind(&mut self) -> io::Result<Kind> {

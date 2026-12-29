@@ -11,7 +11,10 @@ use super::direct::{DirectRequest, Output, SearchCache, run_scan};
 use super::directory::Directory;
 use super::files::{Detached, SelectedRead};
 use super::metadata::Metadata;
-use super::{Access, Attr, Client, Fault, Kind, LeaseClock, Request, Response, SERVER_WINDOW};
+use super::{
+    Access, Attr, BrowseWindow, Client, Fault, Kind, LeaseClock, MAX_SERVER_WINDOW, Request,
+    Response, SERVER_WINDOW,
+};
 
 pub struct Coordinator {
     workspace: Workspace,
@@ -53,7 +56,16 @@ pub(super) struct State {
 #[derive(Clone, Copy)]
 enum GrantScope {
     File(u64),
-    Directory,
+    Directory(BrowseWindow),
+}
+
+impl GrantScope {
+    fn protection(self) -> Duration {
+        match self {
+            Self::File(_) => SERVER_WINDOW,
+            Self::Directory(window) => window.server_window(),
+        }
+    }
 }
 
 struct Grant {
@@ -280,9 +292,9 @@ impl Client for Session {
             || Ok(()),
         )?;
         let (operation, browse) = match request {
-            Request::Browse(inner) if inner.browsable() => (inner.as_ref(), true),
-            Request::Browse(_) => return Err(Fault::Invalid),
-            _ => (request, false),
+            Request::Browse(window, inner) if inner.browsable() => (inner.as_ref(), Some(*window)),
+            Request::Browse(..) => return Err(Fault::Invalid),
+            _ => (request, None),
         };
         let result = state.call(workspace, self.id, operation);
         state.ready(workspace)?;
@@ -295,12 +307,13 @@ impl Client for Session {
                 }
                 published.map(|()| reply)
             }
-            Dispatch::Reply(reply) if browse => {
+            Dispatch::Reply(reply) if let Some(window) = browse => {
                 let delegated = state
                     .leases
-                    .grant(self.id, GrantScope::Directory)
+                    .grant(self.id, GrantScope::Directory(window))
                     .unwrap_or(false);
                 Ok(Response::Browsed {
+                    window,
                     epoch: state.generation,
                     delegated,
                     reply: Box::new(reply),
@@ -418,7 +431,7 @@ impl Leases {
             orphaned_directory_until: None,
             draining: 0,
         };
-        let deadline = leases.deadline()?;
+        let deadline = leases.deadline(MAX_SERVER_WINDOW)?;
         leases.wait_until(deadline)?;
         Ok(leases)
     }
@@ -432,15 +445,15 @@ impl Leases {
         Ok(now)
     }
 
-    fn deadline(&mut self) -> Result<Duration, Fault> {
-        self.now()?.checked_add(SERVER_WINDOW).ok_or(Fault::Io)
+    fn deadline(&mut self, protection: Duration) -> Result<Duration, Fault> {
+        self.now()?.checked_add(protection).ok_or(Fault::Io)
     }
 
     fn grant(&mut self, session: u64, scope: GrantScope) -> Result<bool, Fault> {
         if self.draining > 0 {
             return Ok(false);
         }
-        let until = self.deadline()?;
+        let until = self.deadline(scope.protection())?;
         self.active.insert(
             session,
             Grant {
@@ -481,7 +494,7 @@ impl State {
         {
             let orphaned = match grant.scope {
                 GrantScope::File(_) => &mut self.leases.orphaned_file_until,
-                GrantScope::Directory => &mut self.leases.orphaned_directory_until,
+                GrantScope::Directory(_) => &mut self.leases.orphaned_directory_until,
             };
             *orphaned = (*orphaned).max(Some(grant.until));
         }
@@ -505,7 +518,7 @@ impl State {
         }
         if let Some(until) = self.leases.orphaned_directory_until {
             let operation = match request {
-                Request::Browse(inner) => inner.as_ref(),
+                Request::Browse(_, inner) => inner.as_ref(),
                 _ => request,
             };
             if matches!(operation, Request::Lookup { .. } | Request::OpenDir { .. }) {
@@ -539,7 +552,7 @@ impl State {
             | Request::Mkdir { .. }
             | Request::Remove { .. }
             | Request::Rename { .. } => (false, None),
-            Request::Browse(_)
+            Request::Browse(..)
             | Request::Lookup { .. }
             | Request::Forget { .. }
             | Request::Attr { .. }
@@ -565,7 +578,7 @@ impl State {
     ) -> Result<Option<Barrier>, Fault> {
         let conflicts = |grant: &Grant| match grant.scope {
             GrantScope::File(target) => Some(target) == ino,
-            GrantScope::Directory => true,
+            GrantScope::Directory(_) => true,
         };
         let until = self
             .leases
@@ -609,7 +622,7 @@ impl State {
         request: &Request,
     ) -> Result<Dispatch, Fault> {
         let reply = match *request {
-            Request::Browse(_) => Err(Fault::Invalid),
+            Request::Browse(..) => Err(Fault::Invalid),
             Request::Lookup { parent, ref name } => self.lookup(workspace, session, parent, name),
             Request::Forget { ino, count } => {
                 self.registry.forget(session, ino, count)?;

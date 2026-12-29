@@ -587,3 +587,139 @@ fn spec_merge_001_invalid() {
     assert_eq!(&*files[1], &record.bytes[2 * FILE + 1024..3 * FILE + 1024]);
     assert_eq!(calls.load(Ordering::Relaxed), 4);
 }
+
+#[test]
+fn spec_cost_001_sparse() {
+    let record = Record::new(1, 3 * WINDOW);
+    let offset = WINDOW + 3 * FILE;
+    let span = record.span(offset, FILE);
+    let (project, calls) = project_requests([
+        record.suffix(),
+        record.get(0..FILE),
+        record.get(offset..offset + FILE),
+    ]);
+    prime_origin(&record, &project);
+    let mode = project.estimate_search_read(span, &[], true).unwrap();
+    assert!(mode == ReadMode::Exact);
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    let files = project.read_verified_batch(&[span], mode).unwrap();
+    assert_eq!(&*files[0], &record.bytes[offset..offset + FILE]);
+    assert_eq!(calls.load(Ordering::Relaxed), 3);
+
+    let (adaptive, calls) =
+        project_requests([record.suffix(), record.get(0..FILE), record.window(1)]);
+    prime_origin(&record, &adaptive);
+    assert_eq!(adaptive.read_verified(span).unwrap(), files[0]);
+    assert_eq!(calls.load(Ordering::Relaxed), 3);
+}
+
+#[test]
+fn spec_cost_001_dense() {
+    let record = Record::new(1, 3 * WINDOW);
+    let demands: Vec<_> = (0..8)
+        .map(|index| record.span(WINDOW + index * 8 * FILE, 4 * FILE))
+        .collect();
+    let (project, calls) =
+        project_requests([record.suffix(), record.get(0..FILE), record.window(1)]);
+    prime_origin(&record, &project);
+    let [first, following @ ..] = demands.as_slice() else {
+        unreachable!();
+    };
+    let mode = project
+        .estimate_search_read(*first, following, true)
+        .unwrap();
+    assert!(mode == ReadMode::Adaptive);
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+
+    let (exact, exact_calls) =
+        project_requests([record.suffix(), record.get(0..FILE)].into_iter().chain(
+            demands.iter().map(|span| {
+                let offset = span.offset as usize;
+                record.get(offset..offset + span.size as usize)
+            }),
+        ));
+    prime_origin(&record, &exact);
+    for demand in demands {
+        let files = project.read_verified_batch(&[demand], mode).unwrap();
+        assert_eq!(
+            files,
+            exact
+                .read_verified_batch(&[demand], ReadMode::Exact)
+                .unwrap()
+        );
+    }
+    assert_eq!(calls.load(Ordering::Relaxed), 3);
+    assert_eq!(exact_calls.load(Ordering::Relaxed), 10);
+}
+
+#[test]
+fn spec_cost_001_bounds() {
+    let record = Record::new(1, WINDOW + 10 * FILE);
+    let first = record.span(WINDOW, 2 * FILE);
+    let near = record.span(WINDOW + 3 * FILE, 2 * FILE);
+    let far = record.span(WINDOW + 6 * FILE, 2 * FILE);
+    let (project, calls) =
+        project_requests([record.suffix(), record.get(0..FILE), record.window(1)]);
+    prime_origin(&record, &project);
+    assert!(project.can_merge_search(&[first, near]));
+    assert!(project.estimate_search_read(first, &[near], true).is_none());
+    assert!(project.estimate_search_read(first, &[far], false).is_none());
+
+    let mode = project.estimate_search_read(first, &[far], true).unwrap();
+    assert!(mode == ReadMode::Adaptive);
+    let first_bytes = project.read_verified_batch(&[first], mode).unwrap();
+    assert_eq!(&*first_bytes[0], &record.bytes[WINDOW..WINDOW + 2 * FILE]);
+    record.assert_read(&project, WINDOW + 6 * FILE, 2 * FILE);
+    assert_eq!(calls.load(Ordering::Relaxed), 3);
+}
+
+#[test]
+fn spec_cost_001_fallback() {
+    let record = Record::new(1, 3 * WINDOW);
+    let span = record.span(FILE, FILE);
+    let crossing = record.span(WINDOW - FILE, 2 * FILE);
+    let fence = record.span(WINDOW + FILE, FILE);
+    let (project, calls) = project_requests([record.suffix(), record.get(0..FILE)]);
+    assert!(project.estimate_search_read(span, &[], true).is_none());
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+
+    prime_origin(&record, &project);
+    let foreign = Span {
+        revision: 2,
+        ..fence
+    };
+    let overflow = Span {
+        offset: u64::MAX,
+        ..fence
+    };
+    for unsupported in [crossing, foreign, overflow, span] {
+        assert!(
+            project
+                .estimate_search_read(span, &[unsupported], true)
+                .is_none()
+        );
+    }
+    assert!(project.estimate_search_read(crossing, &[], true).is_none());
+    assert!(project.estimate_search_read(span, &[fence], false) == Some(ReadMode::Exact));
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+}
+
+#[test]
+fn close_demands_share_the_fallback_window() {
+    let record = Record::new(1, 3 * WINDOW);
+    let first = record.span(WINDOW, 1024);
+    let next = record.span(WINDOW + FILE, 1024);
+    let (project, calls) =
+        project_requests([record.suffix(), record.get(0..FILE), record.window(1)]);
+    prime_origin(&record, &project);
+    assert!(project.estimate_search_read(first, &[next], true).is_none());
+    record.assert_read(&project, WINDOW, 1024);
+    record.assert_read(&project, WINDOW + FILE, 1024);
+    assert_eq!(calls.load(Ordering::Relaxed), 3);
+}
+
+fn prime_origin(record: &Record, project: &S3Project) {
+    project
+        .read_verified_batch(&[record.span(0, FILE)], ReadMode::Exact)
+        .unwrap();
+}

@@ -1,5 +1,5 @@
 use std::{
-    collections::VecDeque,
+    collections::{HashSet, VecDeque},
     io,
     ops::Range,
     sync::{Arc, Condvar, Mutex},
@@ -20,6 +20,11 @@ const SEARCH_DEMANDS: usize = 128;
 const SEARCH_RANGE_BYTES: u64 = 1024 * 1024;
 const SEARCH_GAP_BYTES: u64 = 4 * 1024;
 const SEARCH_OVERFETCH_DIVISOR: u64 = 4;
+const REQUEST_CHARGE_BYTES: u64 = 4 * 1024;
+const TRANSFER_RATE_BYTES_PER_SECOND: u64 = 32 * 1024 * 1024;
+const REQUEST_LATENCY_MILLIS: u64 = 1;
+const REQUEST_COST_BYTES: u64 =
+    REQUEST_CHARGE_BYTES + TRANSFER_RATE_BYTES_PER_SECOND * REQUEST_LATENCY_MILLIS / 1000;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FetchKey {
@@ -183,6 +188,62 @@ pub(super) fn can_merge_search(spans: &[Span]) -> bool {
     };
     demands.sort_unstable_by_key(|demand| (demand.span.revision, demand.span.offset));
     search_cover(demands.iter()).is_some()
+}
+
+pub(super) fn estimate_search_read(
+    span: Span,
+    following: &[Span],
+    complete: bool,
+    payload_size: u64,
+) -> Option<ReadMode> {
+    if following.len() > SEARCH_DEMANDS {
+        return None;
+    }
+    let mut end = span_end(span).ok()?;
+    let start = small_window_start(span, end)?;
+    let limit = start.checked_add(SMALL_WINDOW_BYTES)?.min(payload_size);
+    if end > limit {
+        return None;
+    }
+    let mut demanded = span.size;
+    let mut saved_requests = 0_u64;
+    let mut beyond_window = false;
+    let mut contents = HashSet::new();
+    contents.insert((span.size, span.digest));
+    for &next in following {
+        let next_end = span_end(next).ok()?;
+        if next.revision != span.revision
+            || next.size == 0
+            || next.offset < end
+            || next_end > payload_size
+        {
+            return None;
+        }
+        if next.offset >= limit {
+            beyond_window = true;
+        } else {
+            if next_end > limit || !contents.insert((next.size, next.digest)) {
+                return None;
+            }
+            if next.offset - end > SEARCH_GAP_BYTES {
+                saved_requests += 1;
+            }
+            demanded = demanded.checked_add(next.size)?;
+        }
+        end = next_end;
+    }
+    if !complete && !beyond_window {
+        return None;
+    }
+    let waste = (limit - start).checked_sub(demanded)?;
+    let savings = saved_requests.checked_mul(REQUEST_COST_BYTES)?;
+    if waste < savings {
+        Some(ReadMode::Adaptive)
+    } else if demanded == span.size && waste != 0 {
+        Some(ReadMode::Exact)
+    } else {
+        None
+    }
 }
 
 fn append_exact_range(ranges: &mut Vec<FetchRange>, origin: &Arc<Origin>, demand: Demand) {

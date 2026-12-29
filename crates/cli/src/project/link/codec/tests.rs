@@ -847,26 +847,33 @@ fn spec_browse_003_roundtrip() {
         ),
     ];
     for (request, reply) in pairs {
-        let wrapped = Request::Browse(Box::new(request));
-        let encoded = encode_request(ID, &wrapped).unwrap();
-        assert_eq!(decode_request(&encoded).unwrap(), (ID, wrapped.clone()));
-        for delegated in [false, true] {
-            let response = Response::Browsed {
-                epoch: DIRECTORY.generation,
-                delegated,
-                reply: Box::new(reply.clone()),
-            };
-            let encoded = encode_response(ID, &Ok(response.clone())).unwrap();
-            let (sequence, decoded) = decode_response(&encoded).unwrap();
-            assert_eq!(sequence, ID);
-            let decoded = decoded.unwrap();
-            assert_eq!(decoded, response);
-            assert_eq!(decoded.delegated(), delegated);
-            assert!(wrapped.accepts(&decoded));
+        for window in [BrowseWindow::Short, BrowseWindow::Long] {
+            let wrapped = Request::Browse(window, Box::new(request.clone()));
+            let encoded = encode_request(ID, &wrapped).unwrap();
+            assert_eq!(decode_request(&encoded).unwrap(), (ID, wrapped.clone()));
+            for delegated in [false, true] {
+                let response = Response::Browsed {
+                    window,
+                    epoch: DIRECTORY.generation,
+                    delegated,
+                    reply: Box::new(reply.clone()),
+                };
+                let encoded = encode_response(ID, &Ok(response.clone())).unwrap();
+                let (sequence, decoded) = decode_response(&encoded).unwrap();
+                assert_eq!(sequence, ID);
+                let decoded = decoded.unwrap();
+                assert_eq!(decoded, response);
+                assert_eq!(
+                    decoded.protection(),
+                    delegated.then(|| window.server_window())
+                );
+                assert!(wrapped.accepts(&decoded));
+            }
         }
     }
 
     let oversized_rows = Response::Browsed {
+        window: BrowseWindow::Short,
         epoch: DIRECTORY.generation,
         delegated: false,
         reply: Box::new(Response::Rows(vec![child("overflow"); WINDOW + 1])),
@@ -880,9 +887,10 @@ fn spec_browse_003_invalid() {
         ino: ROOT,
         handle: None,
     };
-    let browse = Request::Browse(Box::new(attr));
+    let browse = Request::Browse(BrowseWindow::Short, Box::new(attr));
     let directory = Response::Attr(DIRECTORY);
     let browsed = Response::Browsed {
+        window: BrowseWindow::Short,
         epoch: 6,
         delegated: true,
         reply: Box::new(directory),
@@ -890,12 +898,12 @@ fn spec_browse_003_invalid() {
     for (frame, length_at, maximum) in [
         (
             encode_request(ID, &browse).unwrap(),
-            HEADER_BYTES,
+            HEADER_BYTES + 1,
             MAX_BROWSE_REQUEST,
         ),
         (
             encode_response(ID, &Ok(browsed.clone())).unwrap(),
-            HEADER_BYTES + ID_BYTES + 1,
+            HEADER_BYTES + ID_BYTES + 2,
             MAX_BROWSE_REPLY,
         ),
     ] {
@@ -912,6 +920,11 @@ fn spec_browse_003_invalid() {
                 );
             }
         };
+        for class in 2..=u8::MAX {
+            let mut invalid = frame.clone();
+            invalid[HEADER_BYTES] = class;
+            validate(&invalid);
+        }
         let payload_at = length_at + LENGTH_BYTES;
         let payload_len = frame.len() - payload_at;
         for length in [0, payload_len - 1, payload_len + 1, maximum + 1] {
@@ -963,11 +976,14 @@ fn spec_browse_003_invalid() {
         let plain = encode_request(ID, &request).unwrap();
         let mut wrapper = Writer::new(ID).unwrap();
         wrapper.byte(request_tag::BROWSE);
+        wrapper.browse_window(BrowseWindow::Short);
         wrapper
             .bytes(&plain[ID_BYTES..], MAX_BROWSE_REQUEST)
             .unwrap();
         assert!(decode_request(&wrapper.0).is_err());
-        assert!(encode_request(ID, &Request::Browse(Box::new(request))).is_err());
+        assert!(
+            encode_request(ID, &Request::Browse(BrowseWindow::Short, Box::new(request))).is_err()
+        );
     }
 
     let invalid_replies = [
@@ -989,12 +1005,14 @@ fn spec_browse_003_invalid() {
         let plain = encode_response(ID, &reply).unwrap();
         let mut wrapper = Writer::new(ID).unwrap();
         wrapper.byte(response_tag::BROWSED);
+        wrapper.browse_window(BrowseWindow::Short);
         wrapper.u64(6);
         wrapper.flag(true);
         wrapper.bytes(&plain[ID_BYTES..], MAX_BROWSE_REPLY).unwrap();
         assert!(decode_response(&wrapper.0).is_err());
         if let Ok(reply) = reply {
             let response = Ok(Response::Browsed {
+                window: BrowseWindow::Short,
                 epoch: 6,
                 delegated: true,
                 reply: Box::new(reply),
@@ -1006,12 +1024,13 @@ fn spec_browse_003_invalid() {
     let mut invalid_flag = encode_response(
         ID,
         &Ok(Response::Browsed {
+            window: BrowseWindow::Short,
             epoch: 6,
             delegated: true,
             reply: Box::new(Response::Done),
         }),
     )
     .unwrap();
-    invalid_flag[HEADER_BYTES + ID_BYTES] = 2;
+    invalid_flag[HEADER_BYTES + ID_BYTES + 1] = 2;
     assert!(decode_response(&invalid_flag).is_err());
 }

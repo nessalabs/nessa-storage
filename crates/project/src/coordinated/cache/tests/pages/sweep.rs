@@ -6,7 +6,9 @@ use std::{
 
 use crate::{
     Journal, Pending, Publish, Snapshot, Span, Store, Workspace,
-    coordinated::{Access, Attr, CLIENT_WINDOW, Client, Coordinator, Kind, ROOT, Session},
+    coordinated::{
+        Access, Attr, BrowseWindow, CLIENT_WINDOW, Client, Coordinator, Kind, ROOT, Session,
+    },
 };
 
 use super::*;
@@ -254,7 +256,7 @@ fn spec_sweep_001_warm() {
     fixture.read(attr, warm, 3, 65533, &bytes[3..]);
     fixture.read(attr, warm, 65536, 65536, b"");
     assert!(
-        matches!(fixture.calls.as_slice(), [Request::Browse(open)] if matches!(open.as_ref(), Request::Open { .. }))
+        matches!(fixture.calls.as_slice(), [Request::Browse(BrowseWindow::Short, open)] if matches!(open.as_ref(), Request::Open { .. }))
     );
 
     fixture.write(b"new");
@@ -424,6 +426,7 @@ fn delayed_or_denied_open_cannot_use_a_later_grant() {
                     clock.advance(CLIENT_WINDOW);
                 }
                 let response = Response::Browsed {
+                    window: BrowseWindow::Short,
                     epoch: 1,
                     delegated,
                     reply: Box::new(reply.clone()),
@@ -447,6 +450,11 @@ fn delayed_or_denied_open_cannot_use_a_later_grant() {
         assert_eq!(
             cache.call(&root, |wire| {
                 let response = Response::Browsed {
+                    window: if delegated {
+                        BrowseWindow::Long
+                    } else {
+                        BrowseWindow::Short
+                    },
                     epoch: 1,
                     delegated: true,
                     reply: Box::new(directory.clone()),

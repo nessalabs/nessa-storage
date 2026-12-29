@@ -8,7 +8,7 @@ use super::Content;
 
 const GRAM_BYTES: usize = 3;
 const ROWS: usize = 3_072;
-const SIGNATURE_WORDS: usize = ROWS / u64::BITS as usize;
+pub(super) const SIGNATURE_WORDS: usize = ROWS / u64::BITS as usize;
 const MAX_SLOTS: usize = 16_384;
 const MAX_SATURATED: usize = 256;
 const SLOT_WORDS: usize = MAX_SLOTS / u64::BITS as usize;
@@ -29,8 +29,8 @@ struct State {
     slots: Vec<Slot>,
     rows: Box<[Row]>,
     capacity: usize,
-    next_slot: usize,
     generation: u64,
+    flushed: u64,
 }
 
 struct Slot {
@@ -54,7 +54,7 @@ impl Default for Index {
 }
 
 impl Index {
-    fn new(capacity: usize) -> Self {
+    pub(super) fn new(capacity: usize) -> Self {
         Self {
             identity: Arc::new(()),
             state: Mutex::new(State {
@@ -64,10 +64,58 @@ impl Index {
                 slots: Vec::new(),
                 rows: Box::default(),
                 capacity,
-                next_slot: 0,
                 generation: 0,
+                flushed: 0,
             }),
         }
+    }
+
+    pub(super) fn generation(&self) -> u64 {
+        self.state.lock().expect("search slices lock").generation
+    }
+
+    pub(super) fn pending(
+        &self,
+        through: u64,
+        mut visit: impl FnMut(Content, &[u64; SIGNATURE_WORDS]) -> bool,
+    ) -> u64 {
+        let state = self.state.lock().expect("search slices lock");
+        let evicted = state.generation - state.slots.len() as u64;
+        let mut cursor = state.flushed.max(evicted.min(through));
+        while cursor < through {
+            let slot = &state.slots[state.slot_after(cursor)];
+            if !visit(slot.content, &slot.signature) {
+                break;
+            }
+            cursor = slot.generation;
+        }
+        cursor
+    }
+
+    pub(super) fn mark_flushed(&self, through: u64) {
+        self.state.lock().expect("search slices lock").flushed = through;
+    }
+
+    pub(super) fn restore(
+        &mut self,
+        content: Content,
+        words: [u64; SIGNATURE_WORDS],
+    ) -> Option<()> {
+        let windows = content.size().checked_sub(GRAM_BYTES as u64 - 1)?;
+        let occupied = words
+            .iter()
+            .map(|word| u64::from(word.count_ones()))
+            .sum::<u64>();
+        if occupied == 0 || occupied > windows.min(MAX_OCCUPIED_ROWS as u64) {
+            return None;
+        }
+        let state = self.state.get_mut().expect("search slices lock");
+        if let Some(&slot) = state.by_content.get(&content) {
+            return (*state.slots[slot].signature == words).then_some(());
+        }
+        state.insert(content, Box::new(words));
+        state.flushed = state.generation;
+        Some(())
     }
 
     pub(super) fn query(&self, needle: &[u8]) -> Query {
@@ -157,6 +205,10 @@ impl Index {
 }
 
 impl State {
+    fn slot_after(&self, generation: u64) -> usize {
+        (generation % self.capacity as u64) as usize
+    }
+
     fn insert(&mut self, content: Content, signature: Box<[u64; SIGNATURE_WORDS]>) {
         if self.by_content.contains_key(&content) {
             return;
@@ -164,7 +216,7 @@ impl State {
         let Some(generation) = self.generation.checked_add(1) else {
             return;
         };
-        let slot = self.next_slot;
+        let slot = self.slot_after(self.generation);
         if self.rows.is_empty() {
             self.rows = (0..ROWS).map(|_| Row::default()).collect();
         }
@@ -184,7 +236,6 @@ impl State {
             self.rows[row].insert(slot)
         });
         self.by_content.insert(content, slot);
-        self.next_slot = (slot + 1) % self.capacity;
         self.generation = generation;
     }
 }

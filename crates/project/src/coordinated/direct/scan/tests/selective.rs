@@ -295,7 +295,78 @@ impl crate::SearchIndex for MemoryIndex {
 }
 
 #[test]
-fn required_full_scan_warms_leaves_and_slices_after_restore() {
+fn spec_postings_001_restart() {
+    let mut fixture = Fixture::new();
+    let journal = MemoryIndex::default();
+    fixture.cache = SearchCache::restore(Some(&journal));
+
+    let stored = fixture.store.blob(1, b"hit mi is ss");
+    let content = Content::new(&stored).unwrap();
+    let selected = view([("target", file(stored))]);
+    assert_eq!(fixture.search(&selected, b"hit", &[]).unwrap(), ["target"]);
+    fixture.cache.flush(Some(&journal), || Ok(())).unwrap();
+    assert_eq!(journal.0.lock().unwrap().len(), 1);
+
+    fixture.cache = SearchCache::restore(Some(&journal));
+    let missing = b"miss";
+    assert!(matches!(
+        fixture.cache.check_summary(&content, &Probes::new(missing)),
+        SummaryCheck::Reuse
+    ));
+    assert!(
+        fixture
+            .cache
+            .slices
+            .excludes(&fixture.cache.slices.query(missing), content)
+    );
+    assert!(fixture.search(&selected, missing, &[]).unwrap().is_empty());
+    assert_eq!(fixture.store.reads(), 1);
+    assert_eq!(fixture.search(&selected, b"hit", &[]).unwrap(), ["target"]);
+    assert_eq!(fixture.store.reads(), 2);
+    fixture.cache.flush(Some(&journal), || Ok(())).unwrap();
+    assert_eq!(journal.0.lock().unwrap().len(), 1);
+
+    fixture.cache = SearchCache::restore(Some(&MemoryIndex::default()));
+    assert!(fixture.search(&selected, missing, &[]).unwrap().is_empty());
+    assert_eq!(fixture.store.reads(), 3);
+}
+
+#[test]
+fn spec_postings_001_collision() {
+    let mut fixture = Fixture::new();
+    let journal = MemoryIndex::default();
+    fixture.cache = SearchCache::restore(Some(&journal));
+
+    let needle = b"\0\x06\x3d";
+    let stored = fixture.store.blob(1, b"\0\0\0\0\x06Z\x06\x3d");
+    let collision = Content::new(&stored).unwrap();
+    let other = local_blob(b"non-candidate".to_vec());
+    let other_key = Content::new(&other).unwrap();
+    let selected = view([("collision", file(stored)), ("other", file(other))]);
+    assert_eq!(
+        fixture
+            .search(&selected, b"Z", &["collision", "other"])
+            .unwrap(),
+        ["collision"]
+    );
+    fixture.cache.flush(Some(&journal), || Ok(())).unwrap();
+
+    fixture.cache = SearchCache::restore(Some(&journal));
+    assert!(matches!(
+        fixture
+            .cache
+            .check_summary(&collision, &Probes::new(needle)),
+        SummaryCheck::Reuse
+    ));
+    let query = fixture.cache.slices.query(needle);
+    assert!(fixture.cache.slices.excludes(&query, other_key));
+    assert!(!fixture.cache.slices.excludes(&query, collision));
+    assert!(fixture.search(&selected, needle, &[]).unwrap().is_empty());
+    assert_eq!(fixture.store.reads(), 2);
+}
+
+#[test]
+fn spec_postings_001_delayed() {
     let mut fixture = Fixture::new();
     let index = MemoryIndex::default();
     fixture.cache = SearchCache::restore(Some(&index));
@@ -356,6 +427,22 @@ fn required_full_scan_warms_leaves_and_slices_after_restore() {
         unreachable!();
     };
     assert_eq!(*fixture.store.exact.lock().unwrap(), [*left, *right]);
+    assert_eq!(fixture.store.reads(), 10);
+
+    fixture.cache.flush(Some(&index), || Ok(())).unwrap();
+    assert_eq!(index.0.lock().unwrap().len(), 2);
+    fixture.cache = SearchCache::restore(Some(&index));
+    assert!(matches!(
+        fixture.cache.check_summary(&content, &Probes::new(needle)),
+        SummaryCheck::Reuse
+    ));
+    assert!(
+        fixture
+            .cache
+            .slices
+            .excludes(&fixture.cache.slices.query(needle), content)
+    );
+    assert!(fixture.search(&selected, needle, &[]).unwrap().is_empty());
     assert_eq!(fixture.store.reads(), 10);
 }
 

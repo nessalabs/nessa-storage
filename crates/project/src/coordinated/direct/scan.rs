@@ -11,7 +11,7 @@ use std::sync::{Arc, OnceLock};
 
 use crate::content::verify_size;
 use crate::view::exclusive_start;
-use crate::{Blob, CHUNK_BYTES, Entry, ProjectView, ReadView, Span, Workspace, digest};
+use crate::{Blob, CHUNK_BYTES, Entry, ProjectView, ReadMode, ReadView, Span, Workspace, digest};
 
 use super::super::metadata::Facts;
 use super::super::{Fault, MAX_IO, WINDOW};
@@ -198,7 +198,7 @@ impl Search<'_> {
                 });
                 let mut plan = ReadPlan::new(group.len() == 1);
                 let eager_signature = group.len() <= EAGER_SIGNATURE_EXPLICIT_FILES;
-                self.files(files, &mut plan, eager_signature, pool, output)?;
+                self.files(files, &mut plan, eager_signature, true, pool, output)?;
             }
         }
         Ok(())
@@ -222,7 +222,14 @@ impl Search<'_> {
             });
             let single_file =
                 start == prefix && entries.len() < WINDOW && files.clone().nth(1).is_none();
-            self.files(files, &mut plan, single_file, pool, output)?;
+            self.files(
+                files,
+                &mut plan,
+                single_file,
+                entries.len() < WINDOW,
+                pool,
+                output,
+            )?;
             if entries.len() < WINDOW {
                 return Ok(());
             }
@@ -236,6 +243,7 @@ impl Search<'_> {
         mut files: impl Iterator<Item = (&'file str, &'file Blob)> + Clone,
         plan: &mut ReadPlan,
         eager_signature: bool,
+        complete: bool,
         pool: &mut Pool<'_, 'env>,
         output: &mut dyn Output,
     ) -> Result<(), Fault> {
@@ -260,9 +268,9 @@ impl Search<'_> {
                 }
             };
             let leading = std::mem::take(&mut first_candidate);
-            candidate.exact =
-                plan.candidate(|| leading && self.followed_by_decisions(files.clone()));
-            if let Some(span) = candidate.parallel_span()
+            let span = candidate.parallel_span();
+            candidate.exact = self.exact_read(plan, leading, span, files.clone(), complete);
+            if let Some(span) = span
                 && pool.available()
             {
                 plan.record_read();
@@ -282,19 +290,64 @@ impl Search<'_> {
         batch.flush(pool, output)
     }
 
-    fn followed_by_decisions<'file>(
+    fn exact_read<'file>(
         &self,
-        files: impl Iterator<Item = (&'file str, &'file Blob)>,
+        plan: &ReadPlan,
+        leading: bool,
+        span: Option<Span>,
+        files: impl Iterator<Item = (&'file str, &'file Blob)> + Clone,
+        complete: bool,
     ) -> bool {
-        let required = usize::from(SPARSE_DECISIONS);
-        files
-            .take(required)
-            .take_while(|(_, blob)| {
-                self.cache
-                    .can_skip_read(blob, &self.query, self.slice_query(), self.probes())
-            })
-            .count()
-            == required
+        if plan.isolated {
+            return true;
+        }
+        let following_decisions = if leading {
+            files
+                .clone()
+                .take(usize::from(SPARSE_DECISIONS))
+                .take_while(|(_, blob)| self.can_skip_read(blob))
+                .count()
+        } else {
+            0
+        };
+        if let Some(span) = span
+            && (plan.decided != 0 || following_decisions != 0)
+            && let Some(mode) = self.estimate_read(span, files, complete)
+        {
+            return mode == ReadMode::Exact;
+        }
+        plan.decided >= SPARSE_DECISIONS || following_decisions == usize::from(SPARSE_DECISIONS)
+    }
+
+    fn estimate_read<'file>(
+        &self,
+        span: Span,
+        mut files: impl Iterator<Item = (&'file str, &'file Blob)>,
+        complete: bool,
+    ) -> Option<ReadMode> {
+        let mut demands = [span; SEARCH_LOOKAHEAD];
+        let mut used = 0;
+        for (_, blob) in files.by_ref().take(SEARCH_LOOKAHEAD) {
+            if blob.size() == 0 || self.can_skip_read(blob) {
+                continue;
+            }
+            if let Blob::Stored(demand) = blob {
+                demands[used] = *demand;
+                used += 1;
+            } else if !matches!(blob, Blob::Local { .. }) {
+                return None;
+            }
+        }
+        self.workspace.store.estimate_search_read(
+            span,
+            &demands[..used],
+            complete && files.next().is_none(),
+        )
+    }
+
+    fn can_skip_read(&self, blob: &Blob) -> bool {
+        self.cache
+            .can_skip_read(blob, &self.query, self.slice_query(), self.probes())
     }
 
     fn prepare<'file>(
@@ -445,6 +498,7 @@ impl Search<'_> {
 
 const EAGER_SIGNATURE_EXPLICIT_FILES: usize = 8;
 const SPARSE_DECISIONS: u8 = 8;
+const SEARCH_LOOKAHEAD: usize = 16;
 
 struct ReadPlan {
     isolated: bool,
@@ -465,10 +519,6 @@ impl ReadPlan {
 
     fn record_read(&mut self) {
         self.decided = 0;
-    }
-
-    fn candidate(&self, followed_by_decisions: impl FnOnce() -> bool) -> bool {
-        self.isolated || self.decided >= SPARSE_DECISIONS || followed_by_decisions()
     }
 }
 

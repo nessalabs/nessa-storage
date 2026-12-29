@@ -73,6 +73,20 @@ pub trait Store: Send + Sync {
         spans.iter().map(|span| self.read_verified(*span)).collect()
     }
 
+    /// Estimates a read mode for a search demand without performing storage I/O.
+    ///
+    /// Following spans are potential reads in scan order after excluding cached
+    /// decisions. A complete sample reaches the end of the search scope.
+    /// Returning no estimate preserves the caller's ordinary planning policy.
+    fn estimate_search_read(
+        &self,
+        _span: Span,
+        _following: &[Span],
+        _complete: bool,
+    ) -> Option<ReadMode> {
+        None
+    }
+
     /// Indicates whether the search demands can share a fetch based on span geometry alone.
     fn can_merge_search(&self, _spans: &[Span]) -> bool {
         false

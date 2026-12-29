@@ -1,6 +1,6 @@
 use std::{cell::RefCell, collections::BTreeMap, sync::Mutex};
 
-use nessa_storage_project::coordinated::{Fault, SERVER_WINDOW};
+use nessa_storage_project::coordinated::{Fault, MAX_SERVER_WINDOW};
 use nessa_storage_project::{
     CHUNK_BYTES, IndexPublish, Pending, ProjectIndex, ProjectRoot, Publish, Snapshot, Span, Tree,
     chunks_blob, digest, local_blob,
@@ -1013,7 +1013,7 @@ fn project_serve_recovers_waits_and_binds_before_claiming_with_the_journal_owner
         [
             Request::OpenCoordinatorJournal(URI.parse().unwrap(), JOURNAL.into(), SOCKET.into()),
             Request::Latest,
-            Request::Wait(SERVER_WINDOW),
+            Request::Wait(MAX_SERVER_WINDOW),
             Request::Bind(SOCKET.into()),
             Request::Claim(Some(OWNER_ID)),
             Request::Serve(SOCKET.into()),
@@ -1059,7 +1059,7 @@ fn project_serve_stops_before_claim_on_bind_failure() {
         [
             Request::OpenCoordinatorJournal(URI.parse().unwrap(), JOURNAL.into(), SOCKET.into()),
             Request::Latest,
-            Request::Wait(SERVER_WINDOW),
+            Request::Wait(MAX_SERVER_WINDOW),
             Request::Bind(SOCKET.into()),
         ],
     );
@@ -1079,7 +1079,7 @@ fn project_serve_stops_before_binding_or_claiming_when_startup_grace_fails() {
         [
             Request::OpenCoordinatorJournal(URI.parse().unwrap(), JOURNAL.into(), SOCKET.into()),
             Request::Latest,
-            Request::Wait(SERVER_WINDOW),
+            Request::Wait(MAX_SERVER_WINDOW),
         ],
     );
 }
@@ -1101,7 +1101,7 @@ fn project_serve_drops_bound_listener_on_claim_failure() {
         [
             Request::OpenCoordinatorJournal(URI.parse().unwrap(), JOURNAL.into(), SOCKET.into()),
             Request::Latest,
-            Request::Wait(SERVER_WINDOW),
+            Request::Wait(MAX_SERVER_WINDOW),
             Request::Bind(SOCKET.into()),
             Request::Claim(Some(OWNER_ID)),
             Request::DropListener(SOCKET.into()),

@@ -712,6 +712,16 @@ impl Store for S3Project {
         self.read_spans(spans, mode)
     }
 
+    fn estimate_search_read(
+        &self,
+        span: Span,
+        following: &[Span],
+        complete: bool,
+    ) -> Option<ReadMode> {
+        let origin = self.cached_origin(span.revision)?;
+        fetch::estimate_search_read(span, following, complete, origin.payload_size)
+    }
+
     fn can_merge_search(&self, spans: &[Span]) -> bool {
         fetch::can_merge_search(spans)
     }

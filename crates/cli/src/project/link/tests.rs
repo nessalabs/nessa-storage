@@ -8,7 +8,10 @@ use std::{
 
 use nessa_storage_project::{
     Journal, Pending, Publish, Snapshot, Span, Store, Workspace,
-    coordinated::{Access, CLIENT_WINDOW, Coordinator, Lock, MAX_IO, ROOT},
+    coordinated::{
+        Access, Attr, BrowseWindow, CLIENT_WINDOW, Coordinator, Kind, Lock, MAX_IO, ROOT,
+        SERVER_WINDOW,
+    },
 };
 
 use super::{codec::MAX_FRAME, server::serve_peer, *};
@@ -862,12 +865,16 @@ fn ordinary_requests_surrender_read_permission_and_close_discards_bytes() {
             let body = frame::read_frame(&server, test_deadline()).unwrap();
             assert_eq!(
                 codec::decode_request(&body).unwrap(),
-                (5, Request::Browse(Box::new(close.clone())))
+                (
+                    5,
+                    Request::Browse(BrowseWindow::Short, Box::new(close.clone()))
+                )
             );
             send_result(
                 &server,
                 5,
                 Ok(Response::Browsed {
+                    window: BrowseWindow::Short,
                     epoch: 1,
                     delegated: true,
                     reply: Box::new(Response::Done),
@@ -886,7 +893,7 @@ fn ordinary_requests_surrender_read_permission_and_close_discards_bytes() {
 
 #[test]
 fn mixed_protocols_refuse_attach_and_never_admit_requests() {
-    for incompatible in [b"".as_slice(), b"nessa-storage-coordinator/3".as_slice()] {
+    for incompatible in [b"".as_slice(), b"nessa-storage-coordinator/4".as_slice()] {
         let fixture = Fixture::private();
         let path = fixture.0.join("rpc");
         let bound = BoundSocket::bind(&path).unwrap();
@@ -972,33 +979,54 @@ fn unexpected_browse_replies_fence_the_connection() {
         ino: ROOT,
         handle: None,
     };
-    let response = Response::Browsed {
-        epoch: 1,
-        delegated: true,
-        reply: Box::new(Response::Done),
-    };
-    let (client, server) = UnixStream::pair().unwrap();
-    let remote = Remote::from_stream(
-        client,
-        NO_HEARTBEAT,
-        TEST_TIMEOUT,
-        TEST_TIMEOUT,
-        Some(Arc::new(FakeClock::default())),
-    )
-    .unwrap();
-    thread::scope(|scope| {
-        scope.spawn(|| {
-            let body = frame::read_frame(&server, test_deadline()).unwrap();
-            assert_eq!(
-                codec::decode_request(&body).unwrap(),
-                (1, Request::Browse(Box::new(attr.clone())))
-            );
-            send_result(&server, 1, Ok(response));
-            assert_closed(&server);
+    let responses = [
+        Response::Browsed {
+            window: BrowseWindow::Short,
+            epoch: 1,
+            delegated: true,
+            reply: Box::new(Response::Done),
+        },
+        Response::Browsed {
+            window: BrowseWindow::Long,
+            epoch: 1,
+            delegated: true,
+            reply: Box::new(Response::Attr(Attr {
+                ino: ROOT,
+                kind: Kind::Directory,
+                size: 0,
+                executable: true,
+                linked: true,
+                generation: 1,
+            })),
+        },
+    ];
+    for response in responses {
+        let (client, server) = UnixStream::pair().unwrap();
+        let remote = Remote::from_stream(
+            client,
+            NO_HEARTBEAT,
+            TEST_TIMEOUT,
+            TEST_TIMEOUT,
+            Some(Arc::new(FakeClock::default())),
+        )
+        .unwrap();
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                let body = frame::read_frame(&server, test_deadline()).unwrap();
+                assert_eq!(
+                    codec::decode_request(&body).unwrap(),
+                    (
+                        1,
+                        Request::Browse(BrowseWindow::Short, Box::new(attr.clone()))
+                    )
+                );
+                send_result(&server, 1, Ok(response));
+                assert_closed(&server);
+            });
+            assert_eq!(remote.call(&attr), Err(Fault::Disconnected));
+            assert_eq!(remote.call(&attr), Err(Fault::Disconnected));
         });
-        assert_eq!(remote.call(&attr), Err(Fault::Disconnected));
-        assert_eq!(remote.call(&attr), Err(Fault::Disconnected));
-    });
+    }
 }
 
 #[test]
@@ -1036,7 +1064,10 @@ fn spec_browse_003_lost() {
             let body = frame::read_frame(&stream, test_deadline()).unwrap();
             let (sequence, request) = codec::decode_request(&body).unwrap();
             assert_eq!(sequence, 1);
-            assert_eq!(request, Request::Browse(Box::new(lookup.clone())));
+            assert_eq!(
+                request,
+                Request::Browse(BrowseWindow::Short, Box::new(lookup.clone()))
+            );
             let response = session.call(&request).unwrap();
             assert!(request.accepts(&response));
             assert!(response.delegated());

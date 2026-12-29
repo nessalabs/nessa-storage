@@ -97,7 +97,7 @@ mod tests {
 
     use nessa_storage_core::identity::INODE_HINT_BIT;
 
-    use super::super::super::{Attr, Fault, Kind, LeaseClock, ROOT};
+    use super::super::super::{Attr, BrowseWindow, Fault, Kind, LeaseClock, ROOT};
     use super::super::ReadCache;
     use super::{Request, Response, Row, WINDOW};
 
@@ -130,7 +130,7 @@ mod tests {
     ) -> Result<Response, Fault> {
         let wrapped = cache.clock.is_some() && request.browsable();
         let expected = if wrapped {
-            Request::Browse(Box::new(request.clone()))
+            Request::Browse(BrowseWindow::Short, Box::new(request.clone()))
         } else {
             request.clone()
         };
@@ -143,6 +143,7 @@ mod tests {
                 .map(|response| {
                     if wrapped {
                         Response::Browsed {
+                            window: BrowseWindow::Short,
                             epoch: 0,
                             delegated: true,
                             reply: Box::new(response),
@@ -335,7 +336,7 @@ mod tests {
         let handle = 1;
         open(&mut cache, ROOT, handle, 3);
         let close = Request::Close { ino: ROOT, handle };
-        let envelope = Request::Browse(Box::new(close.clone()));
+        let envelope = Request::Browse(BrowseWindow::Short, Box::new(close.clone()));
         assert_eq!(
             cache.call(&envelope, |_| panic!(
                 "caller envelope reached the connection"
