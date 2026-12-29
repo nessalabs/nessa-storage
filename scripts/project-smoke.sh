@@ -32,7 +32,7 @@ fi
 work=$(mktemp -d "${TMPDIR:-/tmp}/nessa-storage-projects.XXXXXXXX")
 cidfile="$work/floci.cid"
 declare -A mount_pids=()
-mounts=(alice bob snapshot)
+mounts=(alice bob snapshot fork)
 
 cleanup() {
     local status=$? author directory pid
@@ -76,8 +76,9 @@ trap 'exit 143' TERM
 
 start_mount() {
     local author=$1 directory="$work/$1"
+    shift
     timeout --kill-after=5s 150s "$NESSA_BIN" project mount "$uri" "$directory" \
-        --agent "$author" --journal "$work/$author.pending" --poll-ms 100 >> "$work/$author.log" 2>&1 &
+        --agent "$author" --journal "$work/$author.pending" --poll-ms 100 "$@" >> "$work/$author.log" 2>&1 &
     mount_pids[$author]=$!
     wait_for_mount "$author"
 }
@@ -108,7 +109,7 @@ stop_mount() {
     fail "$author mount did not exit after unmount."
 }
 
-mkdir -- "$work/alice" "$work/bob" "$work/snapshot"
+mkdir -- "$work/alice" "$work/bob" "$work/snapshot" "$work/fork"
 floci_start '' projects --cidfile "$cidfile" >/dev/null
 endpoint=$(floci_endpoint "$(< "$cidfile")")
 floci_wait "$endpoint"
@@ -149,6 +150,14 @@ if timeout 3s mountpoint -q -- "$work/snapshot"; then
     fail 'Snapshot remained mounted after its process exited.'
 fi
 printf 'Snapshot kept the published bytes after a newer write, denied a writable open, and exited after unmount.\n'
+
+fork=(--fork build --from "$revision")
+start_mount fork "${fork[@]}"
+timeout --kill-after=5s 30s python3 -E "$scripts/project-smoke.py" fork "$work" "$NESSA_BIN" "$uri" "${fork[@]}"
+stop_mount fork
+start_mount fork "${fork[@]}"
+timeout --kill-after=5s 20s python3 -E "$scripts/project-smoke.py" fork-remount "$work" "$NESSA_BIN" "$uri" "${fork[@]}"
+stop_mount fork
 
 stop_mount alice
 stop_mount bob

@@ -16,7 +16,7 @@ use nessa_storage_core::ObjectLocation;
 use nessa_storage_reader::RangeSource;
 
 pub use aws::S3Settings;
-pub use project::{S3Project, validate_project_location};
+pub use project::{Fork, S3Project, validate_project_location};
 
 use aws::AwsTransport;
 

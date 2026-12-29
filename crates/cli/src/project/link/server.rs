@@ -19,7 +19,7 @@ use signal_hook::{
 };
 
 use super::{
-    FRAME_TIMEOUT, IDLE_TIMEOUT, PROTOCOL_VERSION, RECALL, codec, frame, require_protocol,
+    FRAME_TIMEOUT, IDLE_TIMEOUT, PROTOCOL_VERSION, RECALL, codec, direct, frame, require_protocol,
     socket::{BoundSocket, check_peer},
 };
 
@@ -91,7 +91,7 @@ fn serve_bound(
                     }
                     Ok(_) => {}
                     Err(error) if error.kind() == ErrorKind::WouldBlock => {
-                        thread::sleep(ACCEPT_INTERVAL);
+                        frame::readable(listener, ACCEPT_INTERVAL)?;
                     }
                     Err(error) if error.kind() == ErrorKind::Interrupted => {}
                     Err(error) => return Err(error),
@@ -171,9 +171,17 @@ pub(super) fn serve_peer(
     stopped: &AtomicBool,
     idle_timeout: Duration,
 ) -> io::Result<()> {
-    let hello = frame::read_incoming(stream, Instant::now() + idle_timeout, FRAME_TIMEOUT)?;
+    let hello = frame::read_incoming_bounded(
+        stream,
+        Instant::now() + idle_timeout,
+        FRAME_TIMEOUT,
+        PROTOCOL_VERSION.len().max(direct::HELLO.len()),
+    )?;
     if stopped.load(Ordering::Acquire) {
         return Ok(());
+    }
+    if hello == direct::HELLO {
+        return direct::serve(stream, session, stopped);
     }
     require_protocol(&hello)?;
     frame::write_frame(stream, PROTOCOL_VERSION, Instant::now() + FRAME_TIMEOUT)?;

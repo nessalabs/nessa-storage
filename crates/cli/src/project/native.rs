@@ -14,14 +14,19 @@ use nessa_storage_project::{Journal, PublishedView, Store, Workspace, digest};
 use nessa_storage_s3::{S3Project, S3Settings};
 use serde_json::json;
 
-use super::{Effects, Listener, clock, link};
+use super::{Effects, Listener, ProjectLocation, clock, link};
 use crate::S3Opener;
 
 pub(crate) struct Native<'a>(pub(crate) &'a S3Opener);
 
 impl Effects for Native<'_> {
-    fn open_store(&self, location: &ObjectLocation) -> io::Result<Arc<dyn Store>> {
-        Ok(Arc::new(S3Project::open(location, self.0.settings()?)?))
+    fn open_store(&self, location: &ProjectLocation) -> io::Result<Arc<dyn Store>> {
+        let settings = self.0.settings()?;
+        let store = match location {
+            ProjectLocation::Main(location) => S3Project::open(location, settings)?,
+            ProjectLocation::Fork(fork) => S3Project::open_fork(fork, settings)?,
+        };
+        Ok(Arc::new(store))
     }
 
     fn open_journal(
@@ -83,9 +88,13 @@ impl Effects for Native<'_> {
         socket: &Path,
         mountpoint: &Path,
         clock: Option<Arc<dyn LeaseClock>>,
+        cache_mib: u32,
     ) -> io::Result<()> {
         let mountpoint = prepare_mountpoint(mountpoint)?;
-        mount_coordinated(Arc::new(link::Remote::connect(socket, clock)?), &mountpoint)
+        mount_coordinated(
+            Arc::new(link::Remote::connect_cached(socket, clock, cache_mib)?),
+            &mountpoint,
+        )
     }
 }
 
@@ -119,9 +128,12 @@ fn journal_identity(
 mod tests {
     use std::{
         fs::{self, DirBuilder},
+        num::NonZeroU64,
         os::unix::fs::DirBuilderExt,
         sync::atomic::{AtomicU64, Ordering},
     };
+
+    use nessa_storage_s3::Fork;
 
     use super::*;
 
@@ -169,7 +181,7 @@ mod tests {
         fs::create_dir(&mount).unwrap();
         let opener = S3Opener(Err(io::ErrorKind::PermissionDenied.into()));
         let error = Native(&opener)
-            .attach(&fixture.0.join("missing.sock"), &mount, None)
+            .attach(&fixture.0.join("missing.sock"), &mount, None, 0)
             .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::NotFound);
     }
@@ -229,6 +241,38 @@ mod tests {
                 )
                 .is_err(),
         );
+    }
+
+    #[test]
+    fn spec_fork_002_identity() {
+        let fixture = TestDir::create();
+        let journal = fixture.0.join("work.pending");
+        let socket = fixture.0.join("project.sock");
+        let opener = fixture_opener();
+        let native = Native(&opener);
+        let parent = "s3://bucket/project".parse().unwrap();
+        let fork = |name, base| Fork::new(&parent, name, NonZeroU64::new(base).unwrap()).unwrap();
+        let selected = ProjectLocation::Fork(fork("build", 2));
+        let (_, owner) = native
+            .open_coordinator_journal(selected.journal_location(), &journal, &socket)
+            .unwrap();
+
+        for other in [
+            ProjectLocation::Main(parent.clone()),
+            ProjectLocation::Fork(fork("build", 1)),
+            ProjectLocation::Fork(fork("test", 2)),
+        ] {
+            let error = native
+                .open_coordinator_journal(other.journal_location(), &journal, &socket)
+                .err()
+                .expect("journal does not belong to the other project");
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        }
+
+        let (_, reopened) = native
+            .open_coordinator_journal(selected.journal_location(), &journal, &socket)
+            .unwrap();
+        assert_eq!(owner, reopened);
     }
 
     #[test]

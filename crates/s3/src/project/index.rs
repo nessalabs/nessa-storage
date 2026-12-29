@@ -246,8 +246,13 @@ impl S3Index {
         Ok(decoded)
     }
 
-    fn scan_batch(&self, first: usize, start: &str, limit: usize) -> (Range<usize>, Range<usize>) {
-        let pages = self.root.pages();
+    fn scan_batch(
+        &self,
+        pages: &[PageDescriptor],
+        first: usize,
+        start: &str,
+        limit: usize,
+    ) -> (Range<usize>, Range<usize>) {
         let initial = &pages[first];
         let cache = self.project.cache.lock().expect("project cache");
         let sequential = first.checked_sub(1).is_some_and(|previous| {
@@ -281,6 +286,38 @@ impl S3Index {
             end = next_end;
         }
         (first..required, first..planned)
+    }
+
+    fn scan_window(&self, start: &str, end: Option<&str>, limit: usize) -> io::Result<Tree> {
+        let pages = self.root.pages();
+        let pages = match end {
+            Some(end) => &pages[..pages.partition_point(|page| page.first() < end)],
+            None => pages,
+        };
+        let first = pages.partition_point(|page| page.last() < start);
+        let Some(descriptor) = pages.get(first).filter(|_| limit > 0) else {
+            return Ok(Tree::new());
+        };
+        let decoded = if let Some(cached) = self.cached_page(descriptor)? {
+            vec![cached]
+        } else {
+            let (required, planned) = self.scan_batch(pages, first, start, limit);
+            let added_read_ahead = planned.end > required.end;
+            match self.fetch_pages(&pages[planned]) {
+                Err(_) if added_read_ahead => self.fetch_pages(&pages[required])?,
+                result => result?,
+            }
+        };
+        Ok(decoded
+            .iter()
+            .flat_map(|page| {
+                let entries = page.entries();
+                let start = entries.partition_point(|(key, _)| key.as_str() < start);
+                &entries[start..]
+            })
+            .take(limit)
+            .cloned()
+            .collect())
     }
 }
 
@@ -353,31 +390,11 @@ impl ProjectIndex for S3Index {
     }
 
     fn scan(&self, start: &str, limit: usize) -> io::Result<Tree> {
-        let pages = self.root.pages();
-        let first = pages.partition_point(|page| page.last() < start);
-        let Some(descriptor) = pages.get(first).filter(|_| limit > 0) else {
-            return Ok(Tree::new());
-        };
-        let decoded = if let Some(cached) = self.cached_page(descriptor)? {
-            vec![cached]
-        } else {
-            let (required, planned) = self.scan_batch(first, start, limit);
-            let added_read_ahead = planned.end > required.end;
-            match self.fetch_pages(&pages[planned]) {
-                Err(_) if added_read_ahead => self.fetch_pages(&pages[required])?,
-                result => result?,
-            }
-        };
-        Ok(decoded
-            .iter()
-            .flat_map(|page| {
-                let entries = page.entries();
-                let start = entries.partition_point(|(key, _)| key.as_str() < start);
-                &entries[start..]
-            })
-            .take(limit)
-            .cloned()
-            .collect())
+        self.scan_window(start, None, limit)
+    }
+
+    fn scan_before(&self, start: &str, end: &str, limit: usize) -> io::Result<Tree> {
+        self.scan_window(start, Some(end), limit)
     }
 
     fn publish(&self, base: &Tree, candidate: &Snapshot) -> io::Result<IndexPublish> {

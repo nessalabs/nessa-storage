@@ -14,5 +14,7 @@ mod locks;
 mod names;
 #[path = "coordinated/parallel.rs"]
 mod parallel;
+#[path = "coordinated/direct/put_tests.rs"]
+mod put_tests;
 #[path = "coordinated/writes.rs"]
 mod writes;

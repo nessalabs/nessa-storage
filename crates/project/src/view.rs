@@ -1,5 +1,5 @@
 use std::io;
-use std::ops::Bound::{Included, Unbounded};
+use std::ops::Bound::{Excluded, Included, Unbounded};
 use std::sync::{Arc, Weak};
 
 use crate::{Entry, MAX_ENTRIES, MAX_PAGED_ENTRIES, Snapshot, Tree, validate_path};
@@ -39,6 +39,12 @@ pub trait ProjectIndex: Send + Sync {
     /// Returns up to the requested limit from the inclusive key. An empty
     /// result means exhaustion. The start key may contain a NUL.
     fn scan(&self, start: &str, limit: usize) -> io::Result<Tree>;
+
+    /// Uses an exclusive upper bound to limit traversal when supported.
+    /// A returned window may include boundary entries at or beyond the end.
+    fn scan_before(&self, start: &str, _end: &str, limit: usize) -> io::Result<Tree> {
+        self.scan(start, limit)
+    }
 
     /// Publishes a projection relative to this pinned root.
     fn publish(&self, base: &Tree, candidate: &Snapshot) -> io::Result<IndexPublish>;
@@ -164,12 +170,20 @@ impl ProjectView {
     }
 
     pub fn scan(&self, start: &str, limit: usize) -> io::Result<Tree> {
+        self.scan_entries(start, None, limit)
+    }
+
+    pub(crate) fn scan_prefix(&self, start: &str, prefix: &str, limit: usize) -> io::Result<Tree> {
+        self.scan_entries(start, directory_end(prefix).as_deref(), limit)
+    }
+
+    fn scan_entries(&self, start: &str, end: Option<&str>, limit: usize) -> io::Result<Tree> {
         let mut entries = Tree::new();
         let mut start = start.to_owned();
         let mut previous_parent = String::new();
         let mut parent_visible = true;
         while entries.len() < limit {
-            let (window, next) = self.window(&start, limit - entries.len())?;
+            let (window, next) = self.window(&start, end, limit - entries.len())?;
             for (path, entry) in window {
                 let parent = path.rsplit_once('/').map_or("", |(parent, _)| parent);
                 if parent != previous_parent {
@@ -210,6 +224,7 @@ impl ProjectView {
         } else {
             format!("{dir}/")
         };
+        let end = directory_end(&prefix);
         let mut start = prefix.clone();
         if let Some(name) = after {
             start.push_str(name);
@@ -218,7 +233,7 @@ impl ProjectView {
 
         let mut entries = Vec::new();
         while entries.len() < limit {
-            let (window, next) = self.window(&start, limit - entries.len())?;
+            let (window, next) = self.window(&start, end.as_deref(), limit - entries.len())?;
             for (path, entry) in window {
                 if path < start {
                     continue;
@@ -249,10 +264,19 @@ impl ProjectView {
         }
     }
 
-    fn window(&self, start: &str, limit: usize) -> io::Result<(Tree, Option<String>)> {
-        let mut entries = match &self.index {
-            Some(index) => index.scan(start, limit)?,
-            None => Tree::new(),
+    fn window(
+        &self,
+        start: &str,
+        end: Option<&str>,
+        limit: usize,
+    ) -> io::Result<(Tree, Option<String>)> {
+        if end.is_some_and(|end| start >= end) {
+            return Ok((Tree::new(), None));
+        }
+        let mut entries = match (&self.index, end) {
+            (Some(index), Some(end)) => index.scan_before(start, end, limit)?,
+            (Some(index), None) => index.scan(start, limit)?,
+            (None, _) => Tree::new(),
         };
         let remote_last = entries.last_key_value().map(|(last, _)| last.clone());
         if entries.len() > limit
@@ -266,8 +290,16 @@ impl ProjectView {
             ));
         }
 
-        entries.retain(|path, _| !self.base.contains_key(path));
-        let local_end = remote_last.as_deref().map_or(Unbounded, Included);
+        entries.retain(|path, _| {
+            end.is_none_or(|end| path.as_str() < end) && !self.base.contains_key(path)
+        });
+        let end_reached = end
+            .zip(remote_last.as_deref())
+            .is_some_and(|(end, last)| last >= end);
+        let local_end = match remote_last.as_deref() {
+            Some(last) if !end_reached => Included(last),
+            _ => end.map_or(Unbounded, Excluded),
+        };
         let local = self.local.range::<str, _>((Included(start), local_end));
         entries.extend(
             local
@@ -281,7 +313,7 @@ impl ProjectView {
         let next = if entries.len() == limit {
             entries.last_key_value().map(|(last, _)| last.clone())
         } else {
-            remote_last
+            remote_last.filter(|_| !end_reached)
         };
         Ok((entries, next.map(exclusive_start)))
     }
@@ -295,7 +327,14 @@ pub(crate) fn effective_len(
     index.map_or(0, |index| index.len().saturating_sub(base_len)) + local_len
 }
 
-fn exclusive_start(mut path: String) -> String {
+fn directory_end(prefix: &str) -> Option<String> {
+    let past_separator = char::from(b'/' + 1);
+    prefix
+        .strip_suffix('/')
+        .map(|dir| format!("{dir}{past_separator}"))
+}
+
+pub(crate) fn exclusive_start(mut path: String) -> String {
     path.push('\0');
     path
 }
@@ -332,6 +371,7 @@ mod tests {
         scans: Mutex<Vec<String>>,
         pins: Mutex<Vec<String>>,
         fail_at: Option<String>,
+        fail_get: Option<String>,
     }
 
     impl Pages {
@@ -342,6 +382,7 @@ mod tests {
                 scans: Mutex::default(),
                 pins: Mutex::default(),
                 fail_at: None,
+                fail_get: None,
             }
         }
     }
@@ -364,6 +405,9 @@ mod tests {
         }
 
         fn get(&self, path: &str) -> io::Result<Option<Entry>> {
+            if self.fail_get.as_deref() == Some(path) {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
             Ok(self.entries.get(path).cloned())
         }
 
@@ -491,6 +535,29 @@ mod tests {
                 ("e".into(), Entry::Directory),
                 ("z".into(), Entry::Directory)
             ]
+        );
+    }
+
+    #[test]
+    fn scoped_scan_stops_at_first_outside_entry() {
+        let mut index = Pages::new(directories(&["d", "d/file", "z/first", "z/later"]));
+        index.window = 2;
+        index.fail_at = Some("z/first\0".into());
+        index.fail_get = Some("z".into());
+        let index = Arc::new(index);
+        let view = ProjectView::new(
+            Some(index.clone()),
+            Arc::new(directories(&["z/first"])),
+            Arc::new(directories(&["d/pending"])),
+        );
+        assert_eq!(
+            view.scan_prefix("d/", "d/", 16).unwrap(),
+            directories(&["d/file", "d/pending"]),
+        );
+        assert_eq!(*index.scans.lock().unwrap(), ["d/"]);
+        assert_eq!(
+            view.scan("d/", 16).unwrap_err().kind(),
+            io::ErrorKind::TimedOut
         );
     }
 

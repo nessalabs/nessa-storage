@@ -25,12 +25,16 @@ use crate::aws::{
 
 mod claim;
 mod fetch;
+mod fork;
 mod index;
 
 #[cfg(test)]
 mod tests;
 
 use claim::{CLAIM_BYTES, CLAIM_SUFFIX};
+use fork::ForkHistory;
+
+pub use fork::Fork;
 
 const REVISION_PREFIX: &str = "/.nessa/revisions/";
 const REVISION_KEY_DIGITS: usize = 20;
@@ -57,9 +61,14 @@ pub fn validate_project_location(location: &ObjectLocation) -> io::Result<()> {
             "invalid S3 project prefix",
         ));
     }
+    validate_revision_key(location)
+}
+
+fn validate_revision_key(location: &ObjectLocation) -> io::Result<()> {
     let uri = format!(
-        "s3://{}/{key}{REVISION_PREFIX}{:020}",
+        "s3://{}/{}{REVISION_PREFIX}{:020}",
         location.bucket(),
+        location.key(),
         u64::MAX
     );
     uri.parse::<ObjectLocation>()
@@ -71,6 +80,7 @@ pub struct S3Project {
     transport: AwsTransport,
     bucket: String,
     prefix: String,
+    history: Option<ForkHistory>,
     claim_key: String,
     admitted: OnceLock<[u8; CLAIM_BYTES]>,
     cache: Mutex<ProjectCache>,
@@ -91,6 +101,7 @@ impl S3Project {
             transport,
             bucket: location.bucket().to_owned(),
             prefix: format!("{}{REVISION_PREFIX}", location.key()),
+            history: None,
             claim_key: format!("{}{CLAIM_SUFFIX}", location.key()),
             admitted: OnceLock::new(),
             cache: Mutex::new(ProjectCache::new()),
@@ -99,7 +110,11 @@ impl S3Project {
     }
 
     fn key(&self, revision: u64) -> String {
-        format!("{}{:020}", self.prefix, u64::MAX - revision)
+        let prefix = match &self.history {
+            Some(history) if revision <= history.base.get() => &history.prefix,
+            _ => &self.prefix,
+        };
+        format!("{prefix}{:020}", u64::MAX - revision)
     }
 
     fn latest_revision(&self) -> io::Result<Option<u64>> {
@@ -111,6 +126,7 @@ impl S3Project {
             .prefix(&self.prefix)
             .max_keys(1);
         let prefix = self.prefix.clone();
+        let base = self.history.as_ref().map(|history| history.base.get());
 
         self.transport.runtime.run(async move {
             let response = request
@@ -118,7 +134,7 @@ impl S3Project {
                 .await
                 .map_err(|error| request_error("project LIST", error))?;
             match response.contents() {
-                [] if response.is_truncated() != Some(true) => Ok(None),
+                [] if response.is_truncated() != Some(true) => Ok(base),
                 [object] => {
                     let revision = object
                         .key()
@@ -129,7 +145,7 @@ impl S3Project {
                         })
                         .and_then(|suffix| suffix.parse::<u64>().ok())
                         .map(|reversed| u64::MAX - reversed)
-                        .filter(|revision| *revision != 0)
+                        .filter(|revision| *revision > base.unwrap_or(0))
                         .ok_or_else(|| {
                             invalid_data("S3 returned an invalid project revision key")
                         })?;
@@ -494,6 +510,16 @@ impl S3Project {
 
 impl S3Project {
     fn put_record(&self, revision: u64, bytes: Vec<u8>) -> io::Result<Option<String>> {
+        if self
+            .history
+            .as_ref()
+            .is_some_and(|history| revision <= history.base.get())
+        {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "fork revision must be newer than its base",
+            ));
+        }
         if self.admitted.get().is_none() {
             return Err(io::Error::new(
                 ErrorKind::PermissionDenied,

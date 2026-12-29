@@ -169,6 +169,8 @@ start_mount() {
     local flags=()
     if [[ $name = alice ]]; then
         flags+=(--read-delegations)
+    elif [[ $mode = test ]]; then
+        flags+=(--cache-mib 2)
     fi
     (
         local variable
@@ -250,6 +252,9 @@ start_coordinator
 start_mount alice
 start_mount bob
 workload exercise "$NESSA_BIN" "$uri" "$mode" "$work/first-revision"
+if [[ $mode = test ]]; then
+    workload direct "$NESSA_BIN" "$uri" "$socket"
+fi
 reject competing serve "$uri" "$work/competing.sock" --agent coordinator --journal "$work/competing.pending"
 [[ ! -e $work/competing.sock ]] || fail 'A competing coordinator left a socket.'
 reject ordinary mount "$uri" "$work/ordinary" --agent ordinary --journal "$work/ordinary.pending"
@@ -268,6 +273,9 @@ workload checkpoint "$coordinator" "$work"
 wait_for_crash
 stop_publication_relay
 workload published "$NESSA_BIN" "$uri"
+if [[ $mode = test ]]; then
+    workload direct-unavailable "$NESSA_BIN" "$socket"
+fi
 workload fenced
 stop_mount alice 1
 stop_mount bob 1

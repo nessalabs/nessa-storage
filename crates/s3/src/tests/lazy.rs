@@ -9,11 +9,13 @@ use nessa_storage_records::{PageDescriptor, RevisionIndex, decode_revision};
 
 use super::{
     Entry, ErrorKind, HttpConnector, HttpConnectorFuture, HttpRequest, PageRoot, S3Project,
-    SdkBody, SharedHttpConnector, Snapshot, Store, TEST_TIMEOUT, Tree, assert_project_revision_key,
-    edit_paged_revision, encode_revision, index_size, local_file, paged_candidate, paged_get,
-    paged_path, paged_revision, project_range, project_requests, read_range, record_get, response,
-    stored_span, suffix_get, support::EncodedJournal, transport,
+    SdkBody, SharedHttpConnector, Snapshot, Store, TEST_TIMEOUT, Tree, edit_paged_revision,
+    encode_revision, index_size, local_file, paged_candidate, paged_get, paged_path,
+    paged_revision, project_range, project_requests, read_range, record_get, response, stored_span,
+    suffix_get, support::EncodedJournal, transport,
 };
+
+mod fork;
 
 const SUFFIX: usize = 65_536;
 
@@ -150,18 +152,46 @@ struct Storage {
 }
 
 #[derive(Debug, Clone)]
-struct StoredConnector(Arc<Mutex<Storage>>);
+struct StoredConnector {
+    project_key: String,
+    storage: Arc<Mutex<Storage>>,
+}
 
 impl StoredConnector {
     fn new(first: Vec<u8>) -> Self {
-        Self(Arc::new(Mutex::new(Storage {
-            records: BTreeMap::from([(1, first)]),
-            requests: Vec::new(),
-        })))
+        Self::at("test-key", BTreeMap::from([(1, first)]))
+    }
+
+    fn at(project_key: &str, records: BTreeMap<u64, Vec<u8>>) -> Self {
+        Self {
+            project_key: project_key.to_owned(),
+            storage: Arc::new(Mutex::new(Storage {
+                records,
+                requests: Vec::new(),
+            })),
+        }
+    }
+
+    fn accepts(&self, uri: &str) -> bool {
+        let (path, query) = uri.split_once('?').unwrap_or((uri, ""));
+        if query.split('&').any(|part| part == "list-type=2") {
+            let prefix = format!(
+                "prefix={}%2F.nessa%2Frevisions%2F",
+                self.project_key.replace('/', "%2F")
+            );
+            query.split('&').any(|part| part == prefix)
+        } else {
+            let (_, path) = path.split_once("://").expect("absolute S3 request URI");
+            let (_, key) = path.split_once('/').expect("S3 request object key");
+            key.rsplit_once("/.nessa/")
+                .is_some_and(|(project, _)| project == self.project_key)
+        }
     }
 
     fn project(&self) -> Arc<S3Project> {
-        let location = "s3://test-bucket/test-key".parse().unwrap();
+        let location = format!("s3://test-bucket/{}", self.project_key)
+            .parse()
+            .unwrap();
         Arc::new(S3Project::with_transport(
             &location,
             transport(SharedHttpConnector::new(self.clone()), TEST_TIMEOUT),
@@ -171,12 +201,12 @@ impl StoredConnector {
 
 impl HttpConnector for StoredConnector {
     fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
-        let mut storage = self.0.lock().unwrap();
+        let mut storage = self.storage.lock().unwrap();
         let uri = request.uri();
+        assert!(self.accepts(uri), "unexpected project namespace at {uri}");
         if uri.contains("list-type=2") {
             assert_eq!(request.method(), "GET");
             assert!(uri.contains("max-keys=1"));
-            assert!(uri.contains("prefix=test-key%2F.nessa%2Frevisions%2F"));
             storage.requests.push(Request::List);
             let contents =
                 storage
@@ -184,7 +214,8 @@ impl HttpConnector for StoredConnector {
                     .last_key_value()
                     .map_or(String::new(), |(revision, _)| {
                         format!(
-                            "<Contents><Key>test-key/.nessa/revisions/{:020}</Key></Contents>",
+                            "<Contents><Key>{}/.nessa/revisions/{:020}</Key></Contents>",
+                            self.project_key,
                             u64::MAX - revision
                         )
                     });
@@ -198,7 +229,7 @@ impl HttpConnector for StoredConnector {
         }
         let key = uri.split('?').next().unwrap().rsplit('/').next().unwrap();
         if key == "write-claim" {
-            assert!(uri.contains("/test-key/.nessa/write-claim"));
+            assert!(uri.contains(&format!("/{}/.nessa/write-claim", self.project_key)));
             assert_eq!(request.method(), "PUT");
             assert_eq!(request.headers().get("if-none-match"), Some("*"));
             assert_eq!(request.body().bytes(), Some([0; 33].as_slice()));
@@ -216,10 +247,15 @@ impl HttpConnector for StoredConnector {
             )));
         }
         let revision = u64::MAX - key.parse::<u64>().unwrap();
-        assert_project_revision_key(&request, revision);
+        assert!(uri.contains(&format!(
+            "/{}/.nessa/revisions/{:020}",
+            self.project_key,
+            u64::MAX - revision
+        )));
         let reply = match request.method() {
             "GET" => {
                 let Some(bytes) = storage.records.get(&revision) else {
+                    storage.requests.push(Request::Suffix(revision));
                     return HttpConnectorFuture::ready(Ok(response(
                         404,
                         [],
@@ -311,7 +347,7 @@ fn spec_lazy_002_reuse() {
     };
     assert_eq!(changed.len(), base.tree.len());
     {
-        let storage = fixture.0.lock().unwrap();
+        let storage = fixture.storage.lock().unwrap();
         match storage.requests.as_slice() {
             [Request::Claim, Request::Suffix(1), Request::Put(2)] => {}
             [
@@ -364,7 +400,7 @@ fn project_refuses_sparse_publication_without_a_claim() {
         panic!("unclaimed project published a sparse revision");
     };
     assert_eq!(error.kind(), ErrorKind::PermissionDenied);
-    let storage = fixture.0.lock().unwrap();
+    let storage = fixture.storage.lock().unwrap();
     assert_eq!(storage.records.len(), 1);
     assert!(
         !storage
@@ -387,7 +423,12 @@ fn spec_lazy_002_occupied() {
         .insert(paged_path(0), local_file(b"peer".to_vec()));
     let (record2, _, _) = encode_revision(&occupied, Some(&first_root)).unwrap();
     let fixture = StoredConnector::new(record);
-    fixture.0.lock().unwrap().records.insert(2, record2.clone());
+    fixture
+        .storage
+        .lock()
+        .unwrap()
+        .records
+        .insert(2, record2.clone());
 
     let project = fixture.project();
     project.claim(None).unwrap();
@@ -397,7 +438,7 @@ fn spec_lazy_002_occupied() {
         IndexPublish::Occupied
     ));
     {
-        let storage = fixture.0.lock().unwrap();
+        let storage = fixture.storage.lock().unwrap();
         assert_eq!(&storage.records[&2], &record2);
         assert!(matches!(storage.requests.last(), Some(Request::Put(2))));
     }
@@ -424,7 +465,7 @@ fn spec_lazy_008_recovery() {
     let journal = Arc::new(EncodedJournal::default());
     let workspace = Workspace::open(fixture.project(), journal.clone(), "bob".into()).unwrap();
     assert!(matches!(
-        fixture.0.lock().unwrap().requests.as_slice(),
+        fixture.storage.lock().unwrap().requests.as_slice(),
         [Request::List, Request::Suffix(1)]
     ));
     let path = paged_path(599);
@@ -435,7 +476,7 @@ fn spec_lazy_008_recovery() {
     assert_eq!(saved.local, edit.tree);
     assert!(saved.sparse_base.is_some());
     assert!(saved.attempt.is_none());
-    assert_eq!(fixture.0.lock().unwrap().records.len(), 1);
+    assert_eq!(fixture.storage.lock().unwrap().records.len(), 1);
     drop(workspace);
 
     let reopened = Arc::new(journal.reopen());
@@ -452,7 +493,7 @@ fn spec_lazy_008_recovery() {
     drop(workspace);
 
     {
-        let storage = fixture.0.lock().unwrap();
+        let storage = fixture.storage.lock().unwrap();
         assert!(
             storage
                 .requests

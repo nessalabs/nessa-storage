@@ -10,6 +10,8 @@ use serde_json::json;
 use super::*;
 use crate::{Cli, Command, Parser};
 
+mod forks;
+
 const URI: &str = "s3://bucket/my-project";
 const PATH: &str = "src/data.bin";
 const DATA: [u8; 4] = [0, 255, b'\n', 0];
@@ -43,9 +45,10 @@ enum Request {
     Bind(PathBuf),
     DropListener(PathBuf),
     OpenCoordinatorJournal(ObjectLocation, PathBuf, PathBuf),
+    OpenFork(Fork),
     Claim(Option<[u8; 32]>),
     Serve(PathBuf),
-    Attach(PathBuf, PathBuf, bool),
+    Attach(PathBuf, PathBuf, bool, u32),
     MountSnapshot(PathBuf, u64),
     Wait(Duration),
     Latest,
@@ -262,6 +265,7 @@ struct Fixture {
     mount_attempts: RefCell<Vec<(PathBuf, Duration, u64)>>,
     refuse_journal: bool,
     refuse_recovery: bool,
+    missing_fork_base: bool,
     refuse_bind: bool,
     refuse_snapshot: bool,
     refuse_wait: bool,
@@ -269,8 +273,22 @@ struct Fixture {
 }
 
 impl Effects for Fixture {
-    fn open_store(&self, location: &ObjectLocation) -> io::Result<Arc<dyn Store>> {
-        self.store_locations.borrow_mut().push(location.clone());
+    fn open_store(&self, location: &ProjectLocation) -> io::Result<Arc<dyn Store>> {
+        match location {
+            ProjectLocation::Main(location) => {
+                self.store_locations.borrow_mut().push(location.clone());
+            }
+            ProjectLocation::Fork(fork) => {
+                self.store
+                    .requests
+                    .lock()
+                    .unwrap()
+                    .push(Request::OpenFork(fork.clone()));
+                if self.missing_fork_base {
+                    return Err(ErrorKind::NotFound.into());
+                }
+            }
+        }
         if self.paged {
             Ok(Arc::new(PagedStore(self.store.clone())))
         } else {
@@ -391,11 +409,13 @@ impl Effects for Fixture {
         socket: &Path,
         mountpoint: &Path,
         clock: Option<Arc<dyn LeaseClock>>,
+        cache_mib: u32,
     ) -> io::Result<()> {
         self.store.requests.lock().unwrap().push(Request::Attach(
             socket.into(),
             mountpoint.into(),
             clock.is_some(),
+            cache_mib,
         ));
         Ok(())
     }
@@ -1093,7 +1113,7 @@ fn project_attach_uses_only_socket_and_mountpoint() {
     assert!(stdout.is_empty());
     assert_eq!(
         *fixture.store.requests.lock().unwrap(),
-        [Request::Attach(SOCKET.into(), "/mount".into(), false)],
+        [Request::Attach(SOCKET.into(), "/mount".into(), false, 0)],
     );
     assert!(fixture.store_locations.borrow().is_empty());
     assert!(fixture.journal_attempts.borrow().is_empty());
@@ -1108,7 +1128,7 @@ fn project_attach_injects_the_client_clock_when_read_delegations_are_enabled() {
     assert!(stdout.is_empty());
     assert_eq!(
         *fixture.store.requests.lock().unwrap(),
-        [Request::Attach(SOCKET.into(), "/mount".into(), true)],
+        [Request::Attach(SOCKET.into(), "/mount".into(), true, 0)],
     );
 }
 
@@ -1116,4 +1136,42 @@ fn project_attach_injects_the_client_clock_when_read_delegations_are_enabled() {
 #[test]
 fn project_attach_rejects_read_delegations_on_other_platforms() {
     assert!(parse(&["attach", SOCKET, "/mount", "--read-delegations"]).is_err());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn project_attach_passes_the_cache_budget_independently_of_read_delegations() {
+    for (args, delegations, budget) in [
+        (vec!["--cache-mib", "0"], false, 0),
+        (vec!["--cache-mib", "1"], false, 1),
+        (
+            vec!["--cache-mib", "1024", "--read-delegations"],
+            true,
+            1024,
+        ),
+    ] {
+        let fixture = Fixture::default();
+        let (result, stdout) = fixture.run(&[&["attach", SOCKET, "/mount"][..], &args].concat());
+        result.unwrap();
+        assert!(stdout.is_empty());
+        assert_eq!(
+            *fixture.store.requests.lock().unwrap(),
+            [Request::Attach(
+                SOCKET.into(),
+                "/mount".into(),
+                delegations,
+                budget
+            )],
+        );
+    }
+
+    for budget in ["-1", "1025", "many"] {
+        assert!(parse(&["attach", SOCKET, "/mount", "--cache-mib", budget]).is_err());
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn project_attach_rejects_the_cache_budget_on_other_platforms() {
+    assert!(parse(&["attach", SOCKET, "/mount", "--cache-mib", "1"]).is_err());
 }

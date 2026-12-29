@@ -1,19 +1,20 @@
 use std::{
     env,
     ffi::OsString,
-    io,
+    io::{self, Write},
     path::{Path, PathBuf},
     process::ExitCode,
     sync::Arc,
     time::{Duration, Instant},
 };
 
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, error::ErrorKind};
 use nessa_storage_core::ObjectLocation;
 use nessa_storage_reader::Reader;
 use nessa_storage_s3::{S3Object, S3Settings};
 
 mod commands;
+mod direct;
 mod project;
 
 #[cfg(test)]
@@ -30,7 +31,15 @@ const MAX_PROBE_OFFSETS: usize = 256;
 const MAX_PROBE_BYTES: u64 = 256 * 1024 * 1024;
 
 #[derive(Parser)]
-#[command(version, about = "Read S3 objects and work with shared S3 projects")]
+#[command(
+    version,
+    about = "Read S3 objects and work with shared S3 projects",
+    after_help = r#"With a running coordinator
+  export NESSA_SOCKET="$HOME/.nessa-live/project.sock"
+  nessa-storage ls
+  nessa-storage search TODO README.md
+  nessa-storage cat README.md"#
+)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -40,6 +49,8 @@ struct Cli {
 enum Command {
     #[command(flatten)]
     Object(ObjectCommand),
+    #[command(flatten)]
+    Direct(direct::DirectCommand),
     /// Mount a shared S3 project or inspect its history.
     Project {
         #[command(subcommand)]
@@ -190,25 +201,62 @@ impl Clock for SystemClock {
     }
 }
 
+fn parse_command(
+    args: impl IntoIterator<Item = impl Into<OsString> + Clone>,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> Result<Command, ExitCode> {
+    match Cli::try_parse_from(args) {
+        Ok(cli) => Ok(cli.command),
+        Err(error)
+            if matches!(
+                error.kind(),
+                ErrorKind::DisplayHelp | ErrorKind::DisplayVersion
+            ) =>
+        {
+            match write!(stdout, "{error}").and_then(|()| stdout.flush()) {
+                Ok(()) => Err(ExitCode::SUCCESS),
+                Err(error) => {
+                    let _ = writeln!(stderr, "nessa-storage: writing stdout: {error}");
+                    Err(ExitCode::from(2))
+                }
+            }
+        }
+        Err(error) => {
+            let _ = write!(stderr, "{error}");
+            Err(ExitCode::from(2))
+        }
+    }
+}
+
 fn main() -> ExitCode {
-    let command = Cli::parse().command;
-    let opener = S3Opener(aws_settings(|name| env::var_os(name)));
+    let mut stdout = io::stdout();
+    let mut stderr = io::stderr();
+    let command = match parse_command(env::args_os(), &mut stdout, &mut stderr) {
+        Ok(command) => command,
+        Err(code) => return code,
+    };
+    let opener = || S3Opener(aws_settings(|name| env::var_os(name)));
     match command {
         Command::Object(command) => CommandRunner {
-            opener: &opener,
+            opener: &opener(),
             mount: &FuseMount,
             clock: &SystemClock(Instant::now()),
-            stdout: &mut io::stdout(),
-            stderr: &mut io::stderr(),
+            stdout: &mut stdout,
+            stderr: &mut stderr,
         }
         .run(command),
+        Command::Direct(command) => direct::run(
+            command,
+            &direct::SocketEffects,
+            &mut io::stdin().lock(),
+            &mut stdout,
+            &mut stderr,
+        ),
         Command::Project { command } => {
-            let result = project::execute(
-                command,
-                &project::native::Native(&opener),
-                &mut io::stdout(),
-            );
-            commands::exit(result, &mut io::stderr())
+            let result =
+                project::execute(command, &project::native::Native(&opener()), &mut stdout);
+            commands::exit(result, &mut stderr)
         }
     }
 }

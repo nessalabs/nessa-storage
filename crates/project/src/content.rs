@@ -91,7 +91,11 @@ pub fn read_range(
 }
 
 fn validate_read_layout(blob: &Blob) -> io::Result<()> {
-    validate_blob(blob).map_err(|error| io::Error::new(ErrorKind::InvalidData, error))
+    validate_blob(blob).map_err(|error| io::Error::new(ErrorKind::InvalidData, error))?;
+    if blob.size() == 0 {
+        verify_digest(blob.digest(), &[])?;
+    }
+    Ok(())
 }
 
 fn read_checked_range(

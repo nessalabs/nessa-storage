@@ -5,8 +5,9 @@ use std::time::Duration;
 
 use nessa_storage_core::identity::{IdentityError, Registry};
 
-use crate::{Entry, Workspace};
+use crate::{Entry, Workspace, local_blob};
 
+use super::direct::{DirectRequest, Output, SearchCache, run_scan};
 use super::directory::Directory;
 use super::files::{Detached, SelectedRead};
 use super::metadata::Metadata;
@@ -15,6 +16,7 @@ use super::{Access, Attr, Client, Fault, Kind, LeaseClock, Request, Response, SE
 pub struct Coordinator {
     workspace: Workspace,
     publisher: Mutex<()>,
+    search_cache: SearchCache,
     state: Mutex<State>,
 }
 
@@ -26,6 +28,11 @@ pub struct Session {
 #[derive(Default)]
 struct Draining<'a> {
     coordinator: Option<&'a Coordinator>,
+}
+
+struct Barrier {
+    delay: Duration,
+    recallable: bool,
 }
 
 struct FenceOnPanic<'a>(&'a Coordinator);
@@ -78,6 +85,7 @@ impl Coordinator {
         Ok(Self {
             workspace,
             publisher: Mutex::new(()),
+            search_cache: SearchCache::default(),
             state: Mutex::new(State {
                 registry: Registry::new(),
                 metadata: Metadata::default(),
@@ -158,36 +166,34 @@ impl Coordinator {
     }
 }
 
-impl Client for Session {
-    fn call(&self, request: &Request) -> Result<Response, Fault> {
-        let mut draining = Draining::default();
-        let mut state = self.coordinator.state();
-        let workspace = &self.coordinator.workspace;
-        state.ready(workspace)?;
+impl Session {
+    fn ready_state(&self) -> Result<MutexGuard<'_, State>, Fault> {
+        let state = self.coordinator.state();
+        state.ready(&self.coordinator.workspace)?;
         state.registry.check_session(self.id)?;
+        Ok(state)
+    }
+
+    fn start_request(&self) -> Result<MutexGuard<'_, State>, Fault> {
+        let mut state = self.ready_state()?;
         state.leases.active.remove(&self.id);
-        let synchronous_write =
-            matches!(request, Request::Write { sync: true, data, .. } if !data.is_empty());
-        let ticket = if matches!(
-            request,
-            Request::Sync { .. } | Request::Write { sync: true, .. }
-        ) {
-            drop(state);
-            let ticket = self.coordinator.publication_ticket()?;
-            state = self.coordinator.state();
-            state.ready(workspace)?;
-            state.registry.check_session(self.id)?;
-            if synchronous_write && workspace.has_pending_attempt() {
-                self.coordinator.publish_admitted(state, false)?;
-                state = self.coordinator.state();
-                state.ready(workspace)?;
-                state.registry.check_session(self.id)?;
-            }
-            Some(ticket)
-        } else {
-            None
-        };
-        while let Some((delay, recallable)) = state.request_barrier(workspace, request)? {
+        Ok(state)
+    }
+
+    fn wait_for_barrier<'a, T>(
+        &'a self,
+        initial: MutexGuard<'a, State>,
+        mut select: impl FnMut(&mut State) -> Result<(T, Option<Barrier>), Fault>,
+        mut check: impl FnMut() -> Result<(), Fault>,
+    ) -> Result<(MutexGuard<'a, State>, T), Fault> {
+        let mut draining = Draining::default();
+        let mut state = initial;
+        loop {
+            let (target, barrier) = select(&mut state)?;
+            let Some(Barrier { delay, recallable }) = barrier else {
+                draining.leave(&mut state);
+                return Ok((state, target));
+            };
             draining.enter(&self.coordinator, &mut state)?;
             let before_wait = state.leases.observed;
             let clock = Arc::clone(&state.leases.clock);
@@ -197,14 +203,81 @@ impl Client for Session {
             } else {
                 clock.wait(delay)?;
             }
-            state = self.coordinator.state();
-            state.ready(workspace)?;
-            state.registry.check_session(self.id)?;
+            check()?;
+            state = self.ready_state()?;
             if state.leases.now()? <= before_wait {
                 return Err(Fault::Io);
             }
         }
-        draining.leave(&mut state);
+    }
+
+    fn direct_put(
+        &self,
+        path: &str,
+        data: &[u8],
+        create_only: bool,
+        output: &mut dyn Output,
+    ) -> Result<(), Fault> {
+        let coordinator = &self.coordinator;
+        let workspace = &coordinator.workspace;
+        drop(self.start_request()?);
+        let blob = workspace.write_range(&local_blob(Vec::new()), 0, data)?;
+        let _ticket = coordinator.publication_ticket()?;
+        output.check()?;
+        let mut state = self.ready_state()?;
+        if workspace.has_pending_attempt() {
+            coordinator.publish_admitted(state, false)?;
+            output.check()?;
+            state = self.ready_state()?;
+        }
+        let (mut state, target) = self.wait_for_barrier(
+            state,
+            |state| {
+                let target = state.put_target(workspace, path, create_only)?;
+                let barrier = state.mutation_barrier(true, target.ino)?;
+                Ok((target, barrier))
+            },
+            || output.check(),
+        )?;
+        let edited = state.put(workspace, path, blob, target);
+        state.ready(workspace)?;
+        edited?;
+        if coordinator.publish_admitted(state, true).is_err() {
+            coordinator.state().disconnect(self.id);
+            return Err(Fault::Disconnected);
+        }
+        output.check()?;
+        drop(self.ready_state()?);
+        Ok(())
+    }
+}
+
+impl Client for Session {
+    fn call(&self, request: &Request) -> Result<Response, Fault> {
+        let workspace = &self.coordinator.workspace;
+        let mut state = self.start_request()?;
+        let synchronous_write =
+            matches!(request, Request::Write { sync: true, data, .. } if !data.is_empty());
+        let ticket = if matches!(
+            request,
+            Request::Sync { .. } | Request::Write { sync: true, .. }
+        ) {
+            drop(state);
+            let ticket = self.coordinator.publication_ticket()?;
+            state = self.ready_state()?;
+            if synchronous_write && workspace.has_pending_attempt() {
+                self.coordinator.publish_admitted(state, false)?;
+                state = self.ready_state()?;
+            }
+            Some(ticket)
+        } else {
+            None
+        };
+        let (mut state, ()) = self.wait_for_barrier(
+            state,
+            |state| Ok(((), state.request_barrier(workspace, request)?)),
+            || Ok(()),
+        )?;
         let (operation, browse) = match request {
             Request::Browse(inner) if inner.browsable() => (inner.as_ref(), true),
             Request::Browse(_) => return Err(Fault::Invalid),
@@ -245,6 +318,33 @@ impl Client for Session {
                 result?.finish(&mut state)
             }
         }
+    }
+
+    fn direct(&self, request: &DirectRequest, output: &mut dyn Output) -> Result<(), Fault> {
+        request.validate()?;
+        output.check()?;
+        if let DirectRequest::Put {
+            path,
+            data,
+            create_only,
+        } = request
+        {
+            return self.direct_put(path, data, *create_only, output);
+        }
+        let workspace = &self.coordinator.workspace;
+        let state = self.start_request()?;
+        let view = workspace.view();
+        drop(state);
+        run_scan(
+            &view,
+            workspace,
+            &self.coordinator.search_cache,
+            request,
+            output,
+        )?;
+        output.check()?;
+        drop(self.ready_state()?);
+        Ok(())
     }
 
     fn recall_pending(&self) -> bool {
@@ -386,7 +486,7 @@ impl State {
         &mut self,
         workspace: &Workspace,
         request: &Request,
-    ) -> Result<Option<(Duration, bool)>, Fault> {
+    ) -> Result<Option<Barrier>, Fault> {
         if self.leases.active.is_empty()
             && self.leases.orphaned_file_until.is_none()
             && self.leases.orphaned_directory_until.is_none()
@@ -399,7 +499,10 @@ impl State {
                 _ => request,
             };
             if matches!(operation, Request::Lookup { .. } | Request::OpenDir { .. }) {
-                return Ok(self.leases.delay(until)?.map(|delay| (delay, false)));
+                return Ok(self.leases.delay(until)?.map(|delay| Barrier {
+                    delay,
+                    recallable: false,
+                }));
             }
         }
         let (content, ino) = match request {
@@ -442,6 +545,14 @@ impl State {
             | Request::YieldRead
             | Request::Stat => return Ok(None),
         };
+        self.mutation_barrier(content, ino)
+    }
+
+    fn mutation_barrier(
+        &mut self,
+        content: bool,
+        ino: Option<u64>,
+    ) -> Result<Option<Barrier>, Fault> {
         let conflicts = |grant: &Grant| match grant.scope {
             GrantScope::File(target) => Some(target) == ino,
             GrantScope::Directory => true,
@@ -471,7 +582,7 @@ impl State {
             grant.recall = true;
             recallable = true;
         }
-        Ok(Some((delay, recallable)))
+        Ok(Some(Barrier { delay, recallable }))
     }
 
     fn ready(&self, workspace: &Workspace) -> Result<(), Fault> {

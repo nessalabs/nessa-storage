@@ -23,8 +23,8 @@ pub(super) struct Metadata {
 #[derive(Clone, Copy)]
 pub(super) struct Facts {
     pub(super) kind: Kind,
-    size: u64,
-    executable: bool,
+    pub(super) size: u64,
+    pub(super) executable: bool,
 }
 
 impl From<&Entry> for Facts {

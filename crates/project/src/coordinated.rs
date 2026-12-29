@@ -1,4 +1,5 @@
 pub mod cache;
+pub mod direct;
 mod directory;
 mod engine;
 mod files;
@@ -10,6 +11,8 @@ use std::time::Duration;
 use nessa_storage_core::identity::INODE_HINT_BIT;
 use nessa_storage_core::project::MAX_FILE_BYTES;
 use nessa_storage_core::validate_filename;
+
+use direct::{DirectRequest, Output};
 
 pub use nessa_storage_core::identity::{Lock, ROOT};
 
@@ -32,6 +35,10 @@ pub trait LeaseClock: Send + Sync {
 pub trait Client: Send + Sync {
     fn call(&self, request: &Request) -> Result<Response, Fault>;
 
+    fn direct(&self, _request: &DirectRequest, _output: &mut dyn Output) -> Result<(), Fault> {
+        Err(Fault::Unsupported)
+    }
+
     fn recall_pending(&self) -> bool {
         false
     }
@@ -41,6 +48,15 @@ pub trait Client: Send + Sync {
 pub enum Kind {
     File,
     Directory,
+}
+
+impl Kind {
+    pub fn valid_metadata(self, size: u64, executable: bool) -> bool {
+        match self {
+            Self::File => size <= MAX_FILE_BYTES as u64,
+            Self::Directory => size == 0 && executable,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -369,10 +385,7 @@ fn real_ino(ino: u64) -> bool {
 fn valid_attr(attr: &Attr) -> bool {
     real_ino(attr.ino)
         && (attr.ino != ROOT || (attr.linked && attr.kind == Kind::Directory))
-        && match attr.kind {
-            Kind::File => attr.size <= MAX_FILE_BYTES as u64,
-            Kind::Directory => attr.size == 0 && attr.executable,
-        }
+        && attr.kind.valid_metadata(attr.size, attr.executable)
 }
 
 fn valid_rows(ino: u64, offset: u64, rows: &[Row]) -> bool {

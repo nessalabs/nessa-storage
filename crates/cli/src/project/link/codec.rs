@@ -537,7 +537,7 @@ fn invalid_message() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, "invalid coordination message")
 }
 
-fn invalid_frame() -> io::Error {
+pub(super) fn invalid_frame() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "invalid coordination frame")
 }
 
@@ -550,7 +550,7 @@ fn encode_length(length: usize, limit: usize) -> io::Result<[u8; LENGTH_BYTES]> 
         .to_be_bytes())
 }
 
-struct Writer(Vec<u8>);
+pub(super) struct Writer(pub(super) Vec<u8>);
 
 impl Writer {
     fn new(sequence: u64) -> io::Result<Self> {
@@ -559,11 +559,11 @@ impl Writer {
         Ok(writer)
     }
 
-    fn byte(&mut self, value: u8) {
+    pub(super) fn byte(&mut self, value: u8) {
         self.0.push(value);
     }
 
-    fn u64(&mut self, value: u64) {
+    pub(super) fn u64(&mut self, value: u64) {
         self.0.extend_from_slice(&value.to_be_bytes());
     }
 
@@ -575,7 +575,7 @@ impl Writer {
         Ok(())
     }
 
-    fn length(&mut self, length: usize, limit: usize) -> io::Result<()> {
+    pub(super) fn length(&mut self, length: usize, limit: usize) -> io::Result<()> {
         self.0.extend_from_slice(&encode_length(length, limit)?);
         Ok(())
     }
@@ -594,7 +594,7 @@ impl Writer {
         Ok(())
     }
 
-    fn bytes(&mut self, bytes: &[u8], limit: usize) -> io::Result<()> {
+    pub(super) fn bytes(&mut self, bytes: &[u8], limit: usize) -> io::Result<()> {
         self.length(bytes.len(), limit)?;
         self.0.extend_from_slice(bytes);
         Ok(())
@@ -607,11 +607,11 @@ impl Writer {
         self.bytes(name.as_bytes(), MAX_FILENAME_BYTES)
     }
 
-    fn flag(&mut self, value: bool) {
+    pub(super) fn flag(&mut self, value: bool) {
         self.byte(u8::from(value));
     }
 
-    fn option<T>(
+    pub(super) fn option<T>(
         &mut self,
         value: Option<T>,
         encode: impl FnOnce(&mut Self, T) -> io::Result<()>,
@@ -629,7 +629,7 @@ impl Writer {
         );
     }
 
-    fn kind(&mut self, kind: Kind) {
+    pub(super) fn kind(&mut self, kind: Kind) {
         self.byte(match kind {
             Kind::File => 0,
             Kind::Directory => 1,
@@ -657,7 +657,7 @@ impl Writer {
     }
 }
 
-struct Reader<'a>(&'a [u8]);
+pub(super) struct Reader<'a>(pub(super) &'a [u8]);
 
 impl<'a> Reader<'a> {
     fn new(body: &'a [u8]) -> io::Result<(Self, u64, u8)> {
@@ -670,7 +670,7 @@ impl<'a> Reader<'a> {
         Ok((reader, sequence, tag))
     }
 
-    fn finish(self) -> io::Result<()> {
+    pub(super) fn finish(self) -> io::Result<()> {
         if !self.0.is_empty() {
             return Err(invalid_frame());
         }
@@ -683,11 +683,11 @@ impl<'a> Reader<'a> {
         Ok(*value)
     }
 
-    fn byte(&mut self) -> io::Result<u8> {
+    pub(super) fn byte(&mut self) -> io::Result<u8> {
         Ok(self.fixed::<1>()?[0])
     }
 
-    fn u64(&mut self) -> io::Result<u64> {
+    pub(super) fn u64(&mut self) -> io::Result<u64> {
         Ok(u64::from_be_bytes(self.fixed()?))
     }
 
@@ -699,7 +699,7 @@ impl<'a> Reader<'a> {
         Ok(value)
     }
 
-    fn length(&mut self, limit: usize) -> io::Result<usize> {
+    pub(super) fn length(&mut self, limit: usize) -> io::Result<usize> {
         let length = u32::from_be_bytes(self.fixed()?) as usize;
         if length > limit {
             return Err(invalid_frame());
@@ -707,14 +707,14 @@ impl<'a> Reader<'a> {
         Ok(length)
     }
 
-    fn bytes(&mut self, limit: usize) -> io::Result<&'a [u8]> {
+    pub(super) fn bytes(&mut self, limit: usize) -> io::Result<&'a [u8]> {
         let length = self.length(limit)?;
         let (value, rest) = self.0.split_at_checked(length).ok_or_else(invalid_frame)?;
         self.0 = rest;
         Ok(value)
     }
 
-    fn flag(&mut self) -> io::Result<bool> {
+    pub(super) fn flag(&mut self) -> io::Result<bool> {
         match self.byte()? {
             0 => Ok(false),
             1 => Ok(true),
@@ -722,7 +722,7 @@ impl<'a> Reader<'a> {
         }
     }
 
-    fn option<T>(
+    pub(super) fn option<T>(
         &mut self,
         decode: impl FnOnce(&mut Self) -> io::Result<T>,
     ) -> io::Result<Option<T>> {
@@ -749,7 +749,7 @@ impl<'a> Reader<'a> {
         })
     }
 
-    fn kind(&mut self) -> io::Result<Kind> {
+    pub(super) fn kind(&mut self) -> io::Result<Kind> {
         match self.byte()? {
             0 => Ok(Kind::File),
             1 => Ok(Kind::Directory),
@@ -785,7 +785,7 @@ impl<'a> Reader<'a> {
     }
 }
 
-fn fault_tag(fault: Fault) -> u8 {
+pub(super) fn fault_tag(fault: Fault) -> u8 {
     use Fault::*;
     match fault {
         Missing => 1,
@@ -806,7 +806,7 @@ fn fault_tag(fault: Fault) -> u8 {
     }
 }
 
-fn decode_fault(tag: u8) -> io::Result<Fault> {
+pub(super) fn decode_fault(tag: u8) -> io::Result<Fault> {
     use Fault::*;
     match tag {
         1 => Ok(Missing),

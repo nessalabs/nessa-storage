@@ -10,9 +10,24 @@ use std::{ops::Range, sync::Arc, time::Duration};
 use self::stream::{Stream, Window};
 use super::{CLIENT_WINDOW, Fault, LeaseClock, Request, Response};
 
+/// A verified byte window and the file state it was fetched from.
+pub struct Page {
+    pub generation: u64,
+    pub file_size: u64,
+    pub bytes: Vec<u8>,
+}
+
+/// Optional byte windows retained for one coordinator connection.
+pub trait PageCache: Send {
+    fn get(&mut self, ino: u64, offset: u64, size: u32) -> Option<Page>;
+    fn insert(&mut self, ino: u64, offset: u64, size: u32, page: &Page);
+    fn clear(&mut self);
+}
+
 /// The retained read and directory windows on a serialized coordinator connection.
 pub struct ReadCache {
     entry: Option<Entry>,
+    pages: Option<Box<dyn PageCache>>,
     browse: browse::Browse,
     listing: listing::Listing,
     stream: Stream,
@@ -25,6 +40,7 @@ impl ReadCache {
     pub fn new(clock: Option<Arc<dyn LeaseClock>>) -> Self {
         Self {
             entry: None,
+            pages: None,
             browse: browse::Browse::default(),
             listing: listing::Listing::default(),
             stream: Stream::default(),
@@ -34,8 +50,18 @@ impl ReadCache {
         }
     }
 
+    pub fn with_pages(clock: Option<Arc<dyn LeaseClock>>, pages: Box<dyn PageCache>) -> Self {
+        Self {
+            pages: Some(pages),
+            ..Self::new(clock)
+        }
+    }
+
     pub fn clear(&mut self) {
         self.clear_read();
+        if let Some(pages) = &mut self.pages {
+            pages.clear();
+        }
         self.browse.clear();
         self.listing.clear();
     }
@@ -48,6 +74,20 @@ impl ReadCache {
     /// Serve an unconditional caller request or send a wire request.
     /// The exchange validates replies against the wire request.
     pub fn call(
+        &mut self,
+        request: &Request,
+        exchange: impl FnOnce(&Request) -> Result<Response, Fault>,
+    ) -> Result<Response, Fault> {
+        let result = self.dispatch(request, exchange);
+        if result == Err(Fault::Disconnected) {
+            self.clear();
+        } else if result.is_err() && matches!(request, Request::Read { .. }) {
+            self.clear_read();
+        }
+        result
+    }
+
+    fn dispatch(
         &mut self,
         request: &Request,
         exchange: impl FnOnce(&Request) -> Result<Response, Fault>,
@@ -80,11 +120,7 @@ impl ReadCache {
                 delegate: false,
             });
         };
-        let result = self.read(demand, exchange);
-        if result.is_err() {
-            self.clear_read();
-        }
-        result
+        self.read(demand, exchange)
     }
 
     fn metadata(
@@ -173,14 +209,35 @@ impl ReadCache {
         }
 
         let until = now.and_then(|time| time.checked_add(CLIENT_WINDOW));
-        let known = cached.as_ref().map(|(entry, _)| entry.generation);
+        let secondary = if cached.is_none() {
+            self.pages
+                .as_mut()
+                .and_then(|pages| pages.get(demand.ino, demand.start, demand.len() as u32))
+                .filter(|page| {
+                    let expected =
+                        (demand.len() as u64).min(page.file_size.saturating_sub(demand.start));
+                    page.bytes.len() as u64 == expected
+                })
+                .map(|page| Entry {
+                    window: demand,
+                    page,
+                })
+        } else {
+            None
+        };
+        let cached = cached.or_else(|| {
+            secondary
+                .as_ref()
+                .map(|entry| (entry, 0..entry.page.bytes.len()))
+        });
+        let known = cached.as_ref().map(|(entry, _)| entry.page.generation);
         let mut fetch = demand;
         if adjacent
             && known.is_none()
             && let Some(entry) = &previous
             && entry.window.same_handle(demand)
         {
-            fetch = self.stream.expand(demand, entry.file_size);
+            fetch = self.stream.expand(demand, entry.page.file_size);
         }
         let response = exchange(&fetch.request(known, until.is_some()))?;
 
@@ -196,28 +253,31 @@ impl ReadCache {
         if let Some(mut bytes) = bytes {
             if let Some(entry) = previous
                 && entry.window.same_handle(demand)
-                && generation != entry.generation
+                && generation != entry.page.generation
             {
                 self.stream.reset_growth();
                 bytes.truncate(demand.len());
                 fetch = demand;
             }
-            let response = data(
-                generation,
-                file_size,
-                bytes[..bytes.len().min(demand.len())].to_vec(),
-            );
-            self.entry = Some(Entry {
-                window: fetch,
+            let page = Page {
                 generation,
                 file_size,
                 bytes,
-            });
+            };
+            let entry = Entry {
+                window: fetch,
+                page,
+            };
+            let response = entry.response(0..entry.page.bytes.len().min(demand.len()));
+            if let Some(pages) = &mut self.pages {
+                pages.insert(fetch.ino, fetch.start, fetch.len() as u32, &entry.page);
+            }
+            self.entry = Some(entry);
             return Ok(response);
         }
 
         let (entry, slice) = cached.ok_or(Fault::Disconnected)?;
-        if file_size != entry.file_size {
+        if generation != entry.page.generation || file_size != entry.page.file_size {
             return Err(Fault::Disconnected);
         }
         if delegated
@@ -227,7 +287,7 @@ impl ReadCache {
             self.grant = Some(Grant::File(end));
         }
         let response = entry.response(slice);
-        self.entry = previous;
+        self.entry = secondary.or(previous);
         Ok(response)
     }
 
@@ -260,9 +320,7 @@ enum Grant {
 
 struct Entry {
     window: Window,
-    generation: u64,
-    file_size: u64,
-    bytes: Vec<u8>,
+    page: Page,
 }
 
 impl Entry {
@@ -272,17 +330,21 @@ impl Entry {
             return None;
         }
         if requested.end > window.end
-            && (requested.start >= self.file_size || self.file_size > window.end)
+            && (requested.start >= self.page.file_size || self.page.file_size > window.end)
         {
             return None;
         }
         let start = (requested.start - window.start) as usize;
         let end = (requested.end - window.start) as usize;
-        Some(start.min(self.bytes.len())..end.min(self.bytes.len()))
+        Some(start.min(self.page.bytes.len())..end.min(self.page.bytes.len()))
     }
 
     fn response(&self, slice: Range<usize>) -> Response {
-        data(self.generation, self.file_size, self.bytes[slice].to_vec())
+        data(
+            self.page.generation,
+            self.page.file_size,
+            self.page.bytes[slice].to_vec(),
+        )
     }
 }
 

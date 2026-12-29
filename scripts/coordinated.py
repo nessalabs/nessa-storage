@@ -80,6 +80,83 @@ def cli(binary, uri, command, *args):
     ).stdout
 
 
+def direct(binary, socket, command, *args, data=None, status=0, explicit_socket=False):
+    invocation = [binary, command, *args]
+    if explicit_socket:
+        invocation.extend(("--socket", socket))
+    result = subprocess.run(
+        invocation, env={**os.environ, "NESSA_SOCKET": socket}, input=data,
+        capture_output=True, timeout=20,
+    )
+    assert result.returncode == status, (invocation, result.returncode, result.stderr)
+    if status:
+        assert result.stdout == b"", (invocation, result.stdout)
+        assert bool(result.stderr) == (status == 2), (invocation, result.stderr)
+    return result.stdout
+
+
+def direct_files(alice, bob, binary, uri, socket):
+    directory = alice / "direct-smoke"
+    directory.mkdir()
+    path = directory / "binary sample.bin"
+    relative = str(path.relative_to(alice))
+    peer = bob / relative
+    offset = 64 * 1024 - 2
+    seed = b"\x00\xff" + b"x" * (offset - 2) + b"needle\x80\x00"
+    updated = seed.replace(b"needle", b"Noodle")
+    path.write_bytes(seed)
+    path.chmod(0o700)
+
+    for _ in range(2):
+        assert peer.read_bytes() == seed
+    listing_data = direct(binary, socket, "ls", directory.name, "--json")
+    assert [json.loads(line) for line in listing_data.splitlines()] == [
+        {"path": relative, "kind": "file", "size": len(seed), "executable": True},
+    ]
+    assert direct(
+        binary, socket, "cat", relative, "--offset", str(offset - 1), "--length", "8",
+        explicit_socket=True,
+    ) == b"xneedle\x80"
+    matches = direct(binary, socket, "search", "needle", directory.name, relative, "--json")
+    assert [json.loads(line) for line in matches.splitlines()] == [{"path": relative}]
+    assert direct(binary, socket, "search", "needle", relative, "--null") == (
+        relative.encode() + b"\0"
+    )
+
+    assert direct(binary, socket, "put", relative, data=updated) == b""
+    assert cli(binary, uri, "cat", relative) == updated
+    assert peer.read_bytes() == updated
+    check_attributes(peer, len(updated), True)
+    direct(binary, socket, "search", "needle", directory.name, status=1)
+
+    with descriptor(peer, os.O_RDWR) as writer:
+        write_at(writer, b"needle", offset)
+        assert direct(binary, socket, "cat", relative) == seed
+        assert direct(binary, socket, "search", "needle", relative, "--null") == (
+            relative.encode() + b"\0"
+        )
+        os.fsync(writer)
+
+    created = directory / "created.bin"
+    created_relative = str(created.relative_to(alice))
+    payload = b"\x00direct-created\xff"
+    assert direct(binary, socket, "put", created_relative, "--create-only", data=payload) == b""
+    direct(binary, socket, "put", created_relative, "--create-only", data=b"refused", status=2)
+    assert created.read_bytes() == payload
+    assert cli(binary, uri, "cat", created_relative) == payload
+
+    missing = f"{directory.name}/missing"
+    direct(binary, socket, "cat", missing, status=2)
+    direct(binary, socket, "ls", missing, status=2)
+    direct(binary, socket, "search", "needle", missing, status=2)
+    direct(binary, socket, "put", f"{missing}/file", data=payload, status=2)
+
+    created.unlink()
+    path.unlink()
+    directory.rmdir()
+    print("Direct commands verified live edits, published writes, binary search and cache reopens.", flush=True)
+
+
 def offsets(alice, bob, project):
     paths = [root / "offsets.bin" for root in (alice, bob)]
     with descriptor(paths[0], os.O_CREAT | os.O_EXCL | os.O_RDWR) as first:
@@ -772,6 +849,12 @@ if __name__ == "__main__":
                 label = "Local coordinated FUSE" if mode == "bench" else None
                 revision = exercise(alice, bob, label, (binary, uri))
                 Path(checkpoint).write_text(str(revision), encoding="ascii")
+            case "direct":
+                direct_files(alice, bob, *args[2:])
+            case "direct-unavailable":
+                binary, socket = args[2:]
+                direct(binary, socket, "cat", "offsets.bin", status=2)
+                direct(binary, socket, "search", "journal", status=2)
             case "checkpoint":
                 restart_checkpoint(alice, bob, int(args[2]), Path(args[3]))
             case "published":

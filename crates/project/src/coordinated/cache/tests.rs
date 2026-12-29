@@ -1,3 +1,5 @@
+mod pages;
+
 use super::super::MAX_IO;
 use super::*;
 use crate::CHUNK_BYTES;

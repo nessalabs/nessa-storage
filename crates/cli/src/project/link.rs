@@ -13,13 +13,19 @@ use nessa_storage_project::coordinated::{
 };
 
 mod codec;
+mod direct;
 mod frame;
+mod pages;
 mod recall;
 mod server;
 mod socket;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use direct::run_direct;
+#[cfg(target_os = "linux")]
+pub(super) use pages::MAX_PAGE_CACHE_MIB;
+pub(crate) use pages::page_cache;
 pub(super) use server::serve;
 pub(super) use socket::BoundSocket;
 
@@ -37,13 +43,28 @@ pub(super) struct Remote {
 }
 
 impl Remote {
-    pub(super) fn connect(path: &Path, clock: Option<Arc<dyn LeaseClock>>) -> io::Result<Self> {
+    #[cfg(test)]
+    fn connect(path: &Path, clock: Option<Arc<dyn LeaseClock>>) -> io::Result<Self> {
+        Self::connect_cached(path, clock, 0)
+    }
+
+    pub(super) fn connect_cached(
+        path: &Path,
+        clock: Option<Arc<dyn LeaseClock>>,
+        mib: u32,
+    ) -> io::Result<Self> {
+        let cache = if mib == 0 {
+            ReadCache::new(clock)
+        } else {
+            ReadCache::with_pages(clock, page_cache(mib)?)
+        };
         let deadline = Instant::now() + FRAME_TIMEOUT;
         let stream = socket::connect(path, deadline)?;
         handshake(&stream, deadline)?;
-        Self::from_stream(stream, HEARTBEAT, FRAME_TIMEOUT, REQUEST_TIMEOUT, clock)
+        Self::from_stream_with_cache(stream, HEARTBEAT, FRAME_TIMEOUT, REQUEST_TIMEOUT, cache)
     }
 
+    #[cfg(test)]
     fn from_stream(
         stream: UnixStream,
         heartbeat_interval: Duration,
@@ -51,12 +72,28 @@ impl Remote {
         request_timeout: Duration,
         clock: Option<Arc<dyn LeaseClock>>,
     ) -> io::Result<Self> {
+        Self::from_stream_with_cache(
+            stream,
+            heartbeat_interval,
+            heartbeat_timeout,
+            request_timeout,
+            ReadCache::new(clock),
+        )
+    }
+
+    fn from_stream_with_cache(
+        stream: UnixStream,
+        heartbeat_interval: Duration,
+        heartbeat_timeout: Duration,
+        request_timeout: Duration,
+        cache: ReadCache,
+    ) -> io::Result<Self> {
         let control = Arc::new(stream.try_clone()?);
         let connection = Arc::new(Mutex::new(Connection {
             stream: Some(stream),
             sequence: 1,
             request_timeout,
-            cache: ReadCache::new(clock),
+            cache,
             watch_until: None,
         }));
         let peer = Arc::clone(&connection);

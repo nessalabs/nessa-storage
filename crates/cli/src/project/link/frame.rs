@@ -12,9 +12,17 @@ use nix::{
 use super::codec::MAX_FRAME;
 
 pub(super) fn read_frame(stream: &UnixStream, deadline: Instant) -> io::Result<Vec<u8>> {
+    read_frame_bounded(stream, deadline, MAX_FRAME)
+}
+
+pub(super) fn read_frame_bounded(
+    stream: &UnixStream,
+    deadline: Instant,
+    limit: usize,
+) -> io::Result<Vec<u8>> {
     let mut header = [0; 4];
     read_exact(stream, &mut header, deadline)?;
-    read_body(stream, header, deadline)
+    read_body(stream, header, deadline, limit)
 }
 
 pub(super) fn read_incoming(
@@ -22,16 +30,25 @@ pub(super) fn read_incoming(
     idle_deadline: Instant,
     frame_timeout: Duration,
 ) -> io::Result<Vec<u8>> {
+    read_incoming_bounded(stream, idle_deadline, frame_timeout, MAX_FRAME)
+}
+
+pub(super) fn read_incoming_bounded(
+    stream: &UnixStream,
+    idle_deadline: Instant,
+    frame_timeout: Duration,
+    limit: usize,
+) -> io::Result<Vec<u8>> {
     let mut header = [0; 4];
     read_exact(stream, &mut header[..1], idle_deadline)?;
     let deadline = Instant::now() + frame_timeout;
     read_exact(stream, &mut header[1..], deadline)?;
-    read_body(stream, header, deadline)
+    read_body(stream, header, deadline, limit)
 }
 
-pub(super) fn readable(stream: &UnixStream, timeout: Duration) -> io::Result<bool> {
+pub(super) fn readable(source: &impl AsFd, timeout: Duration) -> io::Result<bool> {
     let deadline = Instant::now() + timeout;
-    let mut descriptors = [PollFd::new(stream.as_fd(), PollFlags::POLLIN)];
+    let mut descriptors = [PollFd::new(source.as_fd(), PollFlags::POLLIN)];
     let mut delay = timeout;
     loop {
         let time = if delay.is_zero() {
@@ -53,9 +70,14 @@ pub(super) fn readable(stream: &UnixStream, timeout: Duration) -> io::Result<boo
     }
 }
 
-fn read_body(stream: &UnixStream, header: [u8; 4], deadline: Instant) -> io::Result<Vec<u8>> {
+fn read_body(
+    stream: &UnixStream,
+    header: [u8; 4],
+    deadline: Instant,
+    limit: usize,
+) -> io::Result<Vec<u8>> {
     let length = u32::from_be_bytes(header) as usize;
-    if length > MAX_FRAME {
+    if length > limit.min(MAX_FRAME) {
         return Err(io::Error::new(
             ErrorKind::InvalidData,
             "oversized coordinator frame",

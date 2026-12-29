@@ -17,6 +17,8 @@ SEED = b"original\x00\xff"
 ALICE_EDIT = b"alice!\x00\x01\x02\x03"
 BOB_EDIT = b"bob!!!\xff\xfe\xfd\xfc"
 REPLACEMENT = b"replacement\x00\xff\n"
+FORK_EDIT = b"fork build\x00\x80"
+PARENT_EDIT = b"new parent\x00\xff"
 
 
 def eventually(description, condition):
@@ -236,6 +238,34 @@ def exercise_snapshot(work, binary, uri):
         raise AssertionError(f"Snapshot allowed a writable open: {pinned}")
 
 
+def write_and_sync(path, data):
+    with path.open("wb", buffering=0) as writer:
+        assert writer.write(data) == len(data)
+        os.fsync(writer.fileno())
+
+
+def check_fork(work, binary, uri, *fork):
+    assert (work / "fork" / COVER).read_bytes() == FORK_EDIT
+    assert run_cli(binary, "cat", uri, COVER, *fork) == FORK_EDIT
+    assert run_cli(binary, "cat", uri, COVER, *fork, "--revision", fork[-1]) == ALICE_EDIT
+    assert run_cli(binary, "cat", uri, COVER) == PARENT_EDIT
+    for author in ("alice", "bob"):
+        expect_bytes(work / author, COVER, PARENT_EDIT)
+
+
+def exercise_fork(work, binary, uri, *fork):
+    writable = work / "fork" / COVER
+    assert writable.read_bytes() == ALICE_EDIT
+    assert run_cli(binary, "cat", uri, COVER, *fork) == ALICE_EDIT
+    assert run_cli(binary, "cat", uri, COVER) == REPLACEMENT
+
+    write_and_sync(writable, FORK_EDIT)
+    assert run_cli(binary, "cat", uri, COVER, *fork) == FORK_EDIT
+    assert run_cli(binary, "cat", uri, COVER) == REPLACEMENT
+    write_and_sync(work / "alice" / COVER, PARENT_EDIT)
+    check_fork(work, binary, uri, *fork)
+
+
 if __name__ == "__main__":
     phase, directory, *args = sys.argv[1:]
     work = Path(directory)
@@ -246,5 +276,10 @@ if __name__ == "__main__":
             check_final_tree(work / author)
     elif phase == "snapshot":
         exercise_snapshot(work, *args)
+    elif phase == "fork":
+        exercise_fork(work, *args)
+    elif phase == "fork-remount":
+        check_fork(work, *args)
+        print("The writable fork remounted with its own edits and retained its pinned base.", flush=True)
     else:
         raise ValueError(f"Unknown phase {phase!r}")
