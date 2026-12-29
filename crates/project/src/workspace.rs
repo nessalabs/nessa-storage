@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use crate::{
     Blob, Entry, IndexPublish, Journal, MAX_ENTRIES, Pending, ProjectError, ProjectIndex,
-    ProjectRoot, ProjectView, Snapshot, Span, Store, Tree, TreeUsage, local_blob, merge_file,
-    read_range, sparse_file_update, validate_author, validate_path, validate_tree,
+    ProjectRoot, ProjectView, SearchIndex, Snapshot, Span, Store, Tree, TreeUsage, local_blob,
+    merge_file, read_range, sparse_file_update, validate_author, validate_path, validate_tree,
 };
 use crate::{IndexPin, MAX_PAGED_ENTRIES, MergeError, merge_file_with_occupancy};
 
@@ -181,6 +181,10 @@ impl Workspace {
             syncing: Mutex::new(PollState::default()),
             pins: Pins::default(),
         })
+    }
+
+    pub(crate) fn search_index(&self) -> Option<&dyn SearchIndex> {
+        self.journal.search_index()
     }
 
     pub fn view(&self) -> ProjectView {

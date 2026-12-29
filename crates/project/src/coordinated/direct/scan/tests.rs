@@ -293,7 +293,7 @@ fn spec_direct_001_failure() {
             &view,
             &fixture.workspace,
             &fixture.cache,
-            &search(b"no", &[]),
+            &search(b"aaok", &[]),
             &mut Disconnected(3)
         ),
         Err(Fault::Disconnected)
@@ -355,7 +355,7 @@ fn spec_direct_001_mutation() {
 #[test]
 fn spec_direct_002_reuse() {
     let fixture = Fixture::new();
-    let blob = fixture.store.blob(1, b"hit");
+    let blob = fixture.store.blob(1, b"hit mi is ss");
     let original = view([("original", file(blob.clone()))]);
     assert_eq!(
         fixture.search(&original, b"hit", &[]).unwrap(),
@@ -435,7 +435,7 @@ fn spec_direct_002_eviction() {
     for needle in [b"hit", b"one", b"two", b"hit"] {
         fixture.search(&view, needle, &[]).unwrap();
     }
-    assert_eq!(fixture.store.reads(), 4);
+    assert_eq!(fixture.store.reads(), 2);
 
     let id = fixture.cache.query(b"bounded");
     let content = |index: usize| Content::new(&local_blob(index.to_le_bytes().to_vec())).unwrap();

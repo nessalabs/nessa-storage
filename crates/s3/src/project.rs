@@ -696,6 +696,14 @@ impl Store for S3Project {
         self.read_span(span)
     }
 
+    fn independent_reads(&self, left: Span, right: Span) -> bool {
+        if left.size == CHUNK_BYTES as u64 || right.size == CHUNK_BYTES as u64 {
+            return false;
+        }
+        left.revision != right.revision
+            || (!small_window_intersects(left, right) && !small_window_intersects(right, left))
+    }
+
     fn read_verified(&self, span: Span) -> io::Result<Arc<[u8]>> {
         self.read(span)
     }
@@ -819,7 +827,20 @@ fn small_window_offset(offset: u64) -> u64 {
 
 fn small_window_start(span: Span, end: u64) -> Option<u64> {
     let start = small_window_offset(span.offset);
-    (span.size != 0 && end.checked_sub(start)? <= SMALL_WINDOW_BYTES).then_some(start)
+    ((1..=SMALL_FILE_BYTES).contains(&span.size) && end.checked_sub(start)? <= SMALL_WINDOW_BYTES)
+        .then_some(start)
+}
+
+fn small_window_intersects(span: Span, demand: Span) -> bool {
+    let Some(start) = span
+        .offset
+        .checked_add(span.size)
+        .and_then(|end| small_window_start(span, end))
+    else {
+        return false;
+    };
+    demand.offset < start.saturating_add(SMALL_WINDOW_BYTES)
+        && demand.offset.saturating_add(demand.size) > start
 }
 
 struct ReadBatch {

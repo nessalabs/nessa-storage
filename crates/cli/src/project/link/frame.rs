@@ -1,5 +1,5 @@
 use std::{
-    io::{self, ErrorKind, Read, Write},
+    io::{self, ErrorKind, IoSlice, Read, Write},
     os::{fd::AsFd, unix::net::UnixStream},
     time::{Duration, Instant},
 };
@@ -10,6 +10,9 @@ use nix::{
 };
 
 use super::codec::MAX_FRAME;
+
+#[cfg(test)]
+mod tests;
 
 pub(super) fn read_frame(stream: &UnixStream, deadline: Instant) -> io::Result<Vec<u8>> {
     read_frame_bounded(stream, deadline, MAX_FRAME)
@@ -40,9 +43,10 @@ pub(super) fn read_incoming_bounded(
     limit: usize,
 ) -> io::Result<Vec<u8>> {
     let mut header = [0; 4];
-    read_exact(stream, &mut header[..1], idle_deadline)?;
+    let received = read_some(stream, &mut header, idle_deadline)?;
+    remaining(idle_deadline)?;
     let deadline = Instant::now() + frame_timeout;
-    read_exact(stream, &mut header[1..], deadline)?;
+    read_exact(stream, &mut header[received..], deadline)?;
     read_body(stream, header, deadline, limit)
 }
 
@@ -88,37 +92,47 @@ fn read_body(
     Ok(body)
 }
 
-fn read_exact(mut stream: &UnixStream, mut data: &mut [u8], deadline: Instant) -> io::Result<()> {
+fn read_exact(stream: &UnixStream, mut data: &mut [u8], deadline: Instant) -> io::Result<()> {
     while !data.is_empty() {
-        stream.set_read_timeout(Some(remaining(deadline)?))?;
-        match stream.read(data) {
-            Ok(0) => return Err(ErrorKind::UnexpectedEof.into()),
-            Ok(length) => data = &mut data[length..],
-            Err(error) if error.kind() == ErrorKind::Interrupted => {}
-            Err(error) => return Err(io_error(error)),
-        }
+        let length = read_some(stream, data, deadline)?;
+        data = &mut data[length..];
     }
     remaining(deadline).map(|_| ())
 }
 
-pub(super) fn write_frame(stream: &UnixStream, data: &[u8], deadline: Instant) -> io::Result<()> {
+fn read_some(mut stream: &UnixStream, data: &mut [u8], deadline: Instant) -> io::Result<usize> {
+    loop {
+        stream.set_read_timeout(Some(remaining(deadline)?))?;
+        match stream.read(data) {
+            Ok(0) => return Err(ErrorKind::UnexpectedEof.into()),
+            Ok(length) => return Ok(length),
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(error) => return Err(io_error(error)),
+        }
+    }
+}
+
+pub(super) fn write_frame(
+    mut stream: &UnixStream,
+    data: &[u8],
+    deadline: Instant,
+) -> io::Result<()> {
     if data.len() > MAX_FRAME {
         return Err(io::Error::new(
             ErrorKind::InvalidInput,
             "oversized coordinator frame",
         ));
     }
-    let length = u32::try_from(data.len()).map_err(|_| ErrorKind::InvalidInput)?;
-    write_all(stream, &length.to_be_bytes(), deadline)?;
-    write_all(stream, data, deadline)
-}
-
-fn write_all(mut stream: &UnixStream, mut data: &[u8], deadline: Instant) -> io::Result<()> {
-    while !data.is_empty() {
+    let header = u32::try_from(data.len())
+        .map_err(|_| ErrorKind::InvalidInput)?
+        .to_be_bytes();
+    let mut buffers = [IoSlice::new(&header), IoSlice::new(data)];
+    let mut pending = &mut buffers[..];
+    while !pending.is_empty() {
         stream.set_write_timeout(Some(remaining(deadline)?))?;
-        match stream.write(data) {
+        match stream.write_vectored(pending) {
             Ok(0) => return Err(ErrorKind::WriteZero.into()),
-            Ok(length) => data = &data[length..],
+            Ok(length) => IoSlice::advance_slices(&mut pending, length),
             Err(error) if error.kind() == ErrorKind::Interrupted => {}
             Err(error) => return Err(io_error(error)),
         }

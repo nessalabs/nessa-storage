@@ -84,8 +84,11 @@ impl ReadCache {
         let result = self.dispatch(request, exchange);
         if result == Err(Fault::Disconnected) {
             self.clear();
-        } else if result.is_err() && matches!(request, Request::Read { .. }) {
-            self.clear_read();
+        } else if result.is_err() {
+            self.browse.clear_opens();
+            if matches!(request, Request::Read { .. }) {
+                self.clear_read();
+            }
         }
         result
     }
@@ -131,12 +134,7 @@ impl ReadCache {
         request: &Request,
         exchange: impl FnOnce(&Request) -> Result<Response, Fault>,
     ) -> Result<Response, Fault> {
-        if let Some(Grant::Browse(end)) = self.grant
-            && matches!(
-                request,
-                Request::Lookup { .. } | Request::Attr { handle: None, .. }
-            )
-            && self.now().is_some_and(|now| now < end)
+        if self.fresh_browse()
             && let Some(response) = self.browse.hit(request)
         {
             return Ok(response);
@@ -151,13 +149,18 @@ impl ReadCache {
         }
 
         self.grant = None;
-        if let Request::Close { ino, handle } = *request
-            && self
+        if let Request::Close { ino, handle } = *request {
+            self.browse.retire_open(ino, handle);
+            if self
                 .entry
                 .as_ref()
                 .is_some_and(|entry| entry.window.ino == ino && entry.window.handle == handle)
-        {
-            self.clear_read();
+            {
+                self.clear_read();
+            }
+        }
+        if matches!(request, Request::YieldRead) {
+            self.browse.clear_opens();
         }
 
         self.listing.before_exchange(request);
@@ -175,11 +178,15 @@ impl ReadCache {
             else {
                 return Err(Fault::Disconnected);
             };
-            if delegated && self.now().is_some_and(|now| now < end) {
+            let timely = self.now().is_some_and(|now| now < end);
+            let granted = delegated && timely;
+            if granted {
                 self.grant = Some(Grant::Browse(end));
+            } else if !timely {
+                self.browse.clear_opens();
             }
             if self.clock.is_some() {
-                self.browse.observe(epoch, request, &reply);
+                self.browse.observe(epoch, request, &reply, granted);
             }
             *reply
         } else {
@@ -195,19 +202,28 @@ impl ReadCache {
         exchange: impl FnOnce(&Request) -> Result<Response, Fault>,
     ) -> Result<Response, Fault> {
         let adjacent = self.stream.observe(demand);
+        let open = if matches!(self.grant, Some(Grant::Browse(_))) {
+            self.browse.open_attr(demand.ino, demand.handle)
+        } else {
+            None
+        };
+        if let Some(attr) = open
+            && demand.start >= attr.size
+            && self.fresh_browse()
+        {
+            return Ok(data(attr.generation, attr.size, Vec::new()));
+        }
         let previous = self.entry.take();
         let cached = previous
             .as_ref()
             .and_then(|entry| entry.slice(demand).map(|slice| (entry, slice)));
         let now = cached.as_ref().and_then(|_| self.now());
-        let grant = self.grant.take();
         if let Some((entry, slice)) = &cached
-            && let Some(Grant::File(end)) = grant
+            && let Some(Grant::File(end)) = self.grant
             && now.is_some_and(|now| now < end)
         {
             let response = entry.response(slice.clone());
             self.entry = previous;
-            self.grant = grant;
             return Ok(response);
         }
 
@@ -233,6 +249,17 @@ impl ReadCache {
                 .as_ref()
                 .map(|entry| (entry, 0..entry.page.bytes.len()))
         });
+        if self.fresh_browse()
+            && let Some(attr) = open
+            && let Some((entry, slice)) = &cached
+            && entry.page.generation == attr.generation
+            && entry.page.file_size == attr.size
+        {
+            let response = entry.response(slice.clone());
+            self.entry = secondary.or(previous);
+            return Ok(response);
+        }
+        self.grant = None;
         let known = cached.as_ref().map(|(entry, _)| entry.page.generation);
         let mut fetch = demand;
         if adjacent
@@ -292,6 +319,18 @@ impl ReadCache {
         let response = entry.response(slice);
         self.entry = secondary.or(previous);
         Ok(response)
+    }
+
+    fn fresh_browse(&mut self) -> bool {
+        let Some(Grant::Browse(end)) = self.grant else {
+            return false;
+        };
+        if self.now().is_some_and(|now| now < end) {
+            return true;
+        }
+        self.grant = None;
+        self.browse.clear_opens();
+        false
     }
 
     fn clear_read(&mut self) {

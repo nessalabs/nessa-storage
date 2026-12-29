@@ -71,7 +71,8 @@ fn visit(summaries: &mut Summaries, probes: &Probes, index: u64) -> bool {
     let data = index.to_le_bytes();
     let content = Content::new(&local_blob(data.to_vec())).unwrap();
     match summaries.check(&content, probes) {
-        SummaryCheck::Excluded => true,
+        SummaryCheck::Decided(false) => true,
+        SummaryCheck::Decided(true) => panic!("absent literal matched"),
         SummaryCheck::Read => false,
         SummaryCheck::Build => {
             let mut builder = Builder::new(data.len() as u64);

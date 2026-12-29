@@ -45,7 +45,7 @@ fn spec_index_001_short() {
         assert_eq!(fixture.search(&view, needle, &[]).unwrap(), ["short"]);
     }
     assert!(fixture.search(&view, b"x", &[]).unwrap().is_empty());
-    assert_eq!(fixture.store.reads(), 6);
+    assert_eq!(fixture.store.reads(), 4);
 }
 
 #[test]
@@ -165,13 +165,32 @@ fn prop_index_001_enumerated_splits() {
                 let summary = builder.finish();
                 for needle_size in 1..=length {
                     for needle in content.windows(needle_size) {
-                        assert!(
-                            !summary.excludes(&Probes::new(needle)),
+                        assert_ne!(
+                            summary.decision(&Probes::new(needle)),
+                            Some(false),
                             "content {content:?}, split {split}, needle {needle:?}"
                         );
                     }
                 }
             }
+        }
+    }
+
+    for first in 0..=255 {
+        for second in 0..=255 {
+            let mut builder = Builder::new(2);
+            builder.extend(&[first]);
+            builder.extend(&[second]);
+            let summary = builder.finish();
+            assert_eq!(summary.decision(&Probes::new(&[first, second])), None);
+            assert_eq!(summary.decision(&Probes::new(&[first])), Some(true));
+            assert_eq!(summary.decision(&Probes::new(&[second])), Some(true));
+            let absent = first.wrapping_add(if first.wrapping_add(1) == second {
+                2
+            } else {
+                1
+            });
+            assert_eq!(summary.decision(&Probes::new(&[absent])), Some(false));
         }
     }
 
@@ -182,6 +201,112 @@ fn prop_index_001_enumerated_splits() {
     }
     let summary = builder.finish();
     for needle in content.windows(40) {
-        assert!(!summary.excludes(&Probes::new(needle)));
+        assert_eq!(summary.decision(&Probes::new(needle)), None);
     }
+}
+
+#[test]
+fn spec_filter_001_short() {
+    let fixture = Fixture::new();
+    let data = b"\x00\xff\x80ab-bc".repeat(1024);
+    let view = view([("binary", file(fixture.store.blob(1, &data)))]);
+    assert_eq!(
+        fixture.search(&view, b"\x00\xff\x80ab", &[]).unwrap(),
+        ["binary"]
+    );
+    for needle in [
+        b"\x81".as_slice(),
+        b"\x80\xff",
+        b"\x00\xff\x00",
+        b"\xff\x80a\x00",
+    ] {
+        assert!(fixture.search(&view, needle, &[]).unwrap().is_empty());
+    }
+    assert_eq!(fixture.store.reads(), 1);
+
+    for needle in [
+        b"\x00".as_slice(),
+        b"\x00\xff",
+        b"\x00\xff\x80",
+        b"\x00\xff\x80a",
+    ] {
+        assert_eq!(fixture.search(&view, needle, &[]).unwrap(), ["binary"]);
+    }
+    assert!(fixture.search(&view, b"abc", &[]).unwrap().is_empty());
+    assert_eq!(fixture.store.reads(), 5);
+}
+
+#[test]
+fn spec_filter_001_split() {
+    let data = [0, 255, 128, 64];
+    for split in 1..data.len() {
+        let mut builder = Builder::new(data.len() as u64);
+        builder.extend(&data[..split]);
+        builder.extend(&[]);
+        builder.extend(&data[split..]);
+        let summary = builder.finish();
+        for size in 2..=data.len() {
+            for needle in data.windows(size) {
+                assert_eq!(
+                    summary.decision(&Probes::new(needle)),
+                    None,
+                    "split {split}, needle {needle:?}"
+                );
+            }
+        }
+        assert_eq!(summary.decision(&Probes::new(&[255, 0])), Some(false));
+    }
+}
+
+#[test]
+fn spec_filter_001_presence() {
+    let fixture = Fixture::new();
+    let only_a = vec![b'a'; 300];
+    let mut with_ff = only_a.clone();
+    with_ff[0] = 0xff;
+    with_ff[1] = b'b';
+    let present = fixture.store.blob(1, &with_ff);
+    let absent = fixture.store.blob(2, &only_a);
+    let warm = view([
+        ("present", file(present.clone())),
+        ("absent", file(absent.clone())),
+    ]);
+    assert_eq!(
+        fixture.search(&warm, b"aaaaa", &[]).unwrap(),
+        ["absent", "present"]
+    );
+    assert_eq!(fixture.store.reads(), 2);
+
+    assert!(fixture.search(&warm, b"\xfe", &[]).unwrap().is_empty());
+    let mut unsampled = only_a.clone();
+    unsampled[8] = 0xfe;
+    assert!(fixture.search(&warm, &unsampled, &[]).unwrap().is_empty());
+    let mut different_pair = only_a.clone();
+    different_pair[75] = b'b';
+    assert!(
+        fixture
+            .search(&warm, &different_pair, &[])
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(fixture.store.reads(), 2);
+
+    let forged = Blob::Local {
+        data: Arc::from(only_a),
+        digest: present.digest(),
+    };
+    assert_eq!(
+        fixture.search(&view([("forged", file(forged))]), b"\xff", &[]),
+        Err(Fault::Io)
+    );
+    assert_eq!(fixture.search(&warm, b"\xff", &[]).unwrap(), ["present"]);
+    assert_eq!(fixture.store.reads(), 2);
+
+    let cold = file(fixture.store.blob(3, b"\x80 acold"));
+    let ordered = view([("a", cold), ("b", file(absent)), ("c", file(present))]);
+    assert_eq!(
+        fixture.search(&ordered, b"a", &[]).unwrap(),
+        ["a", "b", "c"]
+    );
+    assert_eq!(fixture.store.reads(), 3);
 }

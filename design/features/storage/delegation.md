@@ -19,7 +19,7 @@ Read hot byte ranges on an open project file without downloading the same data a
 
 A client TTL alone can return old data after a peer write. A generation check on every read needs no clock agreement and saves bandwidth, so use it by default. An opt-in short read delegation also eliminates a round trip on repeated hits. Grant only on a confirmed repeat to spare one-pass reads and alternating edits. A callback channel and a second persistent grant log would add failure modes. Bound the grant lifetime instead. [NFSv4.1 delegations](https://www.rfc-editor.org/rfc/rfc8881.html#section-10.4), [restart grace](https://www.rfc-editor.org/rfc/rfc8881.html#section-8.4.2.1) and [Chubby §2.8](https://storage.googleapis.com/gweb-research2023-media/pubtools/4444.pdf) motivate the protection interval.
 
-Keep one range per connection. Retained bytes are at most one maximum read per attached client. Selection is O(1) and copying B bytes is O(B). Check at most one grant per live session, O(S) time and space for S sessions, plus one orphan deadline per grant type shared across sessions. A [directory grant](browse.md) uses the same slot. Keep direct I/O and zero metadata timeouts. No additional on-disk client cache.
+Keep one primary range per connection. Its retained bytes are at most one maximum read per attached client. [Secondary pages](direct.md) have a separate byte budget. Selection is O(1) and copying B bytes is O(B). Check at most one grant per live session, O(S) time and space for S sessions, plus one orphan deadline per grant type shared across sessions. A [directory grant](browse.md) uses the same slot. Keep direct I/O and zero metadata timeouts. No additional on-disk client cache.
 
 ## Ordering
 
@@ -41,7 +41,7 @@ Keep one range per connection. Retained bytes are at most one maximum read per a
 
 The Linux client measures 80 ms from before sending with a suspend-aware clock. The server protects for at least 160 ms from granting. No synchronized wall time is needed. Opt in only where the client elapsed clock advances by at least half the server rate across pauses, migration and suspend. Arbitrary clock freezes and snapshot rollback invalidate that assumption. Use validation without local grants there. Fail closed on clock errors or regression. Do not downgrade a serving binary with live clients.
 
-The existing connection mutex serializes grant checks, replies and fencing. Overlapping reads can linearize before a later write. Never reuse data across a remount or after close. Validate same-size replacement, partial ranges and EOF, stale descriptors, delayed delivery, loss of the reply, paused readers, disconnect and restart. Compare native disk, prior coordinated mounts, validation and delegated reads, one-pass scans and writer delays. Verify exact bytes after restart and repeat journal crash tests against Floci.
+The existing connection mutex serializes grant checks, replies and fencing. Overlapping reads can linearize before a later write. Close ends the handle’s authority. A new open needs fresh validation even for [resident bytes](sweep.md). Never reuse data across a remount. Validate same-size replacement, partial ranges and EOF, stale descriptors, delayed delivery, loss of the reply, paused readers, disconnect and restart. Compare native disk, prior coordinated mounts, validation and delegated reads, one-pass scans and writer delays. Verify exact bytes after restart and repeat journal crash tests against Floci.
 
 ### Adversarial checks
 

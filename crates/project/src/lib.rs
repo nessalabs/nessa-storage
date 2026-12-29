@@ -44,6 +44,11 @@ pub trait Store: Send + Sync {
     fn publish(&self, candidate: &Snapshot) -> io::Result<Publish>;
     fn read(&self, span: Span) -> io::Result<Arc<[u8]>>;
 
+    /// Indicates whether overlapping two reads preserves the store's read locality.
+    fn independent_reads(&self, _left: Span, _right: Span) -> bool {
+        true
+    }
+
     /// Returns bytes verified against the span's length and digest.
     ///
     /// Stores may reuse an earlier verification for immutable cached bytes
@@ -74,8 +79,19 @@ pub struct Pending {
     pub sparse_base: Option<[u8; 32]>,
 }
 
+pub const MAX_SEARCH_BATCH: usize = 1024 * 1024;
+
+pub trait SearchIndex: Send + Sync {
+    fn visit(&self, receiver: &mut dyn FnMut(&[u8])) -> io::Result<()>;
+    fn append(&self, payload: &[u8]) -> io::Result<()>;
+}
+
 pub trait Journal: Send + Sync {
     fn load(&self) -> io::Result<Option<Pending>>;
     fn save(&self, pending: &Pending) -> io::Result<()>;
     fn clear(&self) -> io::Result<()>;
+
+    fn search_index(&self) -> Option<&dyn SearchIndex> {
+        None
+    }
 }

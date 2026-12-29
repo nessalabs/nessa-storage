@@ -82,10 +82,11 @@ impl Coordinator {
         if !workspace.verify_recovered_attempt()? {
             return Err(Fault::Disconnected);
         }
+        let search_cache = SearchCache::restore(workspace.search_index());
         Ok(Self {
             workspace,
             publisher: Mutex::new(()),
-            search_cache: SearchCache::default(),
+            search_cache,
             state: Mutex::new(State {
                 registry: Registry::new(),
                 metadata: Metadata::default(),
@@ -342,9 +343,18 @@ impl Client for Session {
             request,
             output,
         )?;
-        output.check()?;
-        drop(self.ready_state()?);
-        Ok(())
+        let mut progress = || {
+            output.check()?;
+            drop(self.ready_state()?);
+            Ok(())
+        };
+        if let DirectRequest::Search { .. } = request {
+            progress()?;
+            self.coordinator
+                .search_cache
+                .flush(workspace.search_index(), &mut progress)?;
+        }
+        progress()
     }
 
     fn recall_pending(&self) -> bool {

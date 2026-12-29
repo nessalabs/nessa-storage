@@ -9,8 +9,8 @@ use std::{
 use nessa_storage_project::{CHUNK_BYTES, MAX_PENDING_BYTES, MAX_WHOLE_BYTES, Span, verify_span};
 
 use super::{
-    CHUNK_BATCH_BYTES, Origin, ReadBatch, S3Project, SMALL_FILE_BYTES, SMALL_WINDOW_BYTES,
-    invalid_data, small_window_start,
+    CHUNK_BATCH_BYTES, Origin, ReadBatch, S3Project, SMALL_WINDOW_BYTES, invalid_data,
+    small_window_start,
 };
 
 const PARALLEL_GETS: usize = 4;
@@ -165,7 +165,7 @@ impl S3Project {
         if end > origin.payload_size {
             return Err(invalid_data("S3 project span extends into the index"));
         }
-        let window = small_window_start(span, end).filter(|_| span.size <= SMALL_FILE_BYTES);
+        let window = small_window_start(span, end);
         let (range, max_span_size, is_window) = if read_ahead {
             (
                 span.offset..(span.offset + CHUNK_BATCH_BYTES).min(origin.payload_size),

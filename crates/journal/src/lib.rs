@@ -5,12 +5,14 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
-use nessa_storage_project::{Journal, Pending};
+use nessa_storage_project::{Journal, Pending, SearchIndex};
 use nessa_storage_records::{encode_delta, encode_pending};
 
 mod coordinator_identity;
 mod log;
+mod search_index;
 use log::Log;
+use search_index::SearchState;
 
 struct Record {
     file: File,
@@ -40,6 +42,7 @@ pub struct FileJournal {
     parent: File,
     identity: String,
     current: Mutex<State>,
+    search: SearchState,
     lock_path: PathBuf,
     lock: File,
 }
@@ -143,6 +146,7 @@ impl FileJournal {
             parent,
             identity: identity.to_owned(),
             current: Mutex::new(State::Ready(current)),
+            search: SearchState::default(),
             lock_path,
             lock,
         };
@@ -176,7 +180,7 @@ impl FileJournal {
             .map_err(|_| io::Error::other("journal lock poisoned"))
     }
 
-    fn verify(&self, current: Option<&Record>) -> io::Result<()> {
+    fn verify_directory(&self) -> io::Result<Metadata> {
         let directory = self.path.parent().expect("journal has a parent directory");
         let parent = self.parent.metadata()?;
         let resolved = fs::symlink_metadata(directory)?;
@@ -192,6 +196,11 @@ impl FileJournal {
             return Err(invalid("journal lock changed while open"));
         }
 
+        Ok(parent)
+    }
+
+    fn verify(&self, current: Option<&Record>) -> io::Result<()> {
+        let parent = self.verify_directory()?;
         match (current, fs::symlink_metadata(&self.path)) {
             (Some(record), Ok(metadata))
                 if safe_record(&metadata, parent.uid())
@@ -276,6 +285,10 @@ impl FileJournal {
 }
 
 impl Journal for FileJournal {
+    fn search_index(&self) -> Option<&dyn SearchIndex> {
+        self.search.is_bound().then_some(self)
+    }
+
     fn load(&self) -> io::Result<Option<Pending>> {
         let mut current = self.current()?;
         let record = current.record()?;

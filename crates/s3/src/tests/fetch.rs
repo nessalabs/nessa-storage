@@ -20,7 +20,7 @@ use aws_smithy_runtime_api::client::{
 use aws_smithy_types::body::SdkBody;
 use bytes::Bytes;
 use http_body::{Body, Frame};
-use nessa_storage_project::{Blob, CHUNK_BYTES, Store, chunks_blob, local_blob, read_range};
+use nessa_storage_project::{Blob, CHUNK_BYTES, Span, Store, chunks_blob, local_blob, read_range};
 use tokio::sync::oneshot;
 
 use super::{
@@ -621,4 +621,42 @@ fn sequential_read_ahead_checks_identity_and_each_new_leaf() {
         assert_eq!(error.kind(), ErrorKind::InvalidData);
         assert_eq!(calls.load(Ordering::Relaxed), 3);
     }
+}
+
+#[test]
+fn scan_independence_preserves_small_windows_and_chunk_read_ahead() {
+    let (store, requests) = project_requests([]);
+    let small_limit = 16 * 1024;
+    let boundary = 256 * 1024;
+    let span = |offset, size| Span {
+        revision: 1,
+        offset,
+        size,
+        digest: [0; 32],
+    };
+    let small = span(0, small_limit);
+    let same_window = span(small_limit, small_limit + 1);
+    let overlapping = span(boundary - small_limit, small_limit + 1);
+    let next_window = span(boundary, small_limit);
+    assert!(!store.independent_reads(small, same_window));
+    assert!(!store.independent_reads(same_window, small));
+    assert!(!store.independent_reads(small, overlapping));
+    assert!(!store.independent_reads(next_window, overlapping));
+    assert!(store.independent_reads(small, next_window));
+    assert!(store.independent_reads(same_window, overlapping));
+    assert!(store.independent_reads(
+        small,
+        Span {
+            revision: 2,
+            ..same_window
+        }
+    ));
+
+    let chunk = Span {
+        revision: 2,
+        ..span(0, CHUNK_BYTES as u64)
+    };
+    assert!(!store.independent_reads(chunk, small));
+    assert!(!store.independent_reads(small, chunk));
+    assert_eq!(requests.load(Ordering::Relaxed), 0);
 }

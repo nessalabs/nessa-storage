@@ -13,6 +13,7 @@ pub(super) struct Browse {
     root: Option<Attr>,
     names: Recent<(u64, String), Name>,
     attrs: Recent<u64, ObservedAttr>,
+    opens: Recent<(u64, u64), Attr>,
     anchors: Recent<u64, Anchor>,
     stamp: u64,
     credits: HashMap<u64, u64>,
@@ -66,15 +67,43 @@ impl Browse {
                 }
                 found.attr
             }
+            Request::Attr {
+                ino,
+                handle: Some(handle),
+            } => self.open_attr(*ino, *handle)?,
             _ => return None,
         };
         Some(Response::Attr(attr))
     }
 
-    pub(super) fn observe(&mut self, epoch: u64, request: &Request, response: &Response) {
+    pub(super) fn open_attr(&mut self, ino: u64, handle: u64) -> Option<Attr> {
+        self.opens.get_mut(&(ino, handle)).copied()
+    }
+
+    pub(super) fn retire_open(&mut self, ino: u64, handle: u64) {
+        self.opens.remove(&(ino, handle));
+    }
+
+    pub(super) fn clear_opens(&mut self) {
+        self.opens = Recent::default();
+    }
+
+    pub(super) fn observe(
+        &mut self,
+        epoch: u64,
+        request: &Request,
+        response: &Response,
+        granted: bool,
+    ) {
         if self.epoch != Some(epoch) {
             self.clear_observations();
             self.epoch = Some(epoch);
+        }
+        if granted
+            && let (Request::Open { ino, .. }, Response::Opened { attr, handle }) =
+                (request, response)
+        {
+            self.opens.insert((*ino, *handle), *attr);
         }
         let Response::Attr(attr) = *response else {
             return;
@@ -131,6 +160,7 @@ impl Browse {
         self.root = None;
         self.names = Recent::default();
         self.attrs = Recent::default();
+        self.clear_opens();
     }
 
     fn retain(&mut self, ino: u64) {

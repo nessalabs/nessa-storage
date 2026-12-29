@@ -3,7 +3,7 @@ use std::io::{self, ErrorKind};
 use crate::{Blob, Entry, MAX_CHUNKS, MAX_FILE_BYTES, ProjectView, Workspace};
 
 use super::engine::{Dispatch, Handle, State};
-use super::{Access, Fault, MAX_IO, Response};
+use super::{Access, Attr, Fault, Kind, MAX_IO, Response};
 
 const MAX_DETACHED_BYTES: usize = 2 * MAX_FILE_BYTES;
 
@@ -141,6 +141,13 @@ impl State {
         check_access(access)?;
         self.registry.check_open(session)?;
         let path = self.registry.path(ino)?.ok_or(Fault::Stale)?;
+        if !access.truncate {
+            let attr = self.current_attr(workspace, ino)?;
+            if attr.kind != Kind::File {
+                return Err(Fault::IsDirectory);
+            }
+            return self.open_with_attr(session, access, attr);
+        }
         let entry = workspace.view().get(path)?.ok_or(Fault::Stale)?;
         let (entry, generation) = self.prepare_open(workspace, path, entry, access)?;
         if let Some(generation) = generation {
@@ -177,7 +184,18 @@ impl State {
         entry: &Entry,
     ) -> Result<Response, Fault> {
         let attr = self.attr(ino, entry)?;
-        let handle = self.registry.open(session, ino, Handle::File(access))?;
+        self.open_with_attr(session, access, attr)
+    }
+
+    fn open_with_attr(
+        &mut self,
+        session: u64,
+        access: Access,
+        attr: Attr,
+    ) -> Result<Response, Fault> {
+        let handle = self
+            .registry
+            .open(session, attr.ino, Handle::File(access))?;
         Ok(Response::Opened { attr, handle })
     }
 

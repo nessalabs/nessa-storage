@@ -1,5 +1,6 @@
 mod cache;
 mod matcher;
+mod parallel;
 mod summary;
 #[cfg(test)]
 mod tests;
@@ -7,7 +8,7 @@ mod tests;
 use std::sync::Arc;
 
 use crate::view::exclusive_start;
-use crate::{Blob, CHUNK_BYTES, Entry, ProjectView, ReadView, Workspace, digest};
+use crate::{Blob, CHUNK_BYTES, Entry, ProjectView, ReadView, Span, Workspace, digest};
 
 use super::super::metadata::Facts;
 use super::super::{Fault, MAX_IO, WINDOW};
@@ -16,7 +17,8 @@ use super::{DirectRequest, Item, Output};
 pub(crate) use cache::SearchCache;
 use cache::{Content, SummaryCheck};
 use matcher::Matcher;
-use summary::{Builder, Probes};
+use parallel::{Batch, Pool};
+use summary::{Builder, Probes, Summary};
 
 pub(super) fn run(
     view: &ProjectView,
@@ -32,14 +34,18 @@ pub(super) fn run(
             offset,
             length,
         } => cat(view, workspace, path, *offset, *length, output),
-        DirectRequest::Search { needle, paths } => Search {
-            workspace,
-            cache,
-            query: cache.query(needle),
-            matcher: Matcher::new(needle),
-            probes: Probes::new(needle),
-        }
-        .run(view, paths, output),
+        DirectRequest::Search { needle, paths } => parallel::run(
+            &Search {
+                workspace,
+                cache,
+                query: cache.query(needle),
+                matcher: Matcher::new(needle),
+                probes: Probes::new(needle),
+            },
+            view,
+            paths,
+            output,
+        ),
         DirectRequest::Put { .. } => Err(Fault::Unsupported),
     }
 }
@@ -132,14 +138,15 @@ struct Search<'a> {
 }
 
 impl Search<'_> {
-    fn run(
-        &self,
+    fn paths<'env>(
+        &'env self,
         view: &ProjectView,
         paths: &[String],
+        pool: &mut Pool<'_, 'env>,
         output: &mut dyn Output,
     ) -> Result<(), Fault> {
         if paths.is_empty() {
-            return self.range(view, "", output);
+            return self.range(view, "", pool, output);
         }
 
         let mut scopes = Vec::with_capacity(paths.len());
@@ -156,36 +163,45 @@ impl Search<'_> {
         scopes.dedup_by(|left, right| left.start() == right.start());
 
         let mut covered = None;
-        for scope in &scopes {
-            if covered.is_some_and(|prefix| scope.start().starts_with(prefix)) {
-                continue;
-            }
-            match scope {
-                Scope::File(path, blob) => self.file(path, blob, output)?,
-                Scope::Directory(prefix) => {
-                    self.range(view, prefix, output)?;
+        for group in scopes
+            .chunk_by(|left, right| matches!((left, right), (Scope::File(..), Scope::File(..))))
+        {
+            if let Scope::Directory(prefix) = &group[0] {
+                if !covered.is_some_and(|outer| prefix.starts_with(outer)) {
+                    self.range(view, prefix, pool, output)?;
                     covered = Some(prefix.as_str());
                 }
+            } else {
+                let files = group.iter().filter_map(|scope| match scope {
+                    Scope::File(path, blob)
+                        if !covered.is_some_and(|prefix| path.starts_with(prefix)) =>
+                    {
+                        Some((*path, blob))
+                    }
+                    _ => None,
+                });
+                self.files(files, pool, output)?;
             }
         }
         Ok(())
     }
 
-    fn range(
-        &self,
+    fn range<'env>(
+        &'env self,
         view: &ProjectView,
         prefix: &str,
+        pool: &mut Pool<'_, 'env>,
         output: &mut dyn Output,
     ) -> Result<(), Fault> {
         let mut start = prefix.to_owned();
         loop {
             output.check()?;
             let entries = view.scan_prefix(&start, prefix, WINDOW)?;
-            for (path, entry) in &entries {
-                if let Entry::File { blob, .. } = entry {
-                    self.file(path, blob, output)?;
-                }
-            }
+            let files = entries.iter().filter_map(|(path, entry)| match entry {
+                Entry::File { blob, .. } => Some((path.as_str(), blob)),
+                Entry::Directory => None,
+            });
+            self.files(files, pool, output)?;
             if entries.len() < WINDOW {
                 return Ok(());
             }
@@ -194,52 +210,81 @@ impl Search<'_> {
         }
     }
 
-    fn file(&self, path: &str, blob: &Blob, output: &mut dyn Output) -> Result<(), Fault> {
-        output.check()?;
+    fn files<'env, 'file>(
+        &'env self,
+        files: impl Iterator<Item = (&'file str, &'file Blob)>,
+        pool: &mut Pool<'_, 'env>,
+        output: &mut dyn Output,
+    ) -> Result<(), Fault> {
+        let mut batch = Batch::default();
+        for (path, blob) in files {
+            output.check()?;
+            if let Err(fault) = self.file(path, blob, &mut batch, pool, output) {
+                batch.flush(pool, output)?;
+                return Err(fault);
+            }
+        }
+        batch.flush(pool, output)
+    }
+
+    fn file<'env, 'file>(
+        &'env self,
+        path: &'file str,
+        blob: &Blob,
+        batch: &mut Batch<'file>,
+        pool: &mut Pool<'_, 'env>,
+        output: &mut dyn Output,
+    ) -> Result<(), Fault> {
         let read = ReadView::new(blob)?;
         let content = Content::new(blob)?;
-        let found = match self.cache.get(&self.query, &content) {
-            Some(found) => {
-                validate_local(blob)?;
-                found
-            }
-            None => {
-                let found = match self.cache.check_summary(&content, &self.probes) {
-                    SummaryCheck::Excluded => {
-                        validate_local(blob)?;
-                        false
-                    }
-                    SummaryCheck::Read => self.verify(blob, &read, content, None, output)?,
-                    SummaryCheck::Build => {
-                        let builder = Builder::new(blob.size());
-                        self.verify(blob, &read, content, Some(builder), output)?
-                    }
-                };
-                self.cache.insert(&self.query, content, found);
-                found
-            }
-        };
-        if found {
-            output.emit(Item::Match(path))?;
+        if let Some(found) = self.cache.get(&self.query, &content) {
+            validate_local(blob)?;
+            return batch.decided(path, found, output);
         }
-        Ok(())
+        if batch.reuse(path, blob, content)? {
+            return Ok(());
+        }
+        let build = match self.cache.check_summary(&content, &self.probes) {
+            SummaryCheck::Decided(found) => {
+                validate_local(blob)?;
+                self.cache.insert(&self.query, content, found);
+                return batch.decided(path, found, output);
+            }
+            SummaryCheck::Read => false,
+            SummaryCheck::Build => true,
+        };
+        let candidate = Candidate {
+            blob: blob.clone(),
+            read,
+            content,
+            build,
+        };
+        if let Some(span) = candidate.parallel_span()
+            && pool.available()
+        {
+            return batch.schedule(path, candidate, span, pool, output);
+        }
+        batch.flush(pool, output)?;
+        let found = self.save(content, self.verify(candidate, || output.check())?);
+        emit_match(path, found, output)
     }
 
     fn verify(
         &self,
-        blob: &Blob,
-        read: &ReadView,
-        content: Content,
-        mut builder: Option<Builder>,
-        output: &mut dyn Output,
-    ) -> Result<bool, Fault> {
+        candidate: Candidate,
+        mut check: impl FnMut() -> Result<(), Fault>,
+    ) -> Result<Verified, Fault> {
+        let Candidate {
+            blob, read, build, ..
+        } = candidate;
+        let mut builder = build.then(|| Builder::new(blob.size()));
         let mut offset = 0;
         let mut matched = 0;
         let mut found = false;
         while offset < blob.size() {
-            output.check()?;
-            let count = read_size(blob, blob.size() - offset, offset);
-            let bytes = self.workspace.read_view(read, offset, count)?;
+            check()?;
+            let count = read_size(&blob, blob.size() - offset, offset);
+            let bytes = self.workspace.read_view(&read, offset, count)?;
             if let Some(builder) = &mut builder {
                 builder.extend(&bytes);
             }
@@ -248,11 +293,47 @@ impl Search<'_> {
             }
             offset += count as u64;
         }
-        if let Some(builder) = builder {
-            self.cache.summarize(content, builder.finish());
-        }
-        Ok(found)
+        Ok(Verified {
+            found,
+            summary: builder.map(Builder::finish),
+        })
     }
+
+    fn save(&self, content: Content, result: Verified) -> bool {
+        if let Some(summary) = result.summary {
+            self.cache.summarize(content, summary);
+        }
+        self.cache.insert(&self.query, content, result.found);
+        result.found
+    }
+}
+
+struct Candidate {
+    blob: Blob,
+    read: ReadView,
+    content: Content,
+    build: bool,
+}
+
+impl Candidate {
+    fn parallel_span(&self) -> Option<Span> {
+        match self.blob {
+            Blob::Stored(span) if (1..=MAX_IO as u64).contains(&span.size) => Some(span),
+            _ => None,
+        }
+    }
+}
+
+struct Verified {
+    found: bool,
+    summary: Option<Summary>,
+}
+
+fn emit_match(path: &str, found: bool, output: &mut dyn Output) -> Result<(), Fault> {
+    if found {
+        output.emit(Item::Match(path))?;
+    }
+    Ok(())
 }
 
 fn validate_local(blob: &Blob) -> Result<(), Fault> {

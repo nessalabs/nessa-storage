@@ -1,7 +1,10 @@
+mod hot;
+mod persistence;
 #[cfg(test)]
 mod tests;
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use crate::coordinated::cache::ByteAdmission;
@@ -9,39 +12,41 @@ use crate::{Blob, chunks_blob};
 
 use super::Fault;
 use super::summary::{Builder, Probes, Summary};
+use hot::Queries;
+use persistence::Dirty;
 
-const QUERIES: usize = 2;
 pub(super) const DECISIONS: usize = 16_384;
 pub(super) const RECENT_DECISIONS: usize = 256;
-const SUMMARY_BYTES: usize = 60 * 1024 * 1024;
+const SUMMARY_BYTES: usize = 64 * 1024 * 1024;
 const SUMMARIES: usize = 16_384;
 
 #[derive(Default)]
 pub(crate) struct SearchCache {
-    queries: Mutex<VecDeque<Query>>,
+    queries: Mutex<Queries>,
     summaries: Mutex<Summaries>,
+    pub(super) parallel_scan: AtomicBool,
+    flushing: AtomicBool,
 }
 
 struct Summaries {
-    filters: HashMap<Content, Summary>,
+    filters: HashMap<Content, Retained>,
     order: VecDeque<Content>,
     bytes: usize,
     capacity: usize,
     max_entries: usize,
     admission: ByteAdmission,
+    dirty: Dirty,
 }
 
 pub(super) enum SummaryCheck {
-    Excluded,
+    Decided(bool),
     Read,
     Build,
 }
 
-struct Query {
-    needle: Vec<u8>,
-    id: Arc<()>,
-    decisions: HashMap<Content, bool>,
-    recent: VecDeque<Content>,
+struct Retained {
+    summary: Summary,
+    sequence: Option<u64>,
 }
 
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
@@ -85,52 +90,24 @@ impl SearchCache {
     }
 
     pub(super) fn query(&self, needle: &[u8]) -> Arc<()> {
-        let mut queries = self.queries.lock().expect("search cache lock");
-        let query = if let Some(index) = queries.iter().position(|slot| slot.needle == needle) {
-            queries.remove(index).expect("search cache query")
-        } else {
-            if queries.len() == QUERIES {
-                queries.pop_front();
-            }
-            Query {
-                needle: needle.to_vec(),
-                id: Arc::new(()),
-                decisions: HashMap::new(),
-                recent: VecDeque::new(),
-            }
-        };
-        let id = query.id.clone();
-        queries.push_back(query);
-        id
+        self.queries
+            .lock()
+            .expect("search cache lock")
+            .query(needle)
     }
 
     pub(super) fn get(&self, id: &Arc<()>, content: &Content) -> Option<bool> {
         self.queries
             .lock()
             .expect("search cache lock")
-            .iter()
-            .find(|query| Arc::ptr_eq(id, &query.id))?
-            .decisions
-            .get(content)
-            .copied()
+            .get(id, content)
     }
 
     pub(super) fn insert(&self, id: &Arc<()>, content: Content, found: bool) {
-        let mut queries = self.queries.lock().expect("search cache lock");
-        let Some(query) = queries.iter_mut().find(|query| Arc::ptr_eq(id, &query.id)) else {
-            return;
-        };
-        if query.decisions.contains_key(&content) {
-            return;
-        }
-        if query.decisions.len() >= DECISIONS - RECENT_DECISIONS {
-            if query.recent.len() == RECENT_DECISIONS {
-                let oldest = query.recent.pop_front().expect("full search cache");
-                query.decisions.remove(&oldest);
-            }
-            query.recent.push_back(content);
-        }
-        query.decisions.insert(content, found);
+        self.queries
+            .lock()
+            .expect("search cache lock")
+            .insert(id, content, found);
     }
 }
 
@@ -149,16 +126,16 @@ impl Summaries {
             capacity,
             max_entries,
             admission: ByteAdmission::default(),
+            dirty: Dirty::default(),
         }
     }
 
     fn check(&mut self, content: &Content, probes: &Probes) -> SummaryCheck {
-        if let Some(summary) = self.filters.get(content) {
-            return if summary.excludes(probes) {
-                SummaryCheck::Excluded
-            } else {
-                SummaryCheck::Read
-            };
+        if let Some(retained) = self.filters.get(content) {
+            return retained
+                .summary
+                .decision(probes)
+                .map_or(SummaryCheck::Read, SummaryCheck::Decided);
         }
 
         let bytes = Builder::bytes_for(content.size);
@@ -183,11 +160,13 @@ impl Summaries {
                 .filters
                 .remove(&oldest)
                 .expect("search summary present");
-            self.bytes -= evicted.bytes();
+            self.bytes -= evicted.summary.bytes();
+            self.dirty.remove(evicted.sequence);
         }
         self.bytes += bytes;
         self.order.push_back(content);
-        self.filters.insert(content, summary);
+        let sequence = self.dirty.record(content);
+        self.filters.insert(content, Retained { summary, sequence });
     }
 
     fn fits(&self, bytes: usize) -> bool {

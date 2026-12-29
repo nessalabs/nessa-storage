@@ -1,9 +1,22 @@
 const GRAM_BYTES: usize = 5;
 const GRAM_MASK: u64 = (1 << (GRAM_BYTES * 8)) - 1;
-const MAX_PROBES: usize = 16;
+const MAX_GRAM_PROBES: usize = 16;
+const MAX_BIGRAM_PROBES: usize = 5;
 const MAX_WORDS: usize = 256 * 1024 / size_of::<u64>();
+const BYTE_WORDS: usize = 256 / u64::BITS as usize;
+const MAX_BIGRAM_WORDS: usize = 512 / size_of::<u64>();
+const GRAM_WORDS_PER_BIGRAM_WORD: usize = 7;
 
-pub(super) struct Probes(Vec<Probe>);
+pub(super) struct Probes(ProbeSet);
+
+enum ProbeSet {
+    Byte(u8),
+    Sequence {
+        required: [u64; BYTE_WORDS],
+        bigrams: Vec<Probe>,
+        grams: Vec<Probe>,
+    },
+}
 
 struct Probe {
     word: u32,
@@ -11,7 +24,7 @@ struct Probe {
 }
 
 impl Probe {
-    fn new(gram: u64) -> Self {
+    fn gram(gram: u64) -> Self {
         let hash = (gram ^ (gram >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
         let hash = (hash ^ (hash >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
         let hash = hash ^ (hash >> 31);
@@ -23,45 +36,99 @@ impl Probe {
         }
     }
 
+    fn bigram(pair: u16) -> Self {
+        let pair = u32::from(pair);
+        let hash = (pair ^ (pair << 7)).wrapping_mul(0x9e37_79b1);
+        let hash = hash ^ (hash >> 16);
+        Self {
+            word: hash,
+            bits: (1 << (hash & 63)) | (1 << ((hash >> 6) & 63)),
+        }
+    }
+
     fn index(&self, words: usize) -> usize {
         ((u64::from(self.word) * words as u64) >> 32) as usize
+    }
+
+    fn missing(&self, words: &[u64]) -> bool {
+        words[self.index(words.len())] & self.bits != self.bits
+    }
+
+    fn mark(&self, words: &mut [u64]) {
+        words[self.index(words.len())] |= self.bits;
     }
 }
 
 impl Probes {
     pub(super) fn new(needle: &[u8]) -> Self {
-        let windows = needle.windows(GRAM_BYTES);
-        let count = windows.len();
-        if count <= MAX_PROBES {
-            return Self(windows.map(Self::probe).collect());
+        if let [byte] = needle {
+            return Self(ProbeSet::Byte(*byte));
         }
-        Self(
-            (0..MAX_PROBES)
-                .map(|sample| {
-                    let start = sample * (count - 1) / (MAX_PROBES - 1);
-                    Self::probe(&needle[start..start + GRAM_BYTES])
-                })
-                .collect(),
-        )
+
+        let mut required = [0; BYTE_WORDS];
+        for &byte in needle {
+            required[byte_word(byte)] |= byte_bit(byte);
+        }
+        Self(ProbeSet::Sequence {
+            required,
+            bigrams: Self::sample(needle, 2, MAX_BIGRAM_PROBES, |pair| {
+                Probe::bigram(u16::from_be_bytes([pair[0], pair[1]]))
+            }),
+            grams: Self::sample(needle, GRAM_BYTES, MAX_GRAM_PROBES, |bytes| {
+                Probe::gram(bytes.iter().fold(0, |gram, &byte| roll(gram, byte)))
+            }),
+        })
     }
 
-    fn probe(bytes: &[u8]) -> Probe {
-        Probe::new(bytes.iter().fold(0, |gram, &byte| roll(gram, byte)))
+    fn sample(
+        needle: &[u8],
+        width: usize,
+        limit: usize,
+        probe: impl Fn(&[u8]) -> Probe,
+    ) -> Vec<Probe> {
+        let windows = needle.windows(width);
+        let count = windows.len();
+        if count <= limit {
+            return windows.map(probe).collect();
+        }
+        (0..limit)
+            .map(|sample| {
+                let start = sample * (count - 1) / (limit - 1);
+                probe(&needle[start..start + width])
+            })
+            .collect()
     }
 }
 
-pub(super) struct Summary(Box<[u64]>);
+pub(super) struct Summary(pub(super) Box<[u64]>);
 
 impl Summary {
     pub(super) fn bytes(&self) -> usize {
         size_of_val(self.0.as_ref())
     }
 
-    pub(super) fn excludes(&self, probes: &Probes) -> bool {
-        probes.0.iter().any(|probe| {
-            let word = self.0[probe.index(self.0.len())];
-            word & probe.bits != probe.bits
-        })
+    pub(super) fn decision(&self, probes: &Probes) -> Option<bool> {
+        let (bytes, filters) = self.0.split_at(BYTE_WORDS);
+        match &probes.0 {
+            ProbeSet::Byte(byte) => Some(bytes[byte_word(*byte)] & byte_bit(*byte) != 0),
+            ProbeSet::Sequence {
+                required,
+                bigrams,
+                grams,
+            } => {
+                if bytes
+                    .iter()
+                    .zip(required)
+                    .any(|(seen, need)| seen & need != *need)
+                {
+                    return Some(false);
+                }
+                let (short_filter, long_filter) = filters.split_at(bigram_words(filters.len()));
+                let excluded = grams.iter().any(|probe| probe.missing(long_filter))
+                    || bigrams.iter().any(|probe| probe.missing(short_filter));
+                excluded.then_some(false)
+            }
+        }
     }
 }
 
@@ -79,7 +146,11 @@ impl Builder {
     fn words_for(size: u64) -> usize {
         let windows = size.saturating_sub(GRAM_BYTES as u64 - 1);
         let words = windows.div_ceil(3 * size_of::<u64>() as u64);
-        words.clamp(1, MAX_WORDS as u64) as usize
+        let grams = words.clamp(1, (MAX_WORDS - BYTE_WORDS - MAX_BIGRAM_WORDS) as u64) as usize;
+        let bigrams = grams
+            .div_ceil(GRAM_WORDS_PER_BIGRAM_WORD)
+            .min(MAX_BIGRAM_WORDS);
+        BYTE_WORDS + bigrams + grams
     }
 
     pub(super) fn new(size: u64) -> Self {
@@ -92,17 +163,23 @@ impl Builder {
 
     pub(super) fn extend(&mut self, bytes: &[u8]) {
         let (prefix, rest) = bytes.split_at(self.needed.min(bytes.len()));
-        self.needed -= prefix.len();
+        let (presence, filters) = self.summary.0.split_at_mut(BYTE_WORDS);
+        let (bigrams, grams) = filters.split_at_mut(bigram_words(filters.len()));
         let mut gram = self.gram;
         for &byte in prefix {
             gram = roll(gram, byte);
+            presence[byte_word(byte)] |= byte_bit(byte);
+            if self.needed < GRAM_BYTES - 1 {
+                Probe::bigram(gram as u16).mark(bigrams);
+            }
+            self.needed -= 1;
         }
 
-        let words = self.summary.0.len();
         for &byte in rest {
             gram = roll(gram, byte);
-            let probe = Probe::new(gram);
-            self.summary.0[probe.index(words)] |= probe.bits;
+            presence[byte_word(byte)] |= byte_bit(byte);
+            Probe::bigram(gram as u16).mark(bigrams);
+            Probe::gram(gram).mark(grams);
         }
         self.gram = gram;
     }
@@ -110,6 +187,20 @@ impl Builder {
     pub(super) fn finish(self) -> Summary {
         self.summary
     }
+}
+
+fn bigram_words(filters: usize) -> usize {
+    filters
+        .div_ceil(GRAM_WORDS_PER_BIGRAM_WORD + 1)
+        .min(MAX_BIGRAM_WORDS)
+}
+
+fn byte_word(byte: u8) -> usize {
+    usize::from(byte >> 6)
+}
+
+fn byte_bit(byte: u8) -> u64 {
+    1 << (byte & 63)
 }
 
 fn roll(gram: u64, byte: u8) -> u64 {

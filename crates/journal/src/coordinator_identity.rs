@@ -65,6 +65,8 @@ impl FileJournal {
         if !same_record(&record.metadata, &fs::symlink_metadata(path)?) {
             return Err(invalid("coordinator identity changed while syncing"));
         }
+        self.search
+            .bind(&self.identity, &record.id, record.metadata);
         Ok(record.id)
     }
 }
