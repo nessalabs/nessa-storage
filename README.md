@@ -93,9 +93,27 @@ Use `--socket PATH` to override the environment for one command. Paths are relat
 
 Success exits with 0. An empty search exits with 1. Direct command errors exit with 2 and write diagnostics to stderr. Check status before trusting streamed output. A failed command may have emitted a partial result. An interrupted put can have taken effect. Inspect the file before deciding whether to try again. A successful put has reached publication.
 
+The coordinator builds summaries of verified files during search. Later searches can rule out files without downloading them again. A short term (under five bytes), a common term or an evicted summary can still require a full scan. Restarting the coordinator drops this index. The [benchmark](docs/design.md#indexed-search-and-sessions) separates first use, new terms and exact repeats.
+
+### Keep an agent connection open
+
+Use `nessa-storage session` for a series of commands over the same private socket. Set `NESSA_SOCKET` as above or pass `--socket PATH`. Send one JSON object per line.
+
+```sh
+nessa-storage session <<'REQUESTS'
+{"op":"ls"}
+{"op":"search","text":"review pending"}
+{"op":"cat","path":"notes.txt","offset":0,"length":16}
+REQUESTS
+```
+
+Search accepts a `paths` array and listing accepts a directory `path`. Both default to the root. Reads return chunks such as `{"hex":"6869"}`. Send `{"op":"put","path":"todo.txt","text":"review pending","create_only":true}` to create a file. A put accepts exactly one of `text` or `hex` and up to 1 MiB of decoded bytes. Omit `create_only` to allow replacement.
+
+Read through `{"done":true}` for each command, including a search with no matches. Commands run sequentially. Each sees a fresh view. A failure ends the session with status 2 and a diagnostic on stderr. Discard partial output if you see `{"done":false}` or lose the stream before success. A write might already have taken effect. Check its state before retrying. The coordinator closes an idle session after 60 seconds. Start a new session to resume.
+
 ### Reuse verified bytes on Linux
 
-Use `project attach --cache-mib 256 "$NESSA_SOCKET" "$HOME/live-project"` to give one client up to 256 MiB of anonymous kernel pages. The default is 0 and the maximum is 1,024 MiB. This uses memory and may use swap. The client keeps no persistent download directory. A cache hit after reopening a file still requires the coordinator to check the handle and generation. The optional read delegations above are separate. A small budget can be ineffective when a scan exceeds it.
+Use `project attach --cache-mib 256 "$NESSA_SOCKET" "$HOME/live-project"` to give one client up to 256 MiB of anonymous kernel pages. The default is 0 and the maximum is 1,024 MiB. This uses memory and may use swap. The client keeps no persistent download directory. A cache hit after reopening a file still requires the coordinator to check the handle and generation. The optional read delegations above are separate. When space runs out, the client admits new ranges less often to keep some earlier reads through a scan. Large sweeps can still evict all useful entries.
 
 ### Work on a writable fork
 
@@ -204,6 +222,24 @@ The [project test](scripts/project-smoke.py) checks two real Linux mounts, histo
 
 See [read semantics, design references and performance experiments](docs/design.md) for how the reader works and what to measure next.
 
+## Check an object storage provider
+
+`./scripts/floci.sh test` runs the synthetic checks locally. For a live check, use an existing **disposable, dedicated bucket** and short-lived credentials scoped to it. The probe creates small objects, reads and conditionally deletes them. Requests, traffic and retained versions may incur charges. Use a bucket without retention policies. Never use a project bucket.
+
+| `NESSA_S3_PROVIDER` | `AWS_ENDPOINT_URL` | Addressing in the probe |
+| --- | --- | --- |
+| `railway` | `https://t3.storageapi.dev` | Virtual host, current buckets with dot-free names |
+| `r2` | `https://<account-id>.r2.cloudflarestorage.com` | Path |
+| `b2` | `https://s3.<region>.backblazeb2.com` | Path |
+
+Set those variables, `AWS_REGION`, `NESSA_S3_SCRATCH_BUCKET`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and, if applicable, `AWS_SESSION_TOKEN` through your secret manager. Use the provider's signing region. Run one provider at a time.
+
+```sh
+NESSA_S3_ALLOW_SCRATCH_WRITES=1 just test providers
+```
+
+The [probe](crates/s3/tests/providers.rs) races two create-only writes, retries the winner, checks listing, reads with matching and stale validators and checks cleanup. If a request fails or the version is uncertain, inspect the scratch bucket for leftover versions under `nessa-storage-conformance/`. The probe never provisions a live bucket. Passing covers the tested operations only. The project client currently uses path-style addressing for custom endpoints. A virtual-host check alone cannot establish mount support for [current Railway buckets](https://docs.railway.com/storage-buckets).
+
 ## Development
 
 Use Python 3.11+, [uv](https://docs.astral.sh/uv/), Git, curl and shasum alongside the build prerequisites. The bootstrap installs pinned versions of `just`, `cargo-nextest` and `spec-test` under your user account. It replaces those three commands in `~/.local/bin`. These tools are for development only.
@@ -224,6 +260,7 @@ just test unit
 | `just bench scale` | Compare 10,000 generated files on native disk and FUSE, including verified traversal, writes, sync and remount |
 | `just bench projects` | Compare release-mode FUSE with native disk using the same 8 MiB file and 4 KiB edits on Linux with Floci |
 | `just test projects` | Run the two-writer FUSE test with isolated Floci |
+| `just test providers` | [Probe one explicitly configured live scratch bucket](#check-an-object-storage-provider). Excluded from `all`. |
 | `just test coordinated` | Check directory snapshots, metadata, streaming, lock behavior, disconnection and crash recovery with two Linux mounts and isolated Floci |
 | `just bench coordinated` | Compare directory listings, nested path checks, recursive content searches, sequential and repeated reads, competing writes and syncs with native ext4 on Linux |
 | `just test integration` | Run kernel, S3, media and project tests |

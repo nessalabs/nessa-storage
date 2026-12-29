@@ -67,19 +67,21 @@ The first writer conditionally creates a 33-byte marker. It contains the indepen
 
 The server acknowledges linked edits after journal persistence. Publication runs about every 500 ms plus work time. File or directory `fsync` waits for publication. Avoid relying on `syncfs` for this. A journal failure stops the authority until replay. A synchronous write that reaches the journal and then fails publication ends that session. Other clients can inspect the staged bytes. A dropped connection releases advisory locks when detected. An exclusive-create lock file stays linked until deletion.
 
-Direct I/O and zero metadata timeouts keep the kernel out of read validation. The coordinator orders selection of a live read under its operation lock. It releases that lock for the selected file fetch and remote publication. Other operations, including some metadata lookups and journal writes, can still hold the lock during I/O. One connection handles one request at a time. Heartbeats run every three seconds and an idle connection expires after twelve. The server admits up to 32 connections, 1,024 simultaneous handles and eight distinct pinned directory snapshots. Limits protect server memory and thread counts. A full directory can be streamed in windows of 256 rows. The [feature plan](../design/features/storage/coordination.md) lists costs and failure cases.
+Direct I/O and zero metadata timeouts keep the kernel out of read validation. The coordinator orders selection of a live read under its operation lock. It releases that lock for the selected file fetch and remote publication. Other operations, including some metadata lookups and journal writes, can still hold the lock during I/O. One connection handles one request at a time. Mount heartbeats run every three seconds and an idle mount connection expires after twelve. Direct sessions have their own [idle timeout](#indexed-search-and-sessions). The server admits up to 32 connections, 1,024 simultaneous handles and eight distinct pinned directory snapshots. Limits protect server memory and thread counts. A full directory can be streamed in windows of 256 rows. The [feature plan](../design/features/storage/coordination.md) lists costs and failure cases.
 
 ### Direct commands, writable forks and validated Linux pages
 
-The [agent CLI](../README.md#use-a-live-project-without-a-mount) can search beside the coordinator. A search needs one socket connection and returns only matching paths. Clients do not need to download every candidate file. A [writable fork](../README.md#work-on-a-writable-fork) keeps the selected history available to ordinary filesystem tools. The [plan and scenarios](../design/features/storage/direct.md) cover the limits and failure modes.
+The [agent CLI](../README.md#use-a-live-project-without-a-mount) can search beside the coordinator. A search uses a dedicated or shared session socket and returns only matching paths. Clients do not need to download every candidate file. A [writable fork](../README.md#work-on-a-writable-fork) keeps the selected history available to ordinary filesystem tools. The [plan and scenarios](../design/features/storage/direct.md) cover the limits and failure modes.
 
-**Direct search.** Select one live view, then walk ordered pages outside writer admission. Bound the index scan by the requested directory. An unrelated failing page beyond that range shouldn't break a scoped search. Use a [linear byte matcher](https://doi.org/10.1137/0206024) across chunk boundaries and verify through EOF before caching a new decision. Include hidden and binary files. Keep decisions for two exact queries, keyed within each query by size, digest and whole-file or chunked representation. Recheck the chunk layout and pending bytes. Resolve visible names again for every query. A directory rename does not require a cache update. A first search for another literal can still read every file.
+**Direct search.** Select one live view, then walk ordered pages outside writer admission. Bound the index scan by the requested directory. An unrelated failing page beyond that range shouldn't break a scoped search. Use a [linear byte matcher](https://doi.org/10.1137/0206024) across chunk boundaries and verify through EOF before caching a new decision. Include hidden and binary files. Keep decisions for two exact queries, keyed within each query by size, digest and whole-file or chunked representation. Recheck the chunk layout and pending bytes. Resolve visible names again for every query. A directory rename does not require a cache update. The [incremental index](#indexed-search-and-sessions) can skip files on a new literal.
 
 **Writable copies.** A name and base revision identify one fork under a reserved S3 prefix. A read at or below the base uses the parent's immutable history. All newer reads and writes use the fork. An empty fork opens at its base. Check that base at startup and refuse records with invalid revision order. A fork shares existing chunks and index pages, owns its own write claim and journals under its own identity. Parent and child can write the same revision number without selecting each other's data. Protect every referenced parent revision from deletion.
 
 **Live cache.** Linux starts [FUSE entry timeouts](https://github.com/torvalds/linux/blob/v7.0/fs/fuse/dir.c#L281-L302) when it processes a reply. A suspended reader could install a stale result after permission expired. The writable mount therefore retains direct I/O and zero metadata timeouts. An optional per-connection [memfd](https://man7.org/linux/man-pages/man2/memfd_create.2.html) keeps candidate ranges in anonymous kernel pages. This avoids a persistent disk cache. It still consumes memory, can use swap and requires FUSE calls. A reopened file must validate the current handle and generation before reusing bytes. The cache can safely satisfy a smaller read from one larger confirmed range. It never splices across generations. It can skip caching if file-size limits or backing I/O prevent allocation. We exercised five reopens with a 1 MiB process file-size limit and a 32 MiB requested cache. Avoid changing the process limit during allocation.
 
 #### Same-host search comparison
+
+These earlier runs measured exact-query caching before [content filters and persistent sessions](#indexed-search-and-sessions).
 
 We used the [same checkout and tools](#search-timings-on-the-same-checkout) as the earlier snapshot study and verified all 14,387 files, directory names, executable bits and Git blob IDs against ext4. The direct CLI ran a case-sensitive literal query over the same two directories and another over the full tree. Every run had to return the same 40 and 6,301 paths respectively. The direct CLI implements neither Git tracking rules nor arbitrary regular expressions.
 
@@ -127,6 +129,52 @@ Each remote path added nine revision objects with a median size of about 151 KB 
 Two Linux hosts used a coordinated fork with 8 MiB of pages per client. We checked same-size overwrites in both directions between direct commands and mounted files, including a descriptor held open, cached search decisions, a refused exclusive create, and a ranged read. A paused reader resumed after a peer changed the size and mode. Rename, replacement, unlink, name reuse and twelve replacement rounds preserved descriptor and listing behavior.
 
 We held a revision upload and paused the emulator, then acknowledged a rename, mode change, truncate and 4,476 new bytes. Both the direct client and peer mount saw the pending bytes. After killing the coordinator the disconnected client received I/O errors and its direct command failed. We confirmed the old stored bytes before replay. Both hosts recovered the exact file and mode. Directory sync and a direct object-store read confirmed publication. The parent remained at revision 9. This checks process failure with the journal disk intact. It does not simulate loss of that disk or simultaneous storage failures.
+
+### Indexed search and sessions
+
+The [search plan](../design/features/storage/indexed.md) adds per-content byte summaries, scan-resistant admission and [agent sessions](../README.md#keep-an-agent-connection-open). Search builds each filter while reading a file for an exact decision. Five consecutive bytes update three bits in one word. A missing bit in any sampled window rules out that literal. A possible match still needs verification. Short terms, saturated filters and uncached files can require a full read. An exact answer remains reusable for the same query and content. This coordinator-local index has no rebuild job, writes or persistent footprint. It costs up to 60 MiB of filter payload plus metadata and active builders. It disappears on restart.
+
+#### Time and transfer for literal searches
+
+We compared release builds against [the previous implementation](https://github.com/nessalabs/nessa-storage/commit/2985f1c2701e9cd8ad547eeca90cb900ac584feb) on one four-vCPU Linux host using the same tree of 14,387 files, 2,167 directories and 182,631,278 bytes. We excluded three symbolic links. A separate manifest check verified paths, Git blob IDs and executable bits. We compared every result set against a byte-by-byte file search and ripgrep on ext4. The native command used `rg --no-config -j 2 --no-ignore --hidden --no-mmap --text -l -0 -F -- "$term" .`. The direct command used `nessa-storage search --null -- "$term"`. Caller, coordinator and mount each had a separate CPU affinity. Both commands include process startup and collecting and sorting paths.
+
+We alternated which build ran first across four pairs of fresh coordinators. Each ran the same full-tree query, three repeats, then five previously unseen literals. The table gives median elapsed milliseconds, with five runs per term on the native filesystem. Fresh means empty application search state. The ext4 and Floci storage layers could both have warm OS pages. A separate loopback counter measured range and suffix GET bodies from Floci, excluding startup, headers and other traffic. Transfer is in decimal MB. The first command included building filters. An exact repeat skipped all object reads in both builds.
+
+| Query | Matching files | Native ms | Previous ms | Indexed ms | Previous MB | Indexed MB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| First full search | 6,301 | 124 | 1,681 | 1,869 | 194.98 | 194.98 |
+| Same query again | 6,301 | 124 | 17.6 | 17.7 | 0 | 0 |
+| New term | 157 | 111 | 1,728 | 149 | 191.41 | 17.73 |
+| New rare term | 46 | 104 | 1,976 | 72 | 191.41 | 6.16 |
+| New absent term | 0 | 106 | 1,735 | 21 | 191.41 | 0 |
+| New common term | 3,417 | 114 | 1,427 | 952 | 191.41 | 126.96 |
+| New two-byte term | 5,595 | 117 | 1,439 | 1,471 | 191.41 | 191.41 |
+
+The first search took about 11% longer. Median coordinator CPU time rose from 0.72 to 1.05 seconds. Peak coordinator RSS in the unmetered sequence rose from about 75 to 130 MiB. For the 46-match search, coordinator CPU fell from about 865 to 35 ms and the new build needed 36 GETs. Broad queries still spend much of their time reading and checking candidates.
+
+Across 21 distinct new full-tree terms after the first search, the previous build fetched 4,019,528,163 bytes in 24,507 GETs. The indexed build fetched 1,399,887,998 bytes in 8,402 GETs, a 65% reduction in payload on this mix. Median transfer fell from 191.41 to 58.96 MB. These totals exclude the initial scan and exact repeats. They measure object reads inside a local emulator. They cannot predict a provider bill. In a separate run the next full-tree query fetched only eight bytes after creating an eight-byte file and again after replacing it with different bytes of the same length. Each put incurred around 20 KB of additional metadata reads.
+
+#### Writable mounts and memory pressure
+
+Full-tree ripgrep on a live mount still opens and reads the files. It cannot pass its query to the coordinator. We kept the same zero live metadata timeouts, read delegation option and validation requirements in both builds. Each mount started fresh. The following counts are from a separate metered run, with one immediate repeat of the 6,301-match query.
+
+| Anonymous pages | Previous repeat GETs | New repeat GETs | Previous MB | New MB |
+| --- | ---: | ---: | ---: | ---: |
+| 8 MiB | 1,536 | 1,497 | 243.15 | 237.12 |
+| 32 MiB | 1,530 | 1,327 | 243.88 | 201.79 |
+| 256 MiB | 0 | 0 | 0 | 0 |
+
+In two unmetered rounds in opposite build order, first scans at 32 MiB took 11.90 and 15.02 seconds with admission, versus 19.13 and 13.07 seconds previously. Median repeat times across five runs were 10.88 and 16.71 seconds respectively. The client still made about 488,000 read system calls per repeated scan. Even when a 256 MiB cache eliminated GETs, the metered repeat took 10.74 seconds. Reducing remote bytes alone cannot close the gap with ext4.
+
+Treat timing differences as estimates. Host speed varied sharply. We hardened JSON input handling after the paired comparison and reran the result checks. Transfer counts matched for the same direct query sequence. In that separate run, the first mounted scan took 43 seconds and repeats about 16 seconds. The direct first search took 3.35 seconds and the repeat median was 26 ms.
+
+#### Session latency and recovery
+
+Using identical JSON path output for a 157-match query, we alternated one-shot and persistent clients for 11 warm calls each. Median times were 22.7 and 21.4 ms on one machine. Across two Linux hosts with a private authenticated relay they were 287 and 73 ms. Both clients parsed and compared all paths. The persistent client reused its connection and process. A new handshake over a different network will have different costs.
+
+A session stayed open while a peer edited, renamed, unlinked and replaced files. We checked positive and negative results, equal-size writes, an open descriptor, an interrupted reader and twelve replacement rounds. We blocked a revision upload, paused Floci and journaled a rename, mode change and 4,476 bytes. Both clients saw the pending state. After killing the coordinator, the open session, a new direct command and the disconnected mount refused reads. Floci still held the older bytes before recovery. After replay both hosts agreed on the file, permissions and content. A fresh session returned the recovered result. Directory sync and a store read confirmed the exact bytes, with the parent still at revision 9. This covers process loss with an intact journal disk.
+
+The [provider checks](../README.md#check-an-object-storage-provider) passed on the pinned Floci emulator. The retry scenario reissues a conditional creation after success and keeps the receipt for validation and safe cleanup. It simulates the retry decision without dropping a network packet. The separate crash test interrupted a real upload to the emulator. Live provider behavior, billing, host disk loss and native macOS performance remain unverified.
 
 ### Live searches and read-only snapshots
 
@@ -601,4 +649,4 @@ The first two-machine run, before removing redundant polling requests and an ext
 
 Follow the [dependency review standard](../CODING_STANDARDS.md#dependency-review) for additions and upgrades.
 
-The S3 client uses the official AWS SDK for Rust and Smithy libraries. The mount uses [fuser](https://github.com/cberner/fuser) 0.19 for compatibility with the macFUSE interface on macOS 14. The CLI uses the same locked nix and signal-hook crates as the mount for kernel peer checks, socket polling, elapsed time and shutdown. The existing nix resource feature supplies the process file-size limit check for optional page backing. The journal uses the existing libc binding for private file handling. No new third-party package was added for coordination. The Swift launcher uses system frameworks. Floci, FFmpeg and boto3 are test tools.
+The S3 client uses the official AWS SDK for Rust and Smithy libraries. The mount uses [fuser](https://github.com/cberner/fuser) 0.19 for compatibility with the macFUSE interface on macOS 14. The CLI uses the same locked nix and signal-hook crates as the mount for kernel peer checks, socket polling, elapsed time and shutdown. The JSON Lines client uses the already locked [Serde](https://serde.rs/) derive support to validate field names, duplicate keys and value types. This adds a direct dependency to the CLI without adding a package to the lockfile. The existing nix resource feature supplies the process file-size limit check for optional page backing. The journal uses the existing libc binding for private file handling. No new third-party package was added for coordination. The Swift launcher uses system frameworks. Floci, FFmpeg and boto3 are test tools.

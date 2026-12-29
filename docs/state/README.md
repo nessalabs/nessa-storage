@@ -5,8 +5,12 @@ kind: system
 status: implemented
 summary: Clients use direct commands or filesystem mounts to access live projects, isolated forks, published snapshots and individual objects.
 parent: null
-sourceRevision: "e6b187022e6f167c65ca8a80665a1bca4ee86856"
+sourceRevision: "59b320ae2fc1411b347f0bcb57048bd296c918fe"
 sources:
+  - crates/cli/src/direct/session.rs
+  - crates/project/src/coordinated/cache/admission.rs
+  - crates/project/src/coordinated/direct/scan/summary.rs
+  - design/features/storage/indexed.md
   - crates/cli/src/direct.rs
   - crates/cli/src/project/link/direct.rs
   - crates/cli/src/project/link/pages/linux.rs
@@ -53,7 +57,7 @@ diagramLinks:
 
 # Nessa Storage
 
-The command runner handles a single operation. The macOS launcher starts a mount command and observes it. Other applications use normal file operations.
+The command runner can handle a single operation or a sequence in an agent session. The macOS launcher starts a mount command and observes it. Other applications use normal file operations.
 
 ```mermaid card=map
 flowchart LR
@@ -64,7 +68,7 @@ flowchart LR
     Reader --> S3[S3 range source]
     CLI -->|Independent mount| Projects[Project workspace]
     CLI -->|Snapshot| Fixed[Read-only revision]
-    CLI -->|Search, list, read or put| Direct[One command per connection]
+    CLI -->|Search, list, read or put| Direct[One command or sequential session]
     Direct --> Owner
     CLI -->|Attach| Client[Live mount]
     Client -->|Same open handle| Range[Read cache]
@@ -90,7 +94,7 @@ flowchart LR
 
 ## Access a project
 
-[Direct commands](projects.md#direct-commands) and live mounts share the same coordinator. An agent can inspect a directory, stream bytes, find literal matches or replace a small file without starting FUSE. A [writable fork](projects.md#writable-forks) uses its own history above an immutable base. Choose its write mode independently.
+[Direct commands](projects.md#direct-commands) and live mounts share the same coordinator. An agent can inspect a directory, stream bytes, find literal matches or replace a small file without starting FUSE. Each command selects the current view. The coordinator can use a verified byte summary to rule out a file for a new search. A [writable fork](projects.md#writable-forks) uses its own history above an immutable base. Choose its write mode independently.
 
 ## Mount a project
 

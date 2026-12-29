@@ -5,8 +5,15 @@ kind: statechart
 status: implemented
 summary: Direct clients and mounts share a coordinator. Independent mounts exchange revisions. A writable fork starts at an immutable parent revision.
 parent: storage
-sourceRevision: "e6b187022e6f167c65ca8a80665a1bca4ee86856"
+sourceRevision: "59b320ae2fc1411b347f0bcb57048bd296c918fe"
 sources:
+  - crates/cli/src/direct/session.rs
+  - crates/project/src/coordinated/cache/admission.rs
+  - crates/project/src/coordinated/direct/scan/summary.rs
+  - design/features/storage/indexed.md
+  - crates/cli/src/direct/session/tests.rs
+  - crates/project/src/coordinated/direct/scan/tests/index.rs
+  - crates/project/src/coordinated/direct/scan/cache/tests.rs
   - crates/cli/src/direct.rs
   - crates/cli/src/direct/tests.rs
   - crates/cli/src/main.rs
@@ -231,11 +238,11 @@ The [scenarios](../../design/features/storage/coordination.md) cover admission, 
 
 ## Direct commands
 
-A [direct client](../../crates/cli/src/direct.rs) uses one private connection for one command. The [server](../../crates/cli/src/project/link/direct.rs) checks the peer, request type, paths and limits. A listing, search or read selects one immutable view of the coordinator's working state. An edit made during that call becomes visible to a subsequent command. Search checks current paths on every invocation. It reuses a decision only for matching file content and the exact same byte query.
+A [direct client](../../crates/cli/src/direct.rs) opens a private socket for one command or a [sequence of JSON Lines requests](../../crates/cli/src/direct/session.rs). The [server](../../crates/cli/src/project/link/direct.rs) checks the peer, request type, paths and limits. A listing, search or read selects one immutable view of the coordinator's working state. An edit made during that call becomes visible to a subsequent command. Search checks current paths on every invocation. An exact answer requires matching content and query bytes. An [in-memory summary](../../crates/project/src/coordinated/direct/scan/summary.rs) for the same verified content can rule out a different query. Otherwise the matcher checks the bytes. Only a complete verified file can supply a new summary. Eviction or restart loses the summary.
 
 ```mermaid card=lifecycle title="Direct command"
 stateDiagram-v2
-    [*] --> Checking: open private connection
+    [*] --> Checking: negotiate one command or a session
     Checking --> Refused: bad request or session
     Checking --> Reading: select live view
     Reading --> Reading: send results or progress
@@ -250,7 +257,8 @@ stateDiagram-v2
     Failed --> [*]: discard partial results
     Refused --> [*]
     Uncertain --> [*]: inspect before retry
-    Complete --> [*]
+    Complete --> Checking: session receives next command
+    Complete --> [*]: one-shot, EOF or idle expiration
     class Checking start
     class Reading,Staged working
     class Waiting waiting
@@ -259,7 +267,7 @@ stateDiagram-v2
     class Complete done
 ```
 
-The caller must check the final status. A long scan sends progress when it reaches a checkpoint. A single blocked interval can still exceed the 60-second wait for a reply. A disconnected client cannot assume a put failed. A confirmed put changes the existing inode in place, preserves executable status and reaches the same publication barrier as a synchronous write. The [put tests](../../crates/project/tests/coordinated/direct/put_tests.rs) include a replacement while waiting for recall. The [socket tests](../../crates/cli/src/project/link/direct/tests.rs) cover interruptions and malformed results.
+The caller must check the final status. On a session the first reply to each command must acknowledge its sequence number. This identifies the command and carries no durability guarantee. Any failure ends the session. The server closes it after 60 seconds idle between commands. A long scan sends progress when it reaches a checkpoint. A single blocked interval can still exceed the 60-second wait for a reply. A disconnected client cannot assume a put failed. A confirmed put changes the existing inode in place, preserves executable status and reaches the same publication barrier as a synchronous write. The [put tests](../../crates/project/tests/coordinated/direct/put_tests.rs) include a replacement while waiting for recall. The [socket tests](../../crates/cli/src/project/link/direct/tests.rs) cover interruptions and malformed results.
 
 ## Live reads and publication
 
@@ -352,7 +360,7 @@ The [S3 adapter](../../crates/s3/src/project/fetch.rs) groups missing immutable 
 
 ### Validating anonymous pages
 
-On Linux the attached client can keep file bytes in a bounded [anonymous file](../../crates/cli/src/project/link/pages/linux.rs). Each open still goes through the coordinator. A matching saved range supplies a candidate generation. A live confirmation for the current handle and size permits reuse. A new generation returns new bytes. A failed cache read falls back to the regular read. A failed connection discards the cache. A second entry never inherits the first entry's permission. See [cache validation](../../crates/project/src/coordinated/cache/tests/pages.rs) and the [storage limits](../../crates/cli/src/project/link/pages/linux/tests.rs).
+On Linux the attached client can keep file bytes in a bounded [anonymous file](../../crates/cli/src/project/link/pages/linux.rs). Under byte or entry pressure the [admission policy](../../crates/project/src/coordinated/cache/admission.rs) throttles new insertions by size class. A replacement invalidates the old range even if insertion fails. Each open still goes through the coordinator. A matching saved range supplies a candidate generation. A live confirmation for the current handle and size permits reuse. A new generation returns new bytes. A failed cache read falls back to the regular read. A failed connection discards the cache. A second entry never inherits the first entry's permission. See [cache validation](../../crates/project/src/coordinated/cache/tests/pages.rs) and the [storage limits](../../crates/cli/src/project/link/pages/linux/tests.rs).
 
 ### Read permission
 
