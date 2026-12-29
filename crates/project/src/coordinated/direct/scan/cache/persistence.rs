@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::{MAX_FILE_BYTES, MAX_SEARCH_BATCH, SearchIndex};
 
+use super::exact::{CAPACITY, Decisions, Literal};
 use super::{Builder, Content, Fault, SearchCache, Summaries, Summary, slices};
 
 const UNPACKED_VERSION: u8 = 1;
@@ -19,6 +20,8 @@ const ROW_BYTES: usize = KEY_BYTES + 1;
 const SIGNATURE_BYTES: usize = slices::SIGNATURE_WORDS * SIZE_BYTES;
 const SUMMARY: u8 = 0;
 const SIGNATURE: u8 = 1;
+const EXACT: u8 = 2;
+const EXACT_BYTES: usize = DIGEST_BYTES + 1;
 
 #[derive(Default)]
 pub(super) struct Dirty {
@@ -56,21 +59,26 @@ impl SearchCache {
     pub(crate) fn restore(index: Option<&dyn SearchIndex>) -> Self {
         let mut summaries = Summaries::default();
         let mut slices = slices::Index::default();
+        let mut exact = Decisions::default();
         if let Some(index) = index {
+            exact = Decisions::new(CAPACITY);
             let mut valid = true;
             let result = index.visit(&mut |payload| {
                 if valid {
-                    valid = restore_batch(&mut summaries, &mut slices, payload).is_some();
+                    valid =
+                        restore_batch(&mut summaries, &mut slices, &mut exact, payload).is_some();
                 }
             });
             if result.is_err() || !valid {
                 summaries = Summaries::default();
                 slices = slices::Index::default();
+                exact = Decisions::new(CAPACITY);
             }
             summaries.dirty.enabled = true;
         }
         Self {
             summaries: Mutex::new(summaries),
+            exact: Mutex::new(exact),
             slices,
             ..Self::default()
         }
@@ -115,6 +123,7 @@ impl SearchCache {
             .dirty
             .latest;
         let slice_generation = self.slices.generation();
+        let exact_generation = self.exact.lock().expect("exact decision lock").generation();
         let mut batch = Vec::new();
         let limit = if background { 1 } else { usize::MAX };
         for _ in 0..limit {
@@ -131,15 +140,29 @@ impl SearchCache {
                 }
                 true
             });
-            if batch.is_empty() {
-                self.slices.mark_flushed(through);
-                return Ok(());
-            }
-            if index.append(&batch).is_err() {
+            let exact_through = self.exact.lock().expect("exact decision lock").pending(
+                exact_generation,
+                |literal, content, found| {
+                    if !append_key(&mut batch, content, EXACT, EXACT_BYTES) {
+                        return false;
+                    }
+                    batch.extend_from_slice(&literal.0);
+                    batch.push(u8::from(found));
+                    true
+                },
+            );
+            if !batch.is_empty() && index.append(&batch).is_err() {
                 self.background_append_failed.store(true, Ordering::Relaxed);
                 return Ok(());
             }
             self.slices.mark_flushed(through);
+            self.exact
+                .lock()
+                .expect("exact decision lock")
+                .mark_flushed(exact_through);
+            if batch.is_empty() {
+                return Ok(());
+            }
             progress()?;
             batch.clear();
         }
@@ -187,6 +210,7 @@ fn append_key(batch: &mut Vec<u8>, content: Content, tag: u8, bytes: usize) -> b
 fn restore_batch(
     summaries: &mut Summaries,
     slices: &mut slices::Index,
+    exact: &mut Decisions,
     payload: &[u8],
 ) -> Option<()> {
     let (&version, mut rows) = payload.split_first()?;
@@ -220,6 +244,17 @@ fn restore_batch(
                 };
                 let words: &[[u8; SIZE_BYTES]; slices::SIGNATURE_WORDS] = words.try_into().ok()?;
                 slices.restore(content, words.map(u64::from_le_bytes))?;
+                rows = tail;
+            }
+            EXACT => {
+                let (data, tail) = rest.split_at_checked(EXACT_BYTES)?;
+                let literal = Literal(data[..DIGEST_BYTES].try_into().ok()?);
+                let found = match data[DIGEST_BYTES] {
+                    0 => false,
+                    1 => true,
+                    _ => return None,
+                };
+                exact.restore(literal, content, found)?;
                 rows = tail;
             }
             _ => return None,

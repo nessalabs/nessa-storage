@@ -3,6 +3,8 @@ use std::cell::RefCell;
 use super::*;
 use crate::project::link::page_cache;
 
+mod admission;
+
 #[test]
 fn spec_pages_002_bounds() {
     let mut cache = MemfdPages::new_memfd(1);
@@ -13,7 +15,7 @@ fn spec_pages_002_bounds() {
     }
 
     assert_eq!(cache.entries.len(), MAX_ENTRIES);
-    assert_eq!(cache.fifo.len(), MAX_ENTRIES);
+    assert_eq!((cache.ordinary.len() + cache.protected.len()), MAX_ENTRIES);
     assert!(cache.get(0, 0, 1).is_none());
     assert_eq!(cache.get(MAX_ENTRIES as u64, 0, 1).unwrap().bytes, [42]);
     assert_eq!(
@@ -32,7 +34,7 @@ fn spec_pages_002_bounds() {
     let mut cache = MemfdPages::new(FakeFile::new(4), 4);
     cache.insert(1, 0, 5, &page(1, 5, b"ABCDE"));
     assert!(cache.get(1, 0, 5).is_none());
-    assert_eq!(cache.cursor, 0);
+    assert_eq!(cache.free.ranges().collect::<Vec<_>>(), [(0, 4)]);
 }
 
 #[test]
@@ -200,7 +202,7 @@ fn spec_admit_001_bounds() {
         let ino = turn % 13;
         let len = (turn % 7 + 1) as usize;
         cache.insert(ino, 0, len as u32, &page(turn, len as u64, &[42; 7][..len]));
-        assert!(cache.fifo.len() <= capacity);
+        assert!((cache.ordinary.len() + cache.protected.len()) <= capacity);
         assert!(cache.entries.values().map(|entry| entry.len).sum::<usize>() <= capacity);
     }
 
@@ -209,7 +211,7 @@ fn spec_admit_001_bounds() {
         cache.insert(ino, 0, 1, &page(1, 1, &[42]));
     }
     assert_eq!(cache.entries.len(), capacity);
-    assert_eq!(cache.fifo.len(), capacity);
+    assert_eq!((cache.ordinary.len() + cache.protected.len()), capacity);
 
     let mut cache = MemfdPages::new(FakeFile::new(MIB as usize), MIB);
     let contents = page(1, 1, &[42]);
@@ -217,7 +219,7 @@ fn spec_admit_001_bounds() {
         cache.insert(ino, 0, 1, &contents);
     }
     assert_eq!(cache.entries.len(), MAX_ENTRIES);
-    assert_eq!(cache.fifo.len(), MAX_ENTRIES);
+    assert_eq!((cache.ordinary.len() + cache.protected.len()), MAX_ENTRIES);
     assert!(cache.get(0, 0, 1).is_none());
     assert_eq!(cache.get(1, 0, 1).unwrap().bytes, [42]);
 }

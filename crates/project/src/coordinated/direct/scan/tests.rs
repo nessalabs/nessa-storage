@@ -6,8 +6,8 @@ mod selective;
 
 use std::collections::HashMap;
 use std::io;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use crate::coordinated::Kind;
 use crate::{

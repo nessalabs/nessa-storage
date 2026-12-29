@@ -515,7 +515,7 @@ fn spec_locality_004_duplicate() {
         chunks_blob([&parts[1..3], &parts[distinct_start..distinct_start + 2]].concat()).unwrap();
     let warm = &record[..CHUNK_BYTES];
     let shared = &record[CHUNK_BYTES..3 * CHUNK_BYTES];
-    let prefetched = &record[CHUNK_BYTES..CHUNK_BYTES + window];
+    let prefetched = &record[CHUNK_BYTES..CHUNK_BYTES + window / 4];
     let distinct = &record[distinct_start * CHUNK_BYTES..(distinct_start + 2) * CHUNK_BYTES];
     let GatedProject {
         project,
@@ -571,9 +571,10 @@ fn spec_fetch_001_sequential() {
     let requests = [
         suffix_get(&record),
         record_get(record.len(), 0, &record[..demand]),
+        record_get(record.len(), demand, &record[demand..demand + window / 2]),
     ]
     .into_iter()
-    .chain((demand..size).step_by(window).map(|start| {
+    .chain((demand + window / 2..size).step_by(window).map(|start| {
         record_get(
             record.len(),
             start,
@@ -587,7 +588,7 @@ fn spec_fetch_001_sequential() {
             &record[start..start + demand]
         );
     }
-    assert_eq!(calls.load(Ordering::Relaxed), 10);
+    assert_eq!(calls.load(Ordering::Relaxed), 11);
 }
 
 #[test]
@@ -595,7 +596,7 @@ fn sequential_read_ahead_checks_identity_and_each_new_leaf() {
     let (record, stored) = chunked_record(18, CHUNK_BYTES);
     let blob = chunked_file(&stored);
     let demand = 2 * CHUNK_BYTES;
-    let window_end = 18 * CHUNK_BYTES;
+    let window_end = demand + 8 * CHUNK_BYTES;
     let mut changed = record_get(record.len(), demand, &record[demand..window_end]);
     changed.reply.headers_mut().insert("etag", r#""changed""#);
     let mut corrupt = record[demand..window_end].to_vec();

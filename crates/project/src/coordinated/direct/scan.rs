@@ -8,7 +8,7 @@ mod summary;
 #[cfg(test)]
 mod tests;
 
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 
 use crate::content::verify_size;
 use crate::view::exclusive_start;
@@ -19,7 +19,7 @@ use super::super::{Fault, MAX_IO, WINDOW};
 use super::{DirectRequest, Item, Output};
 
 pub(crate) use cache::SearchCache;
-use cache::{Content, SummaryCheck};
+use cache::{Content, Query, SummaryCheck};
 use matcher::Matcher;
 use parallel::{Batch, Pool};
 use summary::{Builder, Probes, Summary};
@@ -139,7 +139,7 @@ impl Scope<'_> {
 struct Search<'a> {
     workspace: &'a Workspace,
     cache: &'a SearchCache,
-    query: Arc<()>,
+    query: Query,
     needle: &'a [u8],
     group_query: OnceLock<groups::Query>,
     slice_query: OnceLock<slices::Query>,
@@ -555,7 +555,7 @@ impl Search<'_> {
         if let Some(leaves) = result.built.leaves {
             self.cache.leaves.insert(leaves);
         }
-        self.cache.insert(&self.query, content, result.found);
+        self.cache.remember(&self.query, content, result.found);
         result.found
     }
 }

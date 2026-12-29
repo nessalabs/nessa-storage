@@ -1,3 +1,4 @@
+mod exact;
 mod hot;
 mod ingestion;
 mod persistence;
@@ -14,6 +15,7 @@ use crate::coordinated::cache::ByteAdmission;
 
 use super::summary::{Builder, Probes, Summary};
 use super::{Fault, leaves, slices};
+use exact::Decisions;
 use hot::Queries;
 use persistence::Dirty;
 
@@ -25,6 +27,7 @@ const SUMMARIES: usize = 16_384;
 #[derive(Default)]
 pub(crate) struct SearchCache {
     queries: Mutex<Queries>,
+    exact: Mutex<Decisions>,
     summaries: Mutex<Summaries>,
     pub(super) slices: slices::Index,
     pub(super) leaves: leaves::Index,
@@ -55,6 +58,11 @@ pub(super) enum SummaryCheck {
 struct Retained {
     summary: Summary,
     sequence: Option<u64>,
+}
+
+pub(super) struct Query {
+    hot: Arc<()>,
+    exact: exact::Literal,
 }
 
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
@@ -95,7 +103,7 @@ impl SearchCache {
     pub(super) fn can_skip_read(
         &self,
         blob: &Blob,
-        query: &Arc<()>,
+        query: &Query,
         slice_query: &slices::Query,
         probes: &Probes,
     ) -> bool {
@@ -126,25 +134,48 @@ impl SearchCache {
             .insert(content, summary);
     }
 
-    pub(super) fn query(&self, needle: &[u8]) -> Arc<()> {
-        self.queries
+    pub(super) fn query(&self, needle: &[u8]) -> Query {
+        let hot = self
+            .queries
             .lock()
             .expect("search cache lock")
-            .query(needle)
+            .query(needle);
+        Query {
+            hot,
+            exact: exact::Literal::new(needle),
+        }
     }
 
-    pub(super) fn get(&self, id: &Arc<()>, content: &Content) -> Option<bool> {
-        self.queries
+    pub(super) fn get(&self, query: &Query, content: &Content) -> Option<bool> {
+        let hot = self
+            .queries
             .lock()
             .expect("search cache lock")
-            .get(id, content)
+            .get(&query.hot, content);
+        hot.or_else(|| {
+            self.exact
+                .lock()
+                .expect("exact decision lock")
+                .get(query.exact, *content)
+        })
     }
 
-    pub(super) fn insert(&self, id: &Arc<()>, content: Content, found: bool) {
+    pub(super) fn insert(&self, query: &Query, content: Content, found: bool) {
         self.queries
             .lock()
             .expect("search cache lock")
-            .insert(id, content, found);
+            .insert(&query.hot, content, found);
+    }
+
+    pub(super) fn remember(&self, query: &Query, content: Content, found: bool) {
+        if !self
+            .exact
+            .lock()
+            .expect("exact decision lock")
+            .remember(query.exact, content, found)
+        {
+            self.insert(query, content, found);
+        }
     }
 }
 

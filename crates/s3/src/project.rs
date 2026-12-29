@@ -480,12 +480,26 @@ impl S3Project {
         Ok(body.origin)
     }
 
+    fn verify_cached_span<'a>(
+        &self,
+        span: Span,
+        bytes: &[u8],
+        sources: impl Iterator<Item = &'a Arc<[u8]>> + Clone,
+    ) -> io::Result<()> {
+        verify_span(span, bytes).inspect_err(|_| {
+            self.cache
+                .lock()
+                .expect("project cache")
+                .invalidate_batches(sources);
+        })
+    }
+
     fn cached_span(&self, span: Span, hit: Option<CacheHit>) -> io::Result<Option<Arc<[u8]>>> {
         let file: Arc<[u8]> = match hit {
             Some(CacheHit::Verified(bytes)) => return Ok(Some(bytes)),
             Some(CacheHit::Batch { bytes, range }) => {
                 let file = &bytes[range];
-                verify_span(span, file)?;
+                self.verify_cached_span(span, file, std::iter::once(&bytes))?;
                 Arc::from(file)
             }
             Some(CacheHit::Joined {
@@ -495,7 +509,7 @@ impl S3Project {
                 end,
             }) => {
                 let file = [&left[start..], &right[..end]].concat();
-                verify_span(span, &file)?;
+                self.verify_cached_span(span, &file, [&left, &right].into_iter())?;
                 file.into()
             }
             None => return Ok(None),
@@ -878,7 +892,7 @@ impl ReadBatch {
     }
 }
 
-struct SmallWindow {
+struct CachedBatch {
     batch: ReadBatch,
     origin: Arc<Origin>,
 }
@@ -899,7 +913,7 @@ enum CacheHit {
 
 struct ChunkScan {
     last: Span,
-    adjacent: bool,
+    adjacent: u32,
 }
 
 struct PageSource {
@@ -912,9 +926,9 @@ struct ProjectCache {
     pins: HashMap<u64, Weak<Origin>>,
     indices: HashMap<u64, Weak<index::S3Index>>,
     spans: LruCache<Span, Arc<[u8]>>,
-    chunk_batch: Option<ReadBatch>,
+    chunk_batch: Option<CachedBatch>,
     chunk_scan: Option<ChunkScan>,
-    small_windows: LruCache<(u64, u64), SmallWindow>,
+    small_windows: LruCache<(u64, u64), CachedBatch>,
     window_bytes: usize,
     span_bytes: usize,
     accepted_root: Option<Arc<PageRoot>>,
@@ -964,6 +978,12 @@ impl ProjectCache {
                     .map(|source| source.origin.clone())
             })
             .or_else(|| self.origins.peek(&revision).cloned())
+            .or_else(|| {
+                self.chunk_batch
+                    .as_ref()
+                    .filter(|batch| batch.batch.revision == revision)
+                    .map(|batch| batch.origin.clone())
+            })
             .or_else(|| {
                 self.small_windows
                     .iter()
@@ -1032,34 +1052,47 @@ impl ProjectCache {
         self.pages.put(descriptor, page);
     }
 
-    fn observe_read(&mut self, span: Span) -> bool {
+    fn observe_read(&mut self, span: Span) -> u64 {
         if span.size != CHUNK_BYTES as u64 {
             self.chunk_scan = None;
-            return false;
+            return 0;
         }
         if self
             .chunk_scan
             .as_ref()
             .is_some_and(|scan| scan.last == span)
         {
-            return false;
+            return 0;
         }
-        let adjacent = self.chunk_scan.as_ref().is_some_and(|scan| {
-            scan.last.revision == span.revision && scan.last.offset + scan.last.size == span.offset
-        });
-        let read_ahead = adjacent && self.chunk_scan.as_ref().is_some_and(|scan| scan.adjacent);
+        let adjacent = self
+            .chunk_scan
+            .as_ref()
+            .filter(|scan| {
+                scan.last.revision == span.revision
+                    && scan.last.offset + scan.last.size == span.offset
+            })
+            .map_or(0, |scan| (scan.adjacent + 1).min(4));
         self.chunk_scan = Some(ChunkScan {
             last: span,
             adjacent,
         });
-        read_ahead
+        match adjacent {
+            0 | 1 => 0,
+            2 => CHUNK_BATCH_BYTES / 4,
+            3 => CHUNK_BATCH_BYTES / 2,
+            _ => CHUNK_BATCH_BYTES,
+        }
     }
 
     fn get(&mut self, span: Span) -> Option<CacheHit> {
         if let Some(bytes) = self.spans.get(&span) {
             return Some(CacheHit::Verified(bytes.clone()));
         }
-        if let Some(hit) = self.chunk_batch.as_ref().and_then(|batch| batch.hit(span)) {
+        if let Some(hit) = self
+            .chunk_batch
+            .as_ref()
+            .and_then(|batch| batch.batch.hit(span))
+        {
             return Some(hit);
         }
         if span.size == 0 {
@@ -1090,16 +1123,39 @@ impl ProjectCache {
         })
     }
 
-    fn set_chunk_batch(&mut self, batch: ReadBatch) {
-        self.chunk_batch = Some(batch);
+    fn invalidate_batches<'a>(&mut self, sources: impl Iterator<Item = &'a Arc<[u8]>> + Clone) {
+        let contributed = |batch: &CachedBatch| {
+            sources
+                .clone()
+                .any(|bytes| Arc::ptr_eq(bytes, &batch.batch.bytes))
+        };
+        if self.chunk_batch.as_ref().is_some_and(contributed) {
+            self.chunk_batch = None;
+        }
+        let invalid: Vec<_> = self
+            .small_windows
+            .iter()
+            .filter(|(_, batch)| contributed(batch))
+            .map(|(key, _)| *key)
+            .collect();
+        for key in invalid {
+            let batch = self.small_windows.pop(&key).expect("invalid cache window");
+            self.window_bytes -= batch.batch.bytes.len();
+        }
+    }
+
+    fn set_chunk_batch(&mut self, batch: ReadBatch, origin: Arc<Origin>) -> io::Result<()> {
+        self.check_origin(batch.revision, &origin)?;
+        self.chunk_batch = Some(CachedBatch { batch, origin });
         self.reserve(0);
+        Ok(())
     }
 
     fn set_small_window(&mut self, batch: ReadBatch, origin: Arc<Origin>) -> io::Result<()> {
         self.check_origin(batch.revision, &origin)?;
         let key = (batch.revision, batch.offset);
         self.window_bytes += batch.bytes.len();
-        if let Some((_, evicted)) = self.small_windows.push(key, SmallWindow { batch, origin }) {
+        if let Some((_, evicted)) = self.small_windows.push(key, CachedBatch { batch, origin }) {
             self.window_bytes -= evicted.batch.bytes.len();
         }
         self.reserve(0);
@@ -1119,7 +1175,7 @@ impl ProjectCache {
         let chunk_bytes = self
             .chunk_batch
             .as_ref()
-            .map_or(0, |batch| batch.bytes.len());
+            .map_or(0, |batch| batch.batch.bytes.len());
         while self.span_bytes + chunk_bytes + self.window_bytes + bytes > CACHE_BYTES
             || self.spans.len() >= CACHED_SPANS
         {

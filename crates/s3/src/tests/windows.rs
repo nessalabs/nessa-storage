@@ -129,6 +129,7 @@ fn spec_fetch_002_reuse() {
         record.suffix(),
         paged_get(1, record_get(record.bytes.len(), 0, &window)),
         record.window(1),
+        record.get(crossing.start..WINDOW),
     ]);
 
     record.assert_read(&project, FILE, FILE);
@@ -155,7 +156,7 @@ fn spec_fetch_002_reuse() {
     assert_eq!(calls.load(Ordering::Relaxed), 3);
 
     record.assert_read(&project, crossing.start, crossing.len());
-    assert_eq!(calls.load(Ordering::Relaxed), 3);
+    assert_eq!(calls.load(Ordering::Relaxed), 4);
 }
 
 #[test]
@@ -263,7 +264,7 @@ fn spec_locality_003_crossing() {
         if wrong_revision {
             requests.extend([other.suffix(), other.window(1)]);
         }
-        requests.push(record.get(crossing.clone()));
+        requests.push(record.get(WINDOW..crossing.end));
         let (project, calls) = project_requests(requests);
         record.assert_read(&project, FILE, FILE);
         if wrong_revision {
@@ -287,18 +288,18 @@ fn spec_locality_003_corrupt() {
         record.suffix(),
         record.window(0),
         paged_get(1, record_get(record.bytes.len(), WINDOW, &right)),
+        record.get(crossing.clone()),
     ]);
 
     record.assert_read(&project, FILE, FILE);
     record.assert_read(&project, WINDOW + 2 * FILE, FILE);
-    for _ in 0..2 {
-        let error = project
-            .read_verified(record.span(crossing.start, crossing.len()))
-            .unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::InvalidData);
-        assert_eq!(error.to_string(), "invalid project file span digest");
-    }
-    assert_eq!(calls.load(Ordering::Relaxed), 3);
+    let error = project
+        .read_verified(record.span(crossing.start, crossing.len()))
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidData);
+    assert_eq!(error.to_string(), "invalid project file span digest");
+    record.assert_read(&project, crossing.start, crossing.len());
+    assert_eq!(calls.load(Ordering::Relaxed), 4);
 }
 
 #[test]
@@ -722,4 +723,273 @@ fn prime_origin(record: &Record, project: &S3Project) {
     project
         .read_verified_batch(&[record.span(0, FILE)], ReadMode::Exact)
         .unwrap();
+}
+
+#[test]
+fn spec_range_001_edges() {
+    let record = Record::new(1, 3 * WINDOW);
+    let (project, calls) = project_requests([
+        record.suffix(),
+        record.window(1),
+        record.get(WINDOW - FILE..WINDOW),
+        record.get(2 * WINDOW..2 * WINDOW + FILE),
+    ]);
+    record.assert_read(&project, WINDOW + FILE, FILE);
+    record.assert_read(&project, WINDOW - FILE, 2 * FILE);
+    record.assert_read(&project, 2 * WINDOW - FILE, 2 * FILE);
+    assert_eq!(calls.load(Ordering::Relaxed), 4);
+}
+
+#[test]
+fn spec_range_001_crossing() {
+    let record = Record::new(1, 4 * WINDOW);
+    let size = WINDOW + 2 * FILE;
+    let start = WINDOW - FILE;
+    let (project, calls) = project_requests([
+        record.suffix(),
+        record.window(0),
+        record.window(2),
+        record.get(WINDOW..2 * WINDOW),
+    ]);
+    record.assert_read(&project, FILE, FILE);
+    record.assert_read(&project, 2 * WINDOW + FILE, FILE);
+    record.assert_read(&project, start, size);
+    record.assert_read(&project, start, size);
+    assert_eq!(calls.load(Ordering::Relaxed), 4);
+
+    let (project, calls) = project_requests([record.suffix(), record.window(0), record.window(1)]);
+    record.assert_read(&project, FILE, FILE);
+    record.assert_read(&project, WINDOW + FILE, FILE);
+    record.assert_read(&project, WINDOW - CHUNK_BYTES, 2 * CHUNK_BYTES);
+    assert_eq!(calls.load(Ordering::Relaxed), 3);
+}
+
+#[test]
+fn spec_range_001_split() {
+    let record = Record::new(1, 4 * WINDOW);
+    let start = WINDOW - FILE;
+    let end = 2 * WINDOW + FILE;
+    let (project, calls) =
+        project_requests([record.suffix(), record.window(1), record.get(start..end)]);
+    record.assert_read(&project, WINDOW + FILE, FILE);
+    record.assert_read(&project, start, end - start);
+    assert_eq!(calls.load(Ordering::Relaxed), 3);
+}
+
+#[test]
+fn spec_range_002_changed() {
+    let record = Record::new(1, 3 * WINDOW);
+    let mut response = record.get(WINDOW..WINDOW + FILE);
+    response.reply.headers_mut().insert("etag", r#""changed""#);
+    let (project, calls) = project_requests([
+        record.suffix(),
+        record.window(0),
+        response,
+        record.get(WINDOW..WINDOW + FILE),
+    ]);
+    record.assert_read(&project, FILE, FILE);
+    let span = record.span(WINDOW - FILE, 2 * FILE);
+    let error = project.read_verified(span).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidData);
+    record.assert_read(&project, WINDOW - FILE, 2 * FILE);
+    assert_eq!(calls.load(Ordering::Relaxed), 4);
+}
+
+#[test]
+fn spec_range_002_corrupt() {
+    let record = Record::new(1, 3 * WINDOW);
+    let mut contents = record.bytes[..WINDOW].to_vec();
+    contents[WINDOW - 1] ^= 1;
+    let corrupt = paged_get(1, record_get(record.bytes.len(), 0, &contents));
+    let (project, calls) = project_requests([
+        record.suffix(),
+        corrupt,
+        record.get(WINDOW..WINDOW + FILE),
+        record.get(WINDOW - FILE..WINDOW + FILE),
+    ]);
+    record.assert_read(&project, FILE, FILE);
+    let span = record.span(WINDOW - FILE, 2 * FILE);
+    let error = project.read_verified(span).unwrap_err();
+    assert_eq!(error.to_string(), "invalid project file span digest");
+    record.assert_read(&project, WINDOW - FILE, 2 * FILE);
+    assert_eq!(calls.load(Ordering::Relaxed), 4);
+
+    let start = WINDOW - CHUNK_BYTES;
+    let end = WINDOW + CHUNK_BYTES;
+    let mut contents = record.bytes[..WINDOW].to_vec();
+    contents[WINDOW - 1] ^= 1;
+    let corrupt = paged_get(1, record_get(record.bytes.len(), 0, &contents));
+    let (project, calls) = project_requests([
+        record.suffix(),
+        corrupt,
+        record.window(1),
+        record.get(start..end),
+    ]);
+    record.assert_read(&project, FILE, FILE);
+    record.assert_read(&project, WINDOW + FILE, FILE);
+    let error = project
+        .read_verified(record.span(start, end - start))
+        .unwrap_err();
+    assert_eq!(error.to_string(), "invalid project file span digest");
+    assert_eq!(calls.load(Ordering::Relaxed), 3);
+    record.assert_read(&project, start, end - start);
+    assert_eq!(calls.load(Ordering::Relaxed), 4);
+}
+
+#[test]
+fn spec_range_002_isolation() {
+    let record = Record::new(1, 3 * WINDOW);
+    let other = Record::new(2, 3 * WINDOW);
+    let start = WINDOW - FILE;
+    let end = WINDOW + FILE;
+    let (project, calls) = project_requests([
+        record.suffix(),
+        record.window(0),
+        other.suffix(),
+        other.get(start..end),
+    ]);
+    record.assert_read(&project, FILE, FILE);
+    other.assert_read(&project, start, end - start);
+    assert_eq!(calls.load(Ordering::Relaxed), 4);
+}
+
+#[test]
+fn spec_range_003_growth() {
+    let record = Record::new(1, 7 * WINDOW);
+    let step = CHUNK_BYTES;
+    let (project, calls) = project_requests([
+        record.suffix(),
+        record.get(0..step),
+        record.get(step..2 * step),
+        record.get(2 * step..6 * step),
+        record.get(6 * step..22 * step),
+        record.get(22 * step..record.payload),
+    ]);
+    for offset in (0..record.payload).step_by(step) {
+        record.assert_read(&project, offset, step);
+    }
+    assert_eq!(calls.load(Ordering::Relaxed), 6);
+}
+
+#[test]
+fn spec_range_003_seek() {
+    let record = Record::new(1, 7 * WINDOW);
+    let step = CHUNK_BYTES;
+    let (project, calls) = project_requests([
+        record.suffix(),
+        record.get(0..2 * step),
+        record.get(2 * step..10 * step),
+        record.get(12 * step..14 * step),
+    ]);
+    for offset in [0, 2 * step, 12 * step] {
+        let spans = [record.span(offset, step), record.span(offset + step, step)];
+        let chunks = project
+            .read_verified_batch(&spans, ReadMode::Adaptive)
+            .unwrap();
+        assert_eq!(
+            [&*chunks[0], &*chunks[1]].concat(),
+            record.bytes[offset..offset + 2 * step]
+        );
+    }
+    assert_eq!(calls.load(Ordering::Relaxed), 4);
+}
+
+#[test]
+fn spec_range_003_covered() {
+    let record = Record::new(1, 7 * WINDOW);
+    let step = CHUNK_BYTES;
+    let (project, calls) = project_requests([
+        record.suffix(),
+        record.window(1),
+        record.get(0..2 * step),
+        record.get(2 * step..4 * step),
+    ]);
+    record.assert_read(&project, WINDOW + FILE, FILE);
+    for offset in [0, 2 * step, 4 * step, 6 * step] {
+        let spans = [record.span(offset, step), record.span(offset + step, step)];
+        let chunks = project
+            .read_verified_batch(&spans, ReadMode::Adaptive)
+            .unwrap();
+        assert_eq!(
+            [&*chunks[0], &*chunks[1]].concat(),
+            record.bytes[offset..offset + 2 * step]
+        );
+    }
+    assert_eq!(calls.load(Ordering::Relaxed), 4);
+}
+
+#[test]
+fn spec_range_003_shared() {
+    let record = Record::new(1, 3 * WINDOW);
+    let step = CHUNK_BYTES;
+    let GatedProject {
+        project,
+        incoming,
+        peak,
+        ..
+    } = gated_responses(
+        record.suffix(),
+        [
+            (0, record.get(0..step)),
+            (1, record.get(step..2 * step)),
+            (2, record.get(2 * step..6 * step)),
+        ],
+    );
+    let entering = Barrier::new(2);
+    thread::scope(|scope| {
+        let scan = scope.spawn(|| {
+            for offset in [0, step, 2 * step] {
+                record.assert_read(&project, offset, step);
+            }
+        });
+        for index in [0, 1] {
+            let mut releases = first_wave(&incoming, &[index]);
+            finish(&incoming, index, releases.remove(&index).unwrap());
+        }
+        let mut releases = first_wave(&incoming, &[2]);
+        let entering_scan = &entering;
+        let record = &record;
+        let project = &project;
+        let peer = scope.spawn(move || {
+            entering_scan.wait();
+            record.assert_read(project, 2 * step, step);
+        });
+        entering.wait();
+        finish(&incoming, 2, releases.remove(&2).unwrap());
+        scan.join().unwrap();
+        peer.join().unwrap();
+    });
+    assert_eq!(peak.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn spec_range_003_preserved() {
+    let step = CHUNK_BYTES;
+    let record = Record::new(1, 7 * WINDOW);
+    let (project, calls) = project_requests([
+        record.suffix(),
+        record.get(8 * step..24 * step),
+        record.get(0..2 * step),
+        record.get(2 * step..6 * step),
+    ]);
+    for chunks in [8..13, 0..2, 2..6] {
+        let spans: Vec<_> = chunks
+            .clone()
+            .map(|chunk| record.span(chunk * step, step))
+            .collect();
+        let bytes = project
+            .read_verified_batch(&spans, ReadMode::Adaptive)
+            .unwrap();
+        let bytes: Vec<_> = bytes
+            .iter()
+            .flat_map(|chunk| chunk.iter().copied())
+            .collect();
+        assert_eq!(bytes, record.bytes[chunks.start * step..chunks.end * step]);
+    }
+    let span = record.span(13 * step, step);
+    let bytes = project
+        .read_verified_batch(&[span], ReadMode::Exact)
+        .unwrap();
+    assert_eq!(&*bytes[0], &record.bytes[13 * step..14 * step]);
+    assert_eq!(calls.load(Ordering::Relaxed), 4);
 }

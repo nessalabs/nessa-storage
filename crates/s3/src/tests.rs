@@ -521,6 +521,7 @@ fn project_rejects_corrupt_adjacent_bytes_and_reads_large_files_exactly() {
             first.offset as usize,
             &batch[first.offset as usize..],
         ),
+        record_get(record.len(), third.offset as usize, &large),
     ]);
 
     assert_eq!(project.revision(1).unwrap(), Some(stored.clone()));
@@ -530,7 +531,7 @@ fn project_rejects_corrupt_adjacent_bytes_and_reads_large_files_exactly() {
     assert_eq!(error.to_string(), "invalid project file span digest");
     assert_eq!(calls.load(Ordering::Relaxed), 2);
     assert_eq!(&*project.read(third).unwrap(), &large);
-    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    assert_eq!(calls.load(Ordering::Relaxed), 3);
 
     let (cold_project, cold_calls) = project_requests([
         suffix_get(&record),
@@ -727,7 +728,13 @@ fn project_scans_contiguous_chunk_ranges_in_bounded_batches() {
         ),
     ];
     let batch = 1024 * 1024;
-    for start in (2 * CHUNK_BYTES..size).step_by(batch) {
+    let first_window_end = 2 * CHUNK_BYTES + batch / 4;
+    requests.push(record_get(
+        record.len(),
+        2 * CHUNK_BYTES,
+        &record[2 * CHUNK_BYTES..first_window_end],
+    ));
+    for start in (first_window_end..size).step_by(batch) {
         requests.push(record_get(
             record.len(),
             start,
@@ -748,7 +755,7 @@ fn project_scans_contiguous_chunk_ranges_in_bounded_batches() {
             vec![index as u8]
         );
     }
-    assert_eq!(calls.load(Ordering::Relaxed), 11);
+    assert_eq!(calls.load(Ordering::Relaxed), 12);
 }
 
 #[test]

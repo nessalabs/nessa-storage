@@ -25,6 +25,8 @@ pub struct Page {
 /// Optional byte windows retained for one coordinator connection.
 pub trait PageCache: Send {
     fn get(&mut self, ino: u64, offset: u64, size: u32) -> Option<Page>;
+    /// Confirms the most recent candidate on this connection after validation.
+    fn confirm(&mut self) {}
     fn insert(&mut self, ino: u64, offset: u64, size: u32, page: &Page);
     fn clear(&mut self);
 }
@@ -313,6 +315,11 @@ impl ReadCache {
             && entry.page.file_size == attr.size
         {
             let response = entry.response(slice.clone());
+            if secondary.is_some()
+                && let Some(pages) = &mut self.pages
+            {
+                pages.confirm();
+            }
             self.entry = secondary.or(previous);
             return Ok(response);
         }
@@ -374,6 +381,11 @@ impl ReadCache {
             self.grant = Some(Grant::File(end));
         }
         let response = entry.response(slice);
+        if secondary.is_some()
+            && let Some(pages) = &mut self.pages
+        {
+            pages.confirm();
+        }
         self.entry = secondary.or(previous);
         Ok(response)
     }

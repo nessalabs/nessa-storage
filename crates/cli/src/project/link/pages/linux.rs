@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet},
     fs::File,
     io::{self, ErrorKind},
     os::unix::fs::FileExt,
@@ -14,8 +14,15 @@ use nix::sys::{
     resource::{Resource, getrlimit, rlim_t},
 };
 
+use self::extents::Extents;
+
+mod extents;
+
 const MIB: u64 = 1024 * 1024;
 const MAX_ENTRIES: usize = 65_536;
+const PROTECTED_DIVISOR: u64 = 4;
+const MAX_EVICTIONS: usize = 64;
+const PROTECTED_REUSE_WINDOWS: u64 = 64;
 const MAX_PREDECESSORS: usize = 8;
 const MAX_PIECES: usize = 4;
 
@@ -32,6 +39,10 @@ struct Entry {
     len: usize,
     generation: u64,
     file_size: u64,
+    furthest: u64,
+    observed: u64,
+    ticket: u64,
+    protected: bool,
 }
 
 impl Entry {
@@ -59,13 +70,23 @@ impl Piece {
     }
 }
 
+struct ReadHit {
+    offset: u64,
+    pieces: [Piece; MAX_PIECES],
+    count: usize,
+}
+
 pub(super) struct MemfdPages<F = Memfd> {
     file: F,
     capacity: u64,
-    cursor: u64,
+    observed: u64,
+    free: Extents,
     admission: ByteAdmission,
     entries: BTreeMap<Key, Entry>,
-    fifo: VecDeque<(u64, Key)>,
+    ordinary: BTreeSet<(u64, Key)>,
+    protected: BTreeSet<(u64, Key)>,
+    protected_bytes: u64,
+    pending: Option<ReadHit>,
 }
 
 impl MemfdPages {
@@ -86,40 +107,109 @@ impl<F: PageFile> MemfdPages<F> {
         Self {
             file,
             capacity,
-            cursor: 0,
+            observed: 0,
+            free: Extents::new(capacity),
             admission: ByteAdmission::default(),
             entries: BTreeMap::new(),
-            fifo: VecDeque::new(),
+            ordinary: BTreeSet::new(),
+            protected: BTreeSet::new(),
+            protected_bytes: 0,
+            pending: None,
         }
     }
 
-    fn reserve(&mut self, len: u64) -> u64 {
-        let gap = self.capacity - self.cursor % self.capacity;
-        let skip = if len > gap { gap } else { 0 };
-        let start = if let Some(end) = self.cursor.checked_add(skip + len) {
-            end - len
-        } else {
-            self.clear();
-            0
+    fn retire(&mut self, key: Key) -> bool {
+        let Some(entry) = self.entries.remove(&key) else {
+            return false;
         };
-        self.cursor = start + len;
-        let oldest = self.cursor.saturating_sub(self.capacity);
+        if entry.protected {
+            self.protected.remove(&(entry.ticket, key));
+            self.protected_bytes -= entry.len as u64;
+        } else {
+            self.ordinary.remove(&(entry.ticket, key));
+        }
+        self.free.release(entry.start, entry.len as u64);
+        true
+    }
 
-        while let Some(&(position, key)) = self.fifo.front() {
-            if position >= oldest && self.fifo.len() < MAX_ENTRIES {
+    fn fits(&self, len: u64) -> bool {
+        self.entries.len() < MAX_ENTRIES && self.free.fits(len)
+    }
+
+    fn reserve(&mut self, len: u64) -> Option<u64> {
+        for _ in 0..MAX_EVICTIONS {
+            if self.fits(len) {
                 break;
             }
-            self.fifo.pop_front();
-            if self
-                .entries
-                .get(&key)
-                .is_some_and(|entry| entry.start == position)
-            {
-                self.entries.remove(&key);
-            }
+            let protected = self.protected.first();
+            let expired = protected.filter(|&&(observed, _)| {
+                self.observed - observed > self.capacity * PROTECTED_REUSE_WINDOWS
+            });
+            let &(_, key) = expired.or_else(|| self.ordinary.first()).or(protected)?;
+            self.retire(key);
         }
+        if self.entries.len() == MAX_ENTRIES {
+            return None;
+        }
+        self.free.allocate(len)
+    }
 
-        start
+    fn protection_fits(&self, len: u64) -> bool {
+        self.protected_bytes <= self.capacity / PROTECTED_DIVISOR - len
+            && self.protected.len() < MAX_ENTRIES / PROTECTED_DIVISOR as usize
+    }
+
+    fn demote(&mut self, len: u64) -> bool {
+        for _ in 0..MAX_EVICTIONS {
+            if self.protection_fits(len) {
+                return true;
+            }
+            let (ticket, key) = self
+                .protected
+                .pop_first()
+                .expect("protection exceeds its limit");
+            let entry = self
+                .entries
+                .get_mut(&key)
+                .expect("protected entry is resident");
+            entry.protected = false;
+            self.protected_bytes -= entry.len as u64;
+            self.ordinary.insert((ticket, key));
+        }
+        self.protection_fits(len)
+    }
+
+    fn reuse(&mut self, key: Key, start: u64) {
+        let entry = self
+            .entries
+            .get_mut(&key)
+            .expect("read from a resident piece");
+        let repeated = start <= entry.furthest;
+        let recent = self.observed - entry.observed <= self.capacity;
+        entry.furthest = entry.furthest.max(start);
+        entry.observed = self.observed;
+        if !repeated {
+            return;
+        }
+        let entry = *entry;
+        let len = entry.len as u64;
+        let order = (entry.ticket, key);
+        if entry.protected {
+            self.protected.remove(&order);
+        } else {
+            if !recent || len > self.capacity / PROTECTED_DIVISOR || !self.demote(len) {
+                return;
+            }
+            self.ordinary.remove(&order);
+            self.protected_bytes += len;
+        }
+        let entry = self
+            .entries
+            .get_mut(&key)
+            .expect("reused entry is resident");
+        entry.protected = true;
+        entry.ticket = self.observed;
+        self.protected.insert((entry.ticket, key));
     }
 
     fn find_piece(
@@ -165,6 +255,10 @@ impl<F: PageFile> MemfdPages<F> {
 
 impl<F: PageFile> PageCache for MemfdPages<F> {
     fn get(&mut self, ino: u64, offset: u64, size: u32) -> Option<Page> {
+        if self.observed > u64::MAX - MAX_IO as u64 {
+            self.clear();
+        }
+        self.pending = None;
         if size == 0 || size as usize > MAX_IO {
             return None;
         }
@@ -193,16 +287,24 @@ impl<F: PageFile> PageCache for MemfdPages<F> {
         let mut dest = bytes.as_mut_slice();
         for &piece in &pieces[..piece_count] {
             let len = usize::try_from(piece.end.checked_sub(position)?).ok()?;
-            let file_offset = (piece.entry.start % self.capacity)
+            let file_offset = piece
+                .entry
+                .start
                 .checked_add(position.checked_sub(piece.key.offset)?)?;
             let (target, rest) = dest.split_at_mut_checked(len)?;
             if self.file.read_page(target, file_offset).is_err() {
-                self.entries.remove(&piece.key);
+                self.retire(piece.key);
                 return None;
             }
             position = piece.end;
             dest = rest;
         }
+
+        self.pending = Some(ReadHit {
+            offset,
+            pieces,
+            count: piece_count,
+        });
 
         Some(Page {
             generation: first.entry.generation,
@@ -211,9 +313,26 @@ impl<F: PageFile> PageCache for MemfdPages<F> {
         })
     }
 
+    fn confirm(&mut self) {
+        let Some(hit) = self.pending.take() else {
+            return;
+        };
+        let pieces = &hit.pieces[..hit.count];
+        self.observed += pieces[hit.count - 1].end - hit.offset;
+        let mut position = hit.offset;
+        for piece in pieces {
+            self.reuse(piece.key, position);
+            position = piece.end;
+        }
+    }
+
     fn insert(&mut self, ino: u64, offset: u64, size: u32, page: &Page) {
         let key = Key { ino, offset, size };
-        let replacing = self.entries.remove(&key).is_some();
+        if self.observed > u64::MAX - MAX_IO as u64 {
+            self.clear();
+        }
+        let pending = self.pending.take();
+        let replacing = self.retire(key);
 
         let len = page.bytes.len();
         let expected = u64::from(size).min(page.file_size.saturating_sub(offset));
@@ -222,18 +341,28 @@ impl<F: PageFile> PageCache for MemfdPages<F> {
             return;
         }
 
-        let pressured = !replacing
-            && (self.cursor > self.capacity - expected || self.fifo.len() >= MAX_ENTRIES);
+        if let Some(hit) = pending {
+            for piece in &hit.pieces[..hit.count] {
+                if piece.key.ino == ino
+                    && (piece.entry.generation != page.generation
+                        || piece.entry.file_size != page.file_size)
+                {
+                    self.retire(piece.key);
+                }
+            }
+        }
+
+        self.observed += expected;
+        let pressured = !replacing && !self.fits(expected);
         if pressured && !self.entries.is_empty() && !self.admission.admit_miss(expected) {
             return;
         }
 
-        let start = self.reserve(expected);
-        if self
-            .file
-            .write_page(&page.bytes, start % self.capacity)
-            .is_err()
-        {
+        let Some(start) = self.reserve(expected) else {
+            return;
+        };
+        if self.file.write_page(&page.bytes, start).is_err() {
+            self.free.release(start, expected);
             return;
         }
 
@@ -244,9 +373,13 @@ impl<F: PageFile> PageCache for MemfdPages<F> {
                 len,
                 generation: page.generation,
                 file_size: page.file_size,
+                furthest: offset,
+                observed: self.observed,
+                ticket: self.observed,
+                protected: false,
             },
         );
-        self.fifo.push_back((start, key));
+        self.ordinary.insert((self.observed, key));
         if pressured {
             self.admission.record_admission(expected);
         }
@@ -254,8 +387,12 @@ impl<F: PageFile> PageCache for MemfdPages<F> {
 
     fn clear(&mut self) {
         self.entries.clear();
-        self.fifo.clear();
-        self.cursor = 0;
+        self.ordinary.clear();
+        self.protected.clear();
+        self.protected_bytes = 0;
+        self.pending = None;
+        self.observed = 0;
+        self.free = Extents::new(self.capacity);
         self.admission = ByteAdmission::default();
         self.file.discard();
     }

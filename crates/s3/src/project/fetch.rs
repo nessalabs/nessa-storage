@@ -6,14 +6,14 @@ use std::{
     thread,
 };
 
-use nessa_storage_project::{
-    CHUNK_BYTES, MAX_PENDING_BYTES, MAX_WHOLE_BYTES, ReadMode, Span, verify_span,
-};
+use nessa_storage_project::{CHUNK_BYTES, MAX_PENDING_BYTES, MAX_WHOLE_BYTES, ReadMode, Span};
 
 use super::{
     CHUNK_BATCH_BYTES, Origin, ReadBatch, S3Project, SMALL_WINDOW_BYTES, invalid_data,
     small_window_start,
 };
+
+mod ranges;
 
 const PARALLEL_GETS: usize = 4;
 const SEARCH_DEMANDS: usize = 128;
@@ -33,6 +33,14 @@ enum FetchKey {
 }
 
 impl FetchKey {
+    fn span(span: Span, end: u64, candidate: &Range<u64>, is_window: bool) -> Self {
+        if is_window {
+            Self::range(span.revision, candidate)
+        } else {
+            Self::range(span.revision, &(span.offset..end))
+        }
+    }
+
     fn range(revision: u64, bytes: &Range<u64>) -> Self {
         Self::Range {
             revision,
@@ -116,14 +124,12 @@ impl FetchRange {
         self.demands.push(demand);
     }
 
-    fn payload_range(&self, read_ahead: bool) -> Range<u64> {
-        let mut bytes = self.bytes.clone();
-        if read_ahead {
-            bytes.end = bytes
+    fn payload_range(&self, read_ahead: u64) -> Range<u64> {
+        self.bytes.start
+            ..self
+                .bytes
                 .end
-                .max((bytes.start + CHUNK_BATCH_BYTES).min(self.origin.payload_size));
-        }
-        bytes
+                .max((self.bytes.start + read_ahead).min(self.origin.payload_size))
     }
 }
 
@@ -292,7 +298,13 @@ impl S3Project {
         let adaptive = mode == ReadMode::Adaptive;
         let (hit, read_ahead) = {
             let mut cache = self.cache.lock().expect("project cache");
-            (cache.get(span), adaptive && cache.observe_read(span))
+            let hit = cache.get(span);
+            let read_ahead = if adaptive {
+                cache.observe_read(span)
+            } else {
+                0
+            };
+            (hit, read_ahead)
         };
         if let Some(bytes) = self.cached_span(span, hit)? {
             return Ok(bytes);
@@ -301,9 +313,9 @@ impl S3Project {
         if end > origin.payload_size {
             return Err(invalid_data("S3 project span extends into the index"));
         }
-        let (range, max_span_size, is_window) = if read_ahead {
+        let (range, max_span_size, is_window) = if read_ahead != 0 {
             (
-                span.offset..(span.offset + CHUNK_BATCH_BYTES).min(origin.payload_size),
+                span.offset..(span.offset + read_ahead).min(origin.payload_size),
                 CHUNK_BYTES as u64,
                 false,
             )
@@ -316,32 +328,40 @@ impl S3Project {
         } else {
             (span.offset..end, span.size, false)
         };
-        let _permit = self
-            .payload_gets
-            .one(FetchKey::range(span.revision, &range));
-        let hit = self.cache.lock().expect("project cache").get(span);
+        let key = FetchKey::span(span, end, &range, is_window);
+        let _permit = self.payload_gets.one(key);
+        let hit = {
+            let mut cache = self.cache.lock().expect("project cache");
+            cache.check_origin(span.revision, &origin)?;
+            cache.get(span)
+        };
         if let Some(bytes) = self.cached_span(span, hit)? {
             return Ok(bytes);
         }
 
-        let start = range.start;
-        let bytes = self.read_payload(span.revision, &origin, range)?;
-        let file = &bytes[(span.offset - start) as usize..(end - start) as usize];
-        verify_span(span, file)?;
-        let partial = file.len() != bytes.len();
+        let body = self.read_covered_payload(
+            span.revision,
+            &origin,
+            range.clone(),
+            span.offset..end,
+            read_ahead != 0,
+        )?;
+        let file = body.verify(self, span)?;
+        let partial = file.len() != body.bytes.len();
         let file = partial.then(|| Arc::from(file));
-        let bytes: Arc<[u8]> = bytes.into();
+        let bytes: Arc<[u8]> = body.bytes.into();
         let file = file.unwrap_or_else(|| bytes.clone());
         let mut cache = self.cache.lock().expect("project cache");
-        if partial || is_window {
+        cache.check_origin(span.revision, &origin)?;
+        if partial || (is_window && body.range == range) {
             let batch = ReadBatch {
                 revision: span.revision,
-                offset: start,
+                offset: body.range.start,
                 max_span_size,
                 bytes,
             };
-            if read_ahead {
-                cache.set_chunk_batch(batch);
+            if read_ahead != 0 {
+                cache.set_chunk_batch(batch, origin)?;
             } else {
                 cache.set_small_window(batch, origin)?;
             }
@@ -390,14 +410,16 @@ impl S3Project {
         search: bool,
     ) -> io::Result<Vec<Arc<[u8]>>> {
         let demands = span_demands(spans)?;
-        let mut read_ahead = false;
+        let mut read_ahead = 0;
         let hits = {
             let mut cache = self.cache.lock().expect("project cache");
             spans
                 .iter()
                 .map(|&span| {
                     let hit = cache.get(span);
-                    read_ahead = mode == ReadMode::Adaptive && cache.observe_read(span);
+                    if mode == ReadMode::Adaptive {
+                        read_ahead = cache.observe_read(span);
+                    }
                     hit
                 })
                 .collect::<Vec<_>>()
@@ -415,19 +437,18 @@ impl S3Project {
         if search {
             self.merge_search_ranges(&mut ranges, &mut files)?;
         }
-        let read_ahead = read_ahead
-            && ranges.len() == 1
+        let adjacent = ranges.len() == 1
             && spans.windows(2).all(|pair| {
                 pair[0].size == CHUNK_BYTES as u64
                     && pair[1].size == CHUNK_BYTES as u64
                     && pair[0].revision == pair[1].revision
                     && pair[0].offset + pair[0].size == pair[1].offset
-            });
-        let read_ahead = read_ahead
+            })
             && ranges
                 .first()
                 .and_then(|range| range.demands.last())
                 .is_some_and(|demand| demand.index + 1 == spans.len());
+        let read_ahead = if adjacent { read_ahead } else { 0 };
         let mut remaining = VecDeque::from(ranges);
         while !remaining.is_empty() {
             let keys = remaining
@@ -450,7 +471,7 @@ impl S3Project {
                         .map(|(range, permit)| {
                             thread::Builder::new().spawn_scoped(scope, move || {
                                 let _permit = permit;
-                                self.fetch_range(range, false)
+                                self.fetch_range(range, 0)
                             })
                         })
                         .collect::<Vec<_>>();
@@ -528,7 +549,11 @@ impl S3Project {
         let permit = self.payload_gets.one(FetchKey::range(revision, &cover));
         let mut missing = Vec::new();
         for demand in ranges.drain(..).flat_map(|range| range.demands) {
-            let hit = self.cache.lock().expect("project cache").get(demand.span);
+            let hit = {
+                let mut cache = self.cache.lock().expect("project cache");
+                cache.check_origin(revision, &origin)?;
+                cache.get(demand.span)
+            };
             match self.cached_span(demand.span, hit)? {
                 Some(bytes) => files[demand.index] = Some(bytes),
                 None => missing.push(demand),
@@ -548,7 +573,7 @@ impl S3Project {
             bytes: cover,
             demands: missing,
         };
-        let (range, bytes) = self.fetch_uncached_range(range, false)?;
+        let (range, bytes) = self.fetch_uncached_range(range, 0)?;
         for (demand, bytes) in range.demands.iter().zip(bytes) {
             files[demand.index] = Some(bytes);
         }
@@ -558,13 +583,17 @@ impl S3Project {
     fn fetch_range(
         &self,
         range: FetchRange,
-        read_ahead: bool,
+        read_ahead: u64,
     ) -> io::Result<(FetchRange, Vec<Arc<[u8]>>)> {
         let cached: Option<Vec<_>> = range
             .demands
             .iter()
             .map(|demand| {
-                let hit = self.cache.lock().expect("project cache").get(demand.span);
+                let hit = {
+                    let mut cache = self.cache.lock().expect("project cache");
+                    cache.check_origin(range.revision, &range.origin)?;
+                    cache.get(demand.span)
+                };
                 self.cached_span(demand.span, hit)
             })
             .collect::<io::Result<_>>()?;
@@ -578,43 +607,64 @@ impl S3Project {
     fn fetch_uncached_range(
         &self,
         range: FetchRange,
-        read_ahead: bool,
+        read_ahead: u64,
     ) -> io::Result<(FetchRange, Vec<Arc<[u8]>>)> {
         let fetched = range.payload_range(read_ahead);
-        let bytes = self.read_payload(range.revision, &range.origin, fetched.clone())?;
-        let prefetched = fetched.end > range.bytes.end;
-        let (files, chunk_batch): (Vec<Arc<[u8]>>, _) = if let [demand] = range.demands.as_slice()
+        let mut body = self.read_covered_payload(
+            range.revision,
+            &range.origin,
+            fetched,
+            range.bytes.clone(),
+            read_ahead != 0,
+        )?;
+        let prefetched = body.range.end > range.bytes.end;
+        let files: Vec<Arc<[u8]>> = if let [demand] = range.demands.as_slice()
             && !prefetched
         {
-            verify_span(demand.span, &bytes)?;
-            (vec![bytes.into()], None)
+            body.verify(self, demand.span)?;
+            vec![std::mem::take(&mut body.bytes).into()]
         } else {
-            let files = range
+            range
                 .demands
                 .iter()
-                .map(|demand| {
-                    let start = (demand.span.offset - fetched.start) as usize;
-                    let end = (demand.end - fetched.start) as usize;
-                    let file = &bytes[start..end];
-                    verify_span(demand.span, file)?;
-                    Ok(Arc::from(file))
-                })
-                .collect::<io::Result<Vec<_>>>()?;
-            let chunk_batch = prefetched.then(|| ReadBatch {
-                revision: range.revision,
-                offset: fetched.start,
-                max_span_size: CHUNK_BYTES as u64,
-                bytes: bytes.into(),
-            });
-            (files, chunk_batch)
+                .map(|demand| body.verify(self, demand.span).map(Arc::from))
+                .collect::<io::Result<_>>()?
         };
         let mut cache = self.cache.lock().expect("project cache");
-        if let Some(batch) = chunk_batch {
-            cache.set_chunk_batch(batch);
+        cache.check_origin(range.revision, &range.origin)?;
+        if prefetched {
+            cache.set_chunk_batch(
+                ReadBatch {
+                    revision: range.revision,
+                    offset: body.range.start,
+                    max_span_size: CHUNK_BYTES as u64,
+                    bytes: body.bytes.into(),
+                },
+                range.origin.clone(),
+            )?;
         }
         for (demand, bytes) in range.demands.iter().zip(&files) {
             cache.insert(demand.span, bytes.clone());
         }
         Ok((range, files))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CHUNK_BYTES, FetchKey, Span};
+
+    #[test]
+    fn adaptive_chunk_and_exact_chunk_claim_the_same_demand() {
+        let span = Span {
+            revision: 1,
+            offset: CHUNK_BYTES as u64,
+            size: CHUNK_BYTES as u64,
+            digest: [1; 32],
+        };
+        let end = span.offset + span.size;
+        let adaptive = FetchKey::span(span, end, &(span.offset..8 * end), false);
+        let exact = FetchKey::span(span, end, &(span.offset..end), false);
+        assert!(adaptive == exact);
     }
 }

@@ -1,3 +1,4 @@
+mod exact;
 mod ingestion;
 
 use std::io;
@@ -80,7 +81,7 @@ impl Journal for MemoryJournal {
 
 struct StoreView {
     head: Mutex<Snapshot>,
-    data: Arc<[u8]>,
+    data: BTreeMap<u64, Arc<[u8]>>,
     reads: AtomicUsize,
 }
 
@@ -92,7 +93,7 @@ impl StoreView {
                 author: "seed".into(),
                 tree: Tree::from([(path.into(), stored(data, 1))]),
             }),
-            data: Arc::from(data),
+            data: BTreeMap::from([(0, Arc::from(data))]),
             reads: AtomicUsize::new(0),
         })
     }
@@ -117,7 +118,10 @@ impl Store for StoreView {
         if span.revision == 2 {
             return Ok(Arc::from(MISSING));
         }
-        Ok(self.data.clone())
+        self.data
+            .get(&span.offset)
+            .cloned()
+            .ok_or_else(|| io::ErrorKind::NotFound.into())
     }
 }
 
@@ -222,7 +226,7 @@ fn spec_restore_001_restart() {
     assert_eq!(search(&restarted, b"p").unwrap(), ["new.txt"]);
     assert_eq!(store.reads.load(Ordering::Relaxed), 1);
     assert_eq!(search(&restarted, PRESENT).unwrap(), ["new.txt"]);
-    assert_eq!(store.reads.load(Ordering::Relaxed), 2);
+    assert_eq!(store.reads.load(Ordering::Relaxed), 1);
     let batches = journal.index.batches.lock().unwrap();
     assert_eq!(batches.len(), 1);
     assert!(
@@ -367,7 +371,13 @@ fn spec_restore_001_bounded() {
     assert!(batches.iter().all(|batch| batch.len() <= MAX_SEARCH_BATCH));
     let mut restored = Summaries::default();
     for batch in batches.iter() {
-        restore_batch(&mut restored, &mut slices::Index::default(), batch).unwrap();
+        restore_batch(
+            &mut restored,
+            &mut slices::Index::default(),
+            &mut Decisions::default(),
+            batch,
+        )
+        .unwrap();
     }
     let expected = (1..=entries).map(|sequence| digest(&sequence.to_le_bytes()));
     assert!(
@@ -488,11 +498,23 @@ fn check_packed_bounds(size: u64, expanded: usize, packed: usize) {
     assert_eq!(batch.len(), 1 + keys.len() * (ROW_BYTES + packed));
 
     let mut summaries = Summaries::new(expanded - 1, keys.len());
-    restore_batch(&mut summaries, &mut slices::Index::default(), batch).unwrap();
+    restore_batch(
+        &mut summaries,
+        &mut slices::Index::default(),
+        &mut Decisions::default(),
+        batch,
+    )
+    .unwrap();
     assert!(summaries.filters.is_empty());
     assert_eq!(summaries.bytes, 0);
     let mut summaries = Summaries::new(expanded, keys.len());
-    restore_batch(&mut summaries, &mut slices::Index::default(), batch).unwrap();
+    restore_batch(
+        &mut summaries,
+        &mut slices::Index::default(),
+        &mut Decisions::default(),
+        batch,
+    )
+    .unwrap();
     assert_eq!(summaries.bytes, expanded);
     assert_eq!(summaries.filters.len(), 1);
     assert!(summaries.filters.contains_key(&keys[1]));

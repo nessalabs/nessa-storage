@@ -322,13 +322,13 @@ fn spec_postings_001_restart() {
     assert!(fixture.search(&selected, missing, &[]).unwrap().is_empty());
     assert_eq!(fixture.store.reads(), 1);
     assert_eq!(fixture.search(&selected, b"hit", &[]).unwrap(), ["target"]);
-    assert_eq!(fixture.store.reads(), 2);
+    assert_eq!(fixture.store.reads(), 1);
     fixture.cache.flush(Some(&journal), || Ok(())).unwrap();
     assert_eq!(journal.0.lock().unwrap().len(), 1);
 
     fixture.cache = SearchCache::restore(Some(&MemoryIndex::default()));
     assert!(fixture.search(&selected, missing, &[]).unwrap().is_empty());
-    assert_eq!(fixture.store.reads(), 3);
+    assert_eq!(fixture.store.reads(), 2);
 }
 
 #[test]
