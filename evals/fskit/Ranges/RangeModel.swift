@@ -283,14 +283,16 @@ struct RangeModel {
         }
 
         let direction = prior.flatMap { scrubDirection(from: $0, to: read, at: time) }
-        let first = block(containing: read.lowerBound)
-        let confirmed = direction != nil && direction == prior?.direction
         resetProxyMotion(preservingOpening: true)
         observe(read, at: time, access: .movie)
         motion = ProxyMotion(anchor: read, anchorTime: time, frontier: read, direction: direction)
-        if confirmed, let direction {
+        if let prior, let direction, direction == prior.direction {
+            let first = block(containing: read.lowerBound)
             let predicted = direction > 0 ? last + 1 : first - 1
-            if predicted >= 0 && predicted <= block(containing: size - 1) {
+            let stride = abs(read.lowerBound - prior.anchor.lowerBound)
+            let edgeDistance = direction > 0 ? bounds(ofBlock: last).upperBound - read.upperBound
+                : read.lowerBound - bounds(ofBlock: first).lowerBound
+            if 2 * stride > edgeDistance, predicted >= 0, predicted <= block(containing: size - 1) {
                 let policy: ProxyPolicy = direction > 0 ? .scrubForward : .scrubReverse
                 motion?.hint = ScrubHint(block: predicted, deadline: time + Self.scrubInterval, policy: policy)
             }

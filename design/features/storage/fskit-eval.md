@@ -72,3 +72,5 @@ A fixed byte target overfetches low-bitrate files. Three seconds of average enco
 - SEEK-03. Compare the same fixed [paused seek workloads](../../../evals/fskit/seek-plan.md) on native APFS and fresh S3 mounts with and without the hint. Record matching presentation timestamps and missed scrub deadlines separately from any reported dropped frames.
 
 The first absolute two-block cap saved bytes but serialized the remainder of a long decode. A moving cap within that group lets advanced demand overlap the following pair. The reader keeps O(K) offsets, uses O(log K) seek lookup and reuses its cache limit. Keep live trial receipts out of source control.
+
+- SEEK-04. After two consistent jumps on an indexed proxy, [limit directional speculation](../../../evals/fskit/policies.md#bounding-directional-prefetch) to one adjacent block within two strides of demand. Cover the exact boundary in both directions, cold and cached reads, speed changes and withdrawn hints with `indexedProxyScrubBoundary`, `indexedProxyMotion`, `indexedProxyCacheAndDemand` and `indexedProxyAbandonment` in `just eval fskit reads`.

@@ -4,10 +4,10 @@ Run `just ingest fskit SOURCE RECEIPT OUTPUT` before starting the regional
 server. From the lab directory, the equivalent command is
 `python3 -B ingest.py --source native --receipt lineage.json --output ingest-data`.
 The encoder must supply the decoded comparison receipt when generating
-the fixtures. Reject duplicate fields in receipts and published metadata. Bind the receipt to
-the digests of all tracks in its profile and checks all reported comparison
-scores and sample counts. It runs ffprobe once per copied track
-with a 120 second timeout and makes one sequential pass over each input for
+the fixtures. Ingestion rejects duplicate fields in receipts and published
+metadata. It binds the receipt to the digests of all tracks in its profile,
+checks all reported comparison scores and sample counts, runs ffprobe
+once per copied track with a 120-second timeout and makes one sequential pass over each input for
 its whole-file and range fingerprints. It requires Python 3.9 or later and ffprobe.
 
 ## Inputs

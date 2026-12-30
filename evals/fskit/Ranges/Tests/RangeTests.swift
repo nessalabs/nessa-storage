@@ -510,6 +510,7 @@ private enum RangeTests {
         try await keyframeDemand()
         try await keyframeFailure()
         try await keyframeCancellation()
+        try indexedProxyScrubBoundary()
         try indexedProxyMotion()
         try indexedProxyOpeningEdge()
         try await indexedProxyCacheAndDemand()
@@ -558,7 +559,7 @@ private enum RangeTests {
         try await overlapWhileOpening()
         try await heldPrefixEviction()
         try await streamingCrossingFailure()
-        print("Fifty-three mock scenarios passed.")
+        print("Fifty-four mock scenarios passed.")
     }
 
     static func catalogAndRangeValidation() async throws {
@@ -796,6 +797,57 @@ private enum RangeTests {
         try require(started && canceled && calls.sorted() == [40, 41], "canceled seek kept scheduling work")
     }
 
+    static func indexedProxyScrubBoundary() throws {
+        let size = 64 * block
+        let start = 12 * block
+        let end = start + block
+        let interiorKeyframe = start + 300
+        guard let index = KeyframeIndex(size: size, offsets: [1, interiorKeyframe], frames: [0, 24],
+                                        frameCount: 48) else {
+            throw TestFailure(message: "valid index rejected")
+        }
+        var model = RangeModel(size: size, playback: true, proxyDurationSeconds: 128,
+                               keyframes: index, indexedProxy: true)
+        let clock = MovieClock()
+        func probe(_ offset: Int) -> RangeModel.Plan {
+            clock.advance(by: .milliseconds(30))
+            return model.plan(for: offset..<(offset + 8), access: .movie, nextUncached: false, at: clock.now)
+        }
+
+        _ = probe(start + 100)
+        _ = probe(start + 200)
+        let interior = probe(interiorKeyframe)
+        try require(interior.scrubHint == nil && interior.indexedSeekEnd == 12,
+                    "interior forward jump fetched outside demand at a keyframe")
+        let forward = probe(end - 80)
+        try require(forward.scrubHint?.block == 13, "interior jump did not retain forward motion")
+        try require(probe(end - 60).scrubHint == nil, "slower forward jump kept an obsolete hint")
+
+        model.endStream()
+        _ = probe(start + 600)
+        _ = probe(start + 500)
+        try require(probe(start + 400).scrubHint == nil, "interior reverse jump predicted a neighbor")
+        let reverse = probe(start + 80)
+        try require(reverse.scrubHint?.block == 11, "interior jump did not retain reverse motion")
+        try require(probe(start + 60).scrubHint == nil, "slower reverse jump kept an obsolete hint")
+
+        for shift in -1...1 {
+            model.endStream()
+            _ = probe(end - 408 + shift)
+            _ = probe(end - 308 + shift)
+            let forward = probe(end - 208 + shift)
+            try require(forward.scrubHint?.block == (shift > 0 ? 13 : nil),
+                        "forward prediction mishandled the half-open edge at shift \(shift)")
+
+            model.endStream()
+            _ = probe(start + 400 - shift)
+            _ = probe(start + 300 - shift)
+            let reverse = probe(start + 200 - shift)
+            try require(reverse.scrubHint?.block == (shift > 0 ? 11 : nil),
+                        "reverse prediction mishandled the half-open edge at shift \(shift)")
+        }
+    }
+
     static func indexedProxyMotion() throws {
         let size = 64 * block + 7
         let gopStart = 12 * block + 32
@@ -826,16 +878,16 @@ private enum RangeTests {
                                      access: .movie, indexedSeekEnd: playback.indexedSeekEnd)
         try require(playback.indexedSeekEnd == nil && runway.contains(13), "continuous proxy playback stayed capped")
 
-        _ = probe(30 * block + 20)
-        let second = probe(30 * block + 70, cached: true)
+        _ = probe(31 * block - 120)
+        let second = probe(31 * block - 70, cached: true)
         try require(second.scrubHint == nil, "one distant-probe delta started scrubbing")
-        _ = probe(30 * block + 78)
-        _ = probe(30 * block + 78)
-        let forward = probe(30 * block + 120, cached: true)
+        _ = probe(31 * block - 62)
+        _ = probe(31 * block - 62)
+        let forward = probe(31 * block - 20, cached: true)
         try require(forward.scrubHint?.block == 31, "cached sub-block jumps and decode follow-ups did not train forward")
-        let duplicateScrub = probe(30 * block + 120, cached: true)
+        let duplicateScrub = probe(31 * block - 20, cached: true)
         try require(duplicateScrub.scrubHint?.deadline == forward.scrubHint?.deadline, "duplicate renewed a prediction")
-        let reversal = probe(30 * block + 80)
+        let reversal = probe(31 * block - 80)
         try require(reversal.scrubHint == nil, "reversal inherited forward speculation")
         _ = probe(30 * block + 40)
         _ = probe(30 * block + 48)
@@ -845,12 +897,12 @@ private enum RangeTests {
         let sustained = probe(30 * block + 18 + block / 16, block / 16)
         try require(sustained.scrubHint == nil && sustained.indexedSeekEnd == nil, "continuous playback kept a scrub hint")
 
-        _ = probe(52 * block + 10)
-        _ = probe(52 * block + 70)
+        _ = probe(53 * block - 270)
+        _ = probe(53 * block - 210)
         clock.advance(by: .seconds(1))
-        try require(probe(52 * block + 130).scrubHint == nil, "idle motion trained another jump")
-        _ = probe(52 * block + 170)
-        try require(probe(52 * block + 210).scrubHint?.block == 53, "new jumps after idle did not train")
+        try require(probe(53 * block - 90).scrubHint == nil, "idle motion trained another jump")
+        _ = probe(53 * block - 55)
+        try require(probe(53 * block - 20).scrubHint?.block == 53, "new jumps after idle did not train")
         try require(probe(7 * block).scrubHint == nil, "distant jump kept a scrub hint")
 
         _ = probe(62 * block)
@@ -915,8 +967,8 @@ private enum RangeTests {
         _ = try await source.read(offset: 20 * block, length: 1)
         clock.advance(by: .seconds(1))
 
-        for delta in [100, 200, 300] {
-            let bytes = try await source.read(offset: 20 * block + delta, length: 1)
+        for distance in [300, 200, 100] {
+            let bytes = try await source.read(offset: 21 * block - distance, length: 1)
             try require(bytes == Data([20]), "cached scrub changed bytes")
             clock.advance(by: .milliseconds(30))
         }
@@ -936,7 +988,7 @@ private enum RangeTests {
 
         _ = try await source.read(offset: 18 * block, length: 1)
         clock.advance(by: .seconds(1))
-        for delta in [300, 200, 100] {
+        for delta in [299, 199, 99] {
             _ = try await source.read(offset: 18 * block + delta, length: 1)
             clock.advance(by: .milliseconds(30))
         }

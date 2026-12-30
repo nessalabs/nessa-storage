@@ -15,3 +15,21 @@ Use constant history, at most one bounded directional hint and O(log K) existing
 ## Resuming near the initial buffer boundary
 
 The isolated seek rule also capped the first read just beyond the opening pair. On a slow network, playback then waited for a block the previous reader would already have requested. Keep the opening edge rule in one place. After a byte-zero open, allow the existing bounded lead when the first uncached request reaches the next block. A jump past the opening interval consumes this opportunity. Check the transition with the indexed proxy opening tests and observe the first second of playback after off-keyframe seeks.
+
+## Bounding directional prefetch
+
+Direction alone can waste a 512 KiB read while the player stays inside
+the current block. After two consistent jumps, allow one adjacent block
+only if two more jumps of the latest stride would cross the leading edge
+of the demanded blocks. A jump ending exactly at the boundary stays
+inside. Keep motion history when skipping a prediction. Cache hits,
+reservations, reversals, idle expiry and demand priority retain their
+existing rules. This adds O(1) work per jump and no retained state.
+
+In a fixed 560-read replay, one stride reduced early fetches that later
+served demand from 32 to 21. Two strides preserved all 32 and requested
+18 fewer blocks than direction alone. Three strides added two more
+unused blocks. These counts compare issue order with the first use of
+each block in a serial replay. They do not measure player latency.
+The boundary and cache scenarios in `just eval fskit reads` check the
+rule independently of the original replay.
