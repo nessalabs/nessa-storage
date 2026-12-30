@@ -1,0 +1,15 @@
+# Local range replay
+
+| Rule | Evidence |
+| --- | --- |
+| All HTTP goes to a harness-owned ephemeral IPv4 loopback listener. Only synthetic bytes and a fake bearer are used. | `run.sh` builds in a disposable directory. The Python driver owns the listener and starts the Swift subprocess with that loopback port. The fixture checks its token, version pin, and strictly bounded Range header. |
+| A read returns exactly the synthetic bytes for that offset, including EOF clipping. Invalid reads fail before fetch. | `bounds` verifies cross-block, partial EOF, past EOF and negative requests. The playback and seek workloads check the complete returned payload. |
+| Requested blocks are coalesced. A seek can claim the sixth logical slot while five older blocks are stalled, and completed cache bytes stay at or below 20 MiB. | `seekPriority` parks synthetic fetches behind explicit continuations. The replay checks fetch and cache trace peaks for each workload. |
+| 503 and a disconnected response recover through one MeterHTTP retry. Two failures surface to the caller. | `transientFaults` checks Swift outcomes. The local server counts requests by case and offset. A 503 is used to verify the retry count independently of URLSession's handling of a disconnected connection. |
+| Wrong Content-Range and a stale ETag fail before cache insertion. A new catalog is required after the pinned version changes. | `invalidResponses` tests both malformed ranges and a changing catalog, and checks that rejected responses never trigger a LabSource store trace. |
+| A canceled MeterHTTP transfer and a canceled retry backoff surface cancellation. The canceled request must not succeed or attempt another retry. | `cancellation` exercises the direct transfer and the injected retry sleep. Server counts prove no extra HTTP retry. |
+| Each admitted unit requires its own valid SHA-256 digest. A paired response may independently verify its first block. The remaining bytes require the complete range digest. | `invalidResponses` rejects missing and malformed digests. It also checks that same-length corruption under the original digest fails without a cache store and that the next clean request fetches and stores the original bytes. |
+| Measured fetch time and read pace affect speculative coverage. A seek clears predictive lookahead. | `adaptiveTime` injects precise model timestamps and asserts the minimum and maximum windows and the seek reset. |
+| The same seed and logical settings select the same playback and seek requests across profiles. Network timing and scheduling metrics are measured. | The harness runs both workloads with isolated cold caches over loopback, constrained bandwidth, and high latency. It reports read latency, scheduled playback lateness, returned and sent bytes, trace peaks, and process high-water RSS. |
+
+Fixture storage is O(1) in virtual media size. SHA initialization takes O(virtual media size) CPU using a fixed scratch buffer. Each request generates and hashes O(response bytes) using at most the reader's two-block span. The harness records O(reads + HTTP requests) measurements.

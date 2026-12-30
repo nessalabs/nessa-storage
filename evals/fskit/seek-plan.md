@@ -1,0 +1,11 @@
+# Indexed seeks and scrubbing
+
+One immutable representation owns its own keyframe offsets. A hint must never serve bytes, change movie identity, influence integrity checks or delay a demanded read behind a prediction. A missing, invalid or stale index leaves the exact range path available. No access to a future seek target. No cross-tenant shared cache or new production state.
+
+| Condition | Evidence |
+| --- | --- |
+| Ingest a synthetic clip with a 360p proxy and, for comparison, a 540p proxy | Ingest in a fresh stage. Verify the original, every declared derivative, decoded correspondence, exact PTS, packet bounds and per-block hashes. Bind one sorted keyframe table per representation to its digest and size. Publish one manifest pointer atomically. Inject a missing proxy, exception before publication, broken packet bounds and stale parent. The previous generation remains usable. Run the ingestion tests. |
+| During an actual seek, a disjoint read reaches a keyframe | A pure planner searches the table by observed file offsets. Bound the number of forward blocks by that GOP, the existing lead and a small seek budget. Prioritize the demand, keep the existing concurrency, checksum and cache limits and suppress abandoned speculation. Test EOF, malformed, sparse, cancellation, duplicate and ordinary sequential requests. |
+| Compare user workloads | Use the same paused AVPlayer probe on native disk and fresh FSKit mounts before and after. Fixed non-keyframe and keyframe targets, random seeks with exact output and scrub reversals at a fixed request cadence. Measure matching PTS, missed deadlines, settlement, errors and any access-log drops independently. Retain the local control as an oracle only. Use the same schedule on all representations. Verify payload, attempts, timing, RSS and local allocation. |
+
+An uncapped sequential predictor reads unrelated future GOPs and a single 512 KiB demand can serialize the next range. Try a compact flat index before any secondary tree. Construction scans O(file bytes + packets) with O(packets + blocks) temporary fixture metadata. Store O(keyframes) per selected movie. Seek lookup is O(log keyframes) with bounded forward speculation. Include catalog and index size separately from body egress. The index is only a hint. No timing threshold should change success or file contents.

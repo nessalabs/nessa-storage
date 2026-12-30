@@ -1,0 +1,18 @@
+## Smooth startup and jitter
+
+Measure play to the first frame and to the start and end of a full second of continuous progress on a 24 fps fixture. Compare real AVPlayer output over APFS and cold FSKit file URLs. Profiles exercise the normal link, a 1.5 s hold and a burst of delays at byte offsets. Keep all attempts and report missing timestamps, player drop availability, pauses, seek performance, setup costs and RSS alongside S3 requests, overfetch, egress and allocated disk. Observe each layer with its own local clock. Use a synthetic repeatable trace for decisions and a real Floci run for transfer and decode evidence. Never sum unrelated latency percentiles.
+
+| Event | Outcome | Evidence |
+| --- | --- | --- |
+| Opening, duplicate probe, sparse access or zero elapsed time | Preserve bounded startup and sparse policies. No time-based expansion without elapsed time and progressing movie bytes. | movieOpening, movieSparseRead, fixed captures |
+| Sustained movie progress on a slow link | Estimate media rate and cover a short service interruption within the cache. Reduce to the normal lead on fast links. Keep at most six logical blocks in transfer and 20 MiB complete. | movieTiming, jitter replay, recorded trials |
+| Distant seek, demand arriving behind speculative flights | Discard the old prediction and schedule fresh demand using the reserved capacity. Keep joined readers and original reservations until completion. Preserve FIFO service for competing requests. | seek scenarios, cancellation scenarios, real seek |
+| Delay, error or stale identity | Charge full upstream responses. Never synthesize a frame or accept unverified data. | fault replay, mounted checks, Blender recovery |
+| Paused presentation clock or missing access log | Count a freeze separately from a missing timestamp. Keep unknown drops unavailable. | probe clock checks and AVPlayer results |
+
+A rate estimate based on short gaps between callbacks can reflect a decoder burst instead of playback. A fixed byte lead protects very different playback durations at different bit rates. Test a bounded time horizon on sustained streams. Retain the existing sparse path. Phase timing and per-transfer counters should expose transfer size, queue time, service time, body wait, verification, and consumer delays without storing movie data. O(1) predictor state per reader, O(lead + cache slots) bounded dispatch and eviction, O(bytes) verification. Analysis storage is linear in the number of transfers and sampled events.
+
+
+On the first flight trial the old reader observed 236 timestamps, the new predictor only 68. An 18-block horizon cannot recover a deficit if the movie is consumed faster than the link can refill it. Permit a bounded initial runway on the mount's movie reader when the header is followed by substantial contiguous demand and slow observed service. Defer a successful continuation only until verified coverage, cancellation, superseding input, a delivery failure or its deadline. The initial probe, tiny files, fast service, general access and a sparse jump retain their prior behavior. Do not substitute bytes or promote a failed read. Keep startup time in the benchmark.
+
+Count all service receipts, including transfer calibration outside playback. A write failure to a closing client after the pre-unmount marker can leave an incomplete body inside the sampled unmount interval. Require the downstream error, a request started before that marker and a matching complete upstream range. Keep the shortfall visible and reject an incomplete upstream or an in-playback short body. Exercise test_retiring_client and the captured teardown.

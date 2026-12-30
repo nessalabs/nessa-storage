@@ -63,3 +63,14 @@ _integration: && _projects _coordinated
     ./scripts/floci-media-smoke.sh
 
 _all: _ci _integration
+
+[script]
+eval namespace *args:
+    case "$1" in
+        fskit) shift; exec python3 -B evals/fskit/evaluate.py "$@" ;;
+        *) printf '%s\n' 'Usage: just eval fskit [all|reads|retry|volume|scale|trace|recovery|accounting|portable|jitter|ingest|regional|replay|profile]' >&2; exit 2 ;;
+    esac
+
+ingest namespace source receipt output:
+    @test {{quote(namespace)}} = fskit || { echo 'Usage: just ingest fskit SOURCE RECEIPT OUTPUT' >&2; exit 2; }
+    @python3 -B evals/fskit/ingest.py --source {{quote(source)}} --receipt {{quote(receipt)}} --output {{quote(output)}}

@@ -1,0 +1,5 @@
+# Read-only movie volume
+
+Mount the volume through the FSKit extension. Finder lists one regular file named for the [pinned selection](../Ranges/representation.md), defaulting to stream.mp4. Quick Look, QuickTime Player, and Blender can read the MP4 header, play the movie, and seek to nonsequential offsets. A read inside the advertised size returns the requested bytes or an error. Reads that reach the end of the movie return only the available bytes. The same node IDs, movie size, and timestamps are reported throughout the mount. Operations that would change the movie or directory fail with a read-only filesystem error.
+
+The volume forwards successful movie opens and closes to its one reader. A directory or refused write never increments movie interest. On the final close, drop the speculative window and optional startup delay. Keep demanded work, its version checks and every already started transfer accounted until completion. A memory-mapped request can still make progress after close. Check Metadata and finalClose with two open references, a held transfer and a later read.

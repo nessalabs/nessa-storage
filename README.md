@@ -328,3 +328,11 @@ Use `just up` for interactive experiments with Docker Engine 28 or newer. Earlie
 Run `NESSA_SCALE_FILES=1000000 just bench scale` on Linux to test one million eight-byte files in one directory. The native copy alone needs about five GiB of temporary space and one million free inodes. Allow additional room for the build, Docker and Floci. Use a disposable disk with enough space. See [scale measurements and limitations](docs/design.md#lazy-traversal-benchmark-on-linux).
 
 The Swift suite runs separately on Linux and macOS. The desktop executable requires macOS. See [contributor guidance](AGENTS.md), [the module map](docs/ARCHITECTURE.md) and the [read](design/features/storage/reads.md), [project](design/features/storage/projects.md), [chunk](design/features/storage/chunks.md), [page and group commit](design/features/storage/pages.md), [lazy traversal](design/features/storage/lazy.md), [coordination](design/features/storage/coordination.md), [read delegation](design/features/storage/delegation.md), [metadata, read-ahead and recall](design/features/storage/metadata.md) and [directory delegation and fetch](design/features/storage/browse.md) specifications before changing behavior.
+
+### Evaluating streaming reads
+
+Run `just eval fskit` on an Apple silicon Mac to replay real application read offsets against a synthetic source and check traffic, cache use, retries and export recovery. `just eval fskit portable` runs the Python subset. `just eval fskit jitter` isolates virtual transfer delays and reports byte-delivery deadlines at two consumption rates. Measure frame timing separately on a real mount. See the [FSKit eval guide](evals/fskit/README.md) for JSON fields, recorded observations and the separate timed replay.
+
+Run `just eval fskit regional` for offline regional S3 response checks. The read-only Mac lab also tests [explicit, version-pinned video proxies](evals/fskit/Ranges/representation.md). The shipped mount does not transcode files or substitute proxies.
+
+The [indexed seek lab](evals/fskit/seek-plan.md) includes a separate ingestion step. `just eval fskit ingest` checks indexing and atomic publication offline. `just ingest fskit SOURCE RECEIPT OUTPUT` requires the specified synthetic inputs and ffprobe. Use private directories outside the repository for all generated material.

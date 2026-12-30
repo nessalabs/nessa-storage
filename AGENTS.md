@@ -16,3 +16,7 @@ Follow the [setup and command reference](README.md#development). Use `just test 
 ## Before handoff
 
 Follow [review and completion](CODING_STANDARDS.md#review-and-completion). Include the revision checked, the scenarios exercised, any real services or devices used, and any remaining gaps. Reconcile the [module map](docs/ARCHITECTURE.md), the [storage design](docs/design.md) and affected [state pages](docs/state/README.md).
+
+## FSKit streaming lab
+
+See the [evaluation plan](design/features/storage/fskit-eval.md) and [suite guide](evals/fskit/README.md). Run `just eval fskit` on an Apple silicon Mac, `just eval fskit portable` on Linux, `just eval fskit jitter` for deterministic deadline checks on the Mac and `just eval fskit replay` for a timed local HTTP profile. Keep live sessions and provisioning data outside the checkout.

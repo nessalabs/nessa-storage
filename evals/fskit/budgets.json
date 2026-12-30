@@ -1,0 +1,37 @@
+{
+    "blender": {
+        "cache_peak_B": 18897933,
+        "fetched_B": 18897933,
+        "range_GETs": 24,
+        "reads": 35,
+        "requested_B": 16800781
+    },
+    "ql": {
+        "cache_peak_B": 20971520,
+        "fetched_B": 194534413,
+        "range_GETs": 191,
+        "reads": 203,
+        "requested_B": 192945165
+    },
+    "qt": {
+        "cache_peak_B": 20971520,
+        "fetched_B": 24641536,
+        "range_GETs": 29,
+        "reads": 44,
+        "requested_B": 23625728
+    },
+    "verified": {
+        "cache_peak_B": 20971520,
+        "fetched_B": 38797312,
+        "range_GETs": 46,
+        "reads": 66,
+        "requested_B": 36913152
+    },
+    "verified2": {
+        "cache_peak_B": 20971520,
+        "fetched_B": 38797312,
+        "range_GETs": 43,
+        "reads": 65,
+        "requested_B": 37306368
+    }
+}
